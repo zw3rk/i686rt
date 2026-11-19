@@ -1,0 +1,47 @@
+# OS2-07 — x86-32 FS TIB Selector Bridge
+
+Project: OS/2 & Haiku CPU slice for hyper-linux.app
+Status: proposed; implementation and tests not yet performed
+Owner: `i686rt` (Lane `i686-seg16`)
+Dependencies: `G02-x86`
+
+## Objective
+
+Wire `i686rt`'s existing inline DBT/interp `FS:[disp]` segment base into
+`G02-x86` per-thread state so OS/2's Thread Information Block
+(`TIB` at `FS:[0x00]`) resolves with zero extra trapping.
+
+## Implementation contract
+
+- Reuse as-is: `x86_ea_compute` adds `ctx->seg_base[FS]`
+  (`src/x86/decode.c`); DBT `FS`/`GS` bases load at runtime from
+  `ctx->seg_base[]` and are never emit-folded (`src/dbt/emit_exit.c`,
+  `src/dbt/emit_mov_ext.c`); GDT TLS slots 6/7/8 via
+  `set_thread_area` (`src/interp/seg.c`).
+- Add: per-thread `FS` base install path driven by `G02-x86`; `hl`/mock
+  populates the `TIB`/`TIB2`/`PIB` layout matching OS/2 Warp 4; null-`FS`
+  keeps current fault behavior (R7-8).
+- Keep `i686rt` small: TIB field semantics and Warp 4 layout policy live
+  in `hl`; `i686rt` only carries the base.
+
+## Deliverables
+
+`FS`-base install path + `make test-g02` TIB vectors (mock-populated).
+
+## Acceptance gate
+
+`FS:[disp]` reads/writes land on the mock `TIB` in interp and DBT;
+`G02-I686 OK` stays green.
+- Record fixture provenance and reproducible evidence in the closeout.
+
+## Boundaries and risks
+
+Stale `FS` base across thread switch corrupts `TIB` reads; generation
+bump (`segstate.gen`) must invalidate correctly.
+
+## Closeout checklist
+
+- [ ] Implementation reviewed and committed
+- [ ] Focused tests and regressions executed with recorded results
+- [ ] Integration behavior verified in `hl` where applicable
+- [ ] Limitations, unsupported cases and security concerns documented

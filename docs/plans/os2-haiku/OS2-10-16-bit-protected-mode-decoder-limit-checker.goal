@@ -1,0 +1,49 @@
+# OS2-10 — 16-bit Protected-Mode Decoder & Limit Checker
+
+Project: OS/2 & Haiku CPU slice for hyper-linux.app
+Status: proposed; implementation and tests not yet performed
+Owner: `i686rt` (Lane `i686-seg16`)
+Dependencies: `G02-x86`, `OS2-08`
+
+## Objective
+
+Audit and complete `SS.B == 0` 16-bit `SP`/`BP` stack
+addressing/wrap-around (`PUSH`/`POP`/`CALL`/`RET`/`ENTER`/`LEAVE`,
+implicit `[BP]`) alongside the existing `CS.D == 0` decode and
+`seg_limit_check`, exporting exact `#GP(sel)`/`#SS(sel)`/`#NP(sel)`/
+`#PF` syndromes to `G02-x86` (the `OS2-12` SEH hook).
+
+## Implementation contract
+
+- Reuse as-is: `CS.D == 0` decode with `66`/`67` normalization and
+  16-bit EA mod-64K wrap (`src/x86/decode.c`); `SS`-default `[BP]` EAs
+  (`ea_default_seg`); `SS.B` wrap helpers + SS-limit-checked staged
+  stacks in far-transfer paths (`src/interp/h_seg.c`); LDT limit
+  enforcement with trapnos `13`/`11`/`12` and selector-bits error code.
+- Add: audit of every remaining 16-bit stack touch for `SS.B == 0`
+  width/`SP` wrap and limit checks; new `#PF` syndrome export next to
+  the existing `#GP`/`#SS`/`#NP` channel for the `OS2-12` SEH hook.
+- Non-flat/16-bit code keeps running in the interpreter first (D8);
+  `i686_seg_dbt_eligible` is extended, never bypassed.
+
+## Deliverables
+
+Stack-width audit + syndrome export + `test-g02` 16-bit vectors.
+
+## Acceptance gate
+
+16-bit `PUSH`/`POP`/`CALL`/`RET`/`ENTER`/`LEAVE` wrap `SP` mod 64K with
+upper `ESP` preserved; out-of-limit offsets trap with exact syndromes.
+- Record fixture provenance and reproducible evidence in the closeout.
+
+## Boundaries and risks
+
+`SS.B`-vs-`CS.D` confusion is the top bug class; every touch must use
+the stack-width helpers, not ad-hoc masking.
+
+## Closeout checklist
+
+- [ ] Implementation reviewed and committed
+- [ ] Focused tests and regressions executed with recorded results
+- [ ] Integration behavior verified in `hl` where applicable
+- [ ] Limitations, unsupported cases and security concerns documented

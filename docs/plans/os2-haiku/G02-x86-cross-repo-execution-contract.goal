@@ -1,0 +1,48 @@
+# G02-x86 — Cross-Repo Execution Contract
+
+Project: OS/2 & Haiku CPU slice for hyper-linux.app
+Status: proposed; implementation and tests not yet performed
+Owner: cross-repo (`i686rt` + `hl`)
+Dependencies: none (gates `OS2-07`, `OS2-08`, `OS2-10`, `OS2-11`, `HKU-34`)
+
+## Objective
+
+Define the narrow versioned guest execution, memory, trap, fault,
+callback, and cancellation ABI between `hl` and `i686rt` for `EM_386`
+guests, extending the existing `A32H_ABI 1.0` (`include/a32host.h`).
+
+## Implementation contract
+
+- Existing `i686rt` stays tiny: ISA, CPU state, `interp`, AArch64 `dbt`,
+  guest memory, AOT cache, and narrow traps only; all OS/2–Haiku OS and
+  UI behavior lives in `hl`.
+- Extend `A32H_ABI 1.0` to `A32H_ABI 1.3`: add `A32H_ARCH_I686` arch tag,
+  `i686rt-slim` capability (no `LX`/`NE`/`.hpkg` admission in-translator),
+  in-process mock-handler hook (Gate A runs without `hl`), and AOT
+  personality-key isolation (Linux vs OS/2 vs Haiku keys never collide).
+- Preserve existing Linux `i686` behavior and `I686RT_HOST=none` opt-out.
+- Treat guest pointers, selectors, and trap payloads as untrusted;
+  validate bounds, lifetime, and ownership at the contract boundary.
+
+## Deliverables
+
+Versioned contract header + `tests/unit/test_g02.c` mock harness.
+
+## Acceptance gate
+
+`make test-g02` prints `G02-I686 OK` with zero `hl` linkage.
+- Record fixture provenance and reproducible evidence in the closeout.
+  No unsupported success claims.
+
+## Boundaries and risks
+
+Historical OS/2–Haiku trap and selector ABIs differ from Linux `i386`;
+guest kernel expectations stay in `hl`. Never route `EM_386` through
+`hl`'s Rosetta path.
+
+## Closeout checklist
+
+- [ ] Implementation reviewed and committed
+- [ ] Focused tests and regressions executed with recorded results
+- [ ] Integration behavior verified in `hl` where applicable
+- [ ] Limitations, unsupported cases and security concerns documented

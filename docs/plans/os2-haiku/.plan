@@ -1,0 +1,95 @@
+# `i686rt` OS/2 & Haiku CPU Slice — Phase-1 .plan
+
+Status: proposed / not executed. The 6 `.goal` cards are executable work items.
+
+## Scope
+
+Only the CPU/LDT/16-bit/call-gate/TLS/`G02-x86` slice owned by `i686rt`
+(see `README.md`). `LX`/`NE`/`.RES`/`.hpkg`/`DOSCALLS`/`PMWIN`/`_kern_*`/
+UI/audio stay in `hl`, gated on `hl` Android & iOS work concluding.
+
+## Established inputs (verified in-tree; not user-reported)
+
+- `src/interp/seg.[ch]`: `i686_segstate_t` (`ldt[8192]`, entries
+  `0..31` reserved), `i686_seg_lookup`/`i686_seg_load`,
+  `i686_seg_dbt_eligible`, LDT-only `i686_seg_check_data` (`#GP`/`#NP`
+  trapnos + selector-bits error code).
+- `src/interp/h_seg.c`: far transfers (`CALLF`/`JMPF`/`RETF`/`IRET`),
+  `SS.B` 16-bit `SP` wrap helpers, staged fault-safe stacks.
+- `src/x86/decode.c`: `CS.D=0` decode, 16-bit EA mod-64K wrap,
+  `seg_limit_check`; unknown opcodes → `UNDEF` (D2).
+- `src/dbt/`: dispatch gated on segment eligibility; `FS`/`GS` bases
+  runtime-loaded, never emit-folded.
+- `include/a32host.h`: `A32H_ABI 1.0` (`/dev/a32host` handshake).
+- Not implemented: `LAR`/`LSL`/`VERR`/`VERW`, call gates, LDT `0..31`
+  unreserve, tiled selectors, `INT 0x63`, AOT personality keys.
+
+## Three lanes
+
+- **Lane `i686-g02`** — contract + harness. Owns `include/a32host.h`,
+  `src/os/host_bridge.c` (new), `tests/unit/test_g02.c` (new).
+  Delivers `A32H_ABI 1.3` (`A32H_ARCH_I686`), `i686rt-slim` build,
+  in-process mock-handler hook, AOT personality-key isolation.
+  Depends on none; gates `i686-seg16` and `i686-callgate`.
+- **Lane `i686-seg16`** — descriptor + 16-bit completion. Owns
+  `src/interp/seg.[ch]`, `src/interp/h_seg.c`, `src/x86/decode.c`,
+  `src/x86/insn_tab.h`. Delivers `OS2-07` (`FS` TIB bridge), `OS2-08`
+  (`LAR`/`LSL`/`VERR`/`VERW`, LDT `0..31` unreserve, tiled-selector
+  hook), `OS2-10` (`SS.B==0` stack audit, `#GP`/`#SS`/`#NP`/`#PF`
+  syndromes), `HKU-34` (`GS` TLS descriptor, `INT 0x63` exit).
+  Depends on `i686-g02`.
+- **Lane `i686-callgate`** — gates + thunking. Owns `src/interp/seg.h`
+  (`i686_far_call`/`i686_far_jmp` definitions, new),
+  `src/interp/h_seg.c`, `src/dbt/engine.c` (eligibility only).
+  Delivers `OS2-11` (80286/386 call gates `type 0x4`/`0xC`, param
+  word/dword copy, `A32H_DEXIT_SVC_TRAP` for host-handled 16-bit API
+  gates). Depends on `i686-g02` and `i686-seg16` descriptor work.
+  No new DBT cache key: non-flat/call-gate code stays interpreter-only
+  per D8 (`i686_seg_dbt_eligible` extended, never bypassed).
+
+## File ownership (exclusive; lanes never touch another lane's files
+## except through the frozen `seg.h` interface)
+
+- `i686-g02`: `include/a32host.h`, `src/os/host_bridge.c`,
+  `tests/unit/test_g02.c`, `Makefile` (`test-g02` target only).
+- `i686-seg16`: `src/interp/seg.c`, `src/interp/h_seg.c`,
+  `src/x86/decode.c`, `src/x86/insn_tab.h`, `src/x86/decode.h`.
+- `i686-callgate`: `src/interp/h_seg.c` (shared with `seg16` by phase,
+  not in parallel), `src/dbt/engine.c` (eligibility predicate only).
+  `h_seg.c` is edited by one lane at a time: `seg16` first, then
+  `callgate`.
+
+## Integration gates (each runs exactly once; never re-run a passed check)
+
+- Gate A (`make test-g02`): standalone mock-handler unit harness —
+  per-thread `FS`/`GS` bases, LDT `0..31` unreserve, tiled-selector
+  round-trip, `LAR`/`LSL`/`VERR`/`VERW` vectors, call-gate transitions
+  incl. `A32H_DEXIT_SVC_TRAP` — all against the in-process mock, no `hl`
+  required. Must print `G02-I686 OK`.
+- Gate B (`--difftest` lockstep): 100,000 `0:32 <-> 16:16` Watcom/
+  VisualAge thunk transitions, interp vs DBT trace `EQUAL` where
+  DBT-eligible, interp-only otherwise; zero divergences.
+- Gate C (zero-regression Linux `i686` parity `41/0/0/0`): existing
+  Linux `i686` suite result before the phase vs after — `41` pass,
+  `0` fail, `0` skipped-new, `0` regressions. Any deviation blocks all
+  three lanes.
+- Gate D (`make check`): line limits (`<= 900` lines on `.c`/`.h`/`.S`)
+  plus `test-u3` and `test-dbt-active` green.
+
+## Risk register
+
+16-bit stack-width bugs (`SS.B` vs `CS.D` confusion); LDT `0..31`
+unreserve breaking Wine assumptions (external-personality mode only);
+call-gate parameter-copy overruns (bounds-check before copy); AOT key
+collisions between Linux and OS/2–Haiku personalities.
+
+## Out of scope
+
+`LX`/`NE` loading, ordinals/trampolines, `DOSCALLS`/`PMWIN`/`_kern_*`
+shims, filesystem, processes, VIO/KBD/MOU, GPI/PM, Dive/audio, SOM,
+REXX, TCP/IP, installers, and any Phase 7/8 `hl` work.
+
+## Completion
+
+All 6 cards closed with reproducible evidence; Gates A–D recorded once
+each; no untriaged high-severity defects for the declared profile.

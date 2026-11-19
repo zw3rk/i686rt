@@ -1,0 +1,48 @@
+# HKU-34 — x86_gcc2 Hybrid ABI & TLS Bridge
+
+Project: OS/2 & Haiku CPU slice for hyper-linux.app
+Status: proposed; implementation and tests not yet performed
+Owner: `i686rt` (Lane `i686-seg16`)
+Dependencies: `G02-x86`, `OS2-08`
+
+## Objective
+
+Wire the `GS:[disp]` Haiku `x86_gcc2` / BeOS R5 TLS descriptor plus
+`INT 0x63` (`SYSCALL_VECTOR = 99`) / commpage `sysenter` exits into
+`G02-x86`, keeping all `32 <-> 64` `_kern_*` struct marshaling in `hl`.
+
+## Implementation contract
+
+- Reuse as-is: runtime-loaded DBT/interp `GS` base (same path as `FS`;
+  `src/dbt/emit_exit.c`, `src/x86/decode.c`); `SYSENTER` currently
+  aliases `int 0x80` (D12) and non-`0x80` `INT` faults `#GP` in
+  non-flat code (`src/interp/h_seg.c`, `src/dbt/translate.c`).
+- Add: Haiku `x86_gcc2` TLS descriptor install for `GS` (mirrors the
+  `OS2-07` `FS` path); `INT 0x63` decode → `G02-x86` syscall-trap exit
+  (never the Linux `int 0x80` path); commpage-`sysenter` exit for
+  Haiku userland; per-thread `GS` state teardown on exec.
+- `i686rt` carries bases and exits only: `x86_gcc2` TLS conventions,
+  commpage contents, and every `_kern_*` compat struct thunk stay in
+  `hl` (HKU-35 owns the marshaling).
+
+## Deliverables
+
+`GS` TLS install + `INT 0x63`/`sysenter` exits + `test-g02` vectors.
+
+## Acceptance gate
+
+32-bit `x86_gcc2` CLI binaries trap into the mock handler with intact
+`GS` bases in interp and DBT; `G02-I686 OK` stays green.
+- Record fixture provenance and reproducible evidence in the closeout.
+
+## Boundaries and risks
+
+`INT 0x63` must not alias Linux `int 0x80` handling; `GS`-base staleness
+across `clone`/`execve` must follow the existing TLS reset contract.
+
+## Closeout checklist
+
+- [ ] Implementation reviewed and committed
+- [ ] Focused tests and regressions executed with recorded results
+- [ ] Integration behavior verified in `hl` where applicable
+- [ ] Limitations, unsupported cases and security concerns documented

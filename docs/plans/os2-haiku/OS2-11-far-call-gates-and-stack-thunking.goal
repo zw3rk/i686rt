@@ -1,0 +1,51 @@
+# OS2-11 — Far Call Gates & Stack Thunking
+
+Project: OS/2 & Haiku CPU slice for hyper-linux.app
+Status: proposed; implementation and tests not yet performed
+Owner: `i686rt` (Lane `i686-callgate`)
+Dependencies: `G02-x86`, `OS2-08`, `OS2-10`
+
+## Objective
+
+Extend `i686_far_call` / `i686_seg_lookup` (`src/interp/seg.h`,
+declared-but-undefined today; transfers run through the static
+`h_seg_*` handlers) with 80286/386 call-gate descriptors (`type 0x4` /
+`0xC`), parameter word/dword-count copy, and an `A32H_DEXIT_SVC_TRAP`
+exit for host-handled 16-bit API gates.
+
+## Implementation contract
+
+- Reuse as-is: staged fault-safe `CALLF`/`JMPF`/`RETF`/`IRET` with the
+  16-bit cross-size matrix and `SS.B` wrap (`src/interp/h_seg.c`);
+  `#GP`/`#NP` fault channel with selector-bits error code.
+- Add: call-gate path in `i686_seg_lookup` (system type `0x4`/`0xC`,
+  DPL/RPL checks, present bit → `#NP`); parameter copy bounded before
+  any stack commit; `A32H_DEXIT_SVC_TRAP` for gates `hl` serves
+  (16-bit OS/2 API gates into 32-bit `hl` shims); define the declared
+  `i686_far_call`/`i686_far_jmp` entry points on the new path.
+- Call-gate and non-flat targets stay interpreter-only (D8); no new DBT
+  cache key.
+
+## Deliverables
+
+Call-gate implementation + 100k `0:32 <-> 16:16` Watcom/VisualAge thunk
+torture under `--difftest` (Gate B).
+
+## Acceptance gate
+
+`CALL FAR` / `RET FAR` switch `CS.D` across 32-bit and 16-bit code;
+16-bit API gates exit to the host personality; 100k-torture `EQUAL`
+with zero divergences.
+- Record fixture provenance and reproducible evidence in the closeout.
+
+## Boundaries and risks
+
+Parameter-copy overruns (validate count × width first); gate-descriptor
+confusion with TSS/LDT system types (reject all non-gate system types).
+
+## Closeout checklist
+
+- [ ] Implementation reviewed and committed
+- [ ] Focused tests and regressions executed with recorded results
+- [ ] Integration behavior verified in `hl` where applicable
+- [ ] Limitations, unsupported cases and security concerns documented
