@@ -55,6 +55,11 @@ int i686_darwin_wait_fd(int fd, int for_write, rt_worker_sync_t *ws,
     if (!lease_valid(ws, expected_seq)) {
         return 0;
     }
+    /* Nonblocking calls must reach the syscall immediately. Polling an
+     * empty pipe here would turn EAGAIN into a 30-second delay and EINTR. */
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return i686_host_error(errno);
+    if (flags & O_NONBLOCK) return 1;
     pf[0].fd = fd;
     pf[0].events = (short)(for_write ? POLLOUT : POLLIN);
     pf[0].revents = 0;

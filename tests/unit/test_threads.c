@@ -123,6 +123,35 @@ int child_program(i686_ctx_t *ctx)
     return I686_EXIT_SYSCALL;
 }
 
+#ifdef __linux__
+/* Move a sleeping waiter onto the robust word. A successful requeue
+ * proves it reached the kernel before owner death, without a timing guess. */
+static void *wait_at_source(void *arg)
+{
+    int priv = *(int *)arg;
+    struct timespec limit = {1, 0};
+    REQUIRE(syscall(SYS_futex, &window[1032], 0 | priv, 0, &limit, NULL, 0) == 0);
+    return NULL;
+}
+
+static void check_wake(int priv)
+{
+    pthread_t waiter;
+    struct timespec delay = {0, 1000000};
+    window[1029] = 0x8000002a;
+    REQUIRE(pthread_create(&waiter, NULL, wait_at_source, &priv) == 0);
+    long moved = 0;
+    for (int i = 0; !moved && i < 500; i++) {
+        (void)nanosleep(&delay, NULL);
+        moved = syscall(SYS_futex, &window[1032], 4 | priv, 0, 1, &window[1029], 0);
+    }
+    REQUIRE(moved == 1);
+    robust_handle_death(&leader, 0x1014, 42, 0);
+    REQUIRE(pthread_join(waiter, NULL) == 0);
+    REQUIRE(window[1029] == 0xc0000000);
+}
+#endif
+
 static void run_case(void)
 {
     uint32_t flags = I686_CLONE_VM | I686_CLONE_THREAD | I686_CLONE_SIGHAND;
@@ -139,6 +168,12 @@ static void run_case(void)
     window[1024] = 42;
     i686_syscalls_init_once();
     i686_threads_main_init(&leader);
+#ifdef __linux__
+    if (which == ROBUST) {
+        check_wake(0);
+        check_wake(128);
+    }
+#endif
     if (which == NOHANG) {
         int fd[2];
         REQUIRE(pipe(fd) == 0);

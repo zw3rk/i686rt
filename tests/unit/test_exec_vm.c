@@ -1,6 +1,7 @@
 /* Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0 */
 #include "interp/seg.h"
+#include "interp/interp.h"
 #include "os/marshal.h"
 #include "rt32/rt32.h"
 #include "vm/vm32.h"
@@ -104,8 +105,10 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
         CHECK(rc == (kind >= 3 ? -12 : -8));
         CHECK(cpu.eip == old + 256 && cpu.region_count == count);
         CHECK(i686_vm_file_prot(old) == 5 && i686_vm_file_prot(DATA) == 3);
-        if (i686_vm_file_prot(old) == 5)
+        if (i686_vm_file_prot(old) == 5) {
             CHECK(*(uint8_t *)i686_guest_ptr(&cpu, old + 256) == 0x90);
+            CHECK(i686_interp_step(&cpu) == 0 && cpu.eip == old + 257);
+        }
         return;
     }
     CHECK(i686_vm_file_state(old) == I686_PAGE_ANON);
@@ -135,6 +138,7 @@ int main(int argc, char **argv)
     REQUIRE(fd >= 0);
     uint64_t base = argc == 3 ? strtoull(argv[2], NULL, 0) : UINT64_MAX;
     REQUIRE(i686_vm32_init(&cpu, base) == 0);
+    i686_interp_init_all();
     i686_seg_init(&cpu);
     i686_syscalls_init_once();
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);

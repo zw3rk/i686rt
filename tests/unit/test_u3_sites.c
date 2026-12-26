@@ -388,6 +388,11 @@ static void t_backend_epoll(void)
         return;
     }
     CHECK(rt_host_pipe2(fds, 0) == 0, "pipe for epoll");
+    int flags = fcntl(fds[0], F_GETFL);
+    CHECK(flags >= 0 && !fcntl(fds[0], F_SETFL, flags | O_NONBLOCK), "nonblocking pipe");
+    char byte;
+    CHECK(rt_host_read(fds[0], &byte, 1, NULL, 0) == -11,
+          "backend read returns Linux EAGAIN without polling");
     CHECK(rt_host_epoll_ctl(epfd, 1, fds[0], &event) == 0, "epoll add");
     CHECK(write(fds[1], "x", 1) == 1, "epoll stimulus");
     n = rt_host_epoll_pwait(epfd, events, 4, 2000, NULL, NULL, 0u);
