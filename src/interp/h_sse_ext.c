@@ -66,41 +66,46 @@ static uint64_t minmax64(i686_ctx_t *ctx, uint64_t a, uint64_t b, int is_max)
     return (f64_from(a) < f64_from(b)) ? a : b;
 }
 
+/* RCP and RSQRT do not raise SIMD exceptions or consult MXCSR.
+ * Denormal inputs count as signed zero and tiny reciprocals flush
+ * even when FTZ is disabled. Full precision meets the error bound. */
+static uint32_t reciprocal32(uint32_t b, bool rsqrt)
+{
+    uint32_t sign = b & 0x80000000u;
+    uint32_t mag = b & 0x7fffffffu;
+
+    if (mag < 0x00800000u) return sign | F32_POS_INF;
+    if (f32_nan(b)) return f32_quiet(b);
+    if (rsqrt && sign) return F32_QNAN_INDEF;
+    if (f32_inf(b) || (!rsqrt && mag > 0x7e800000u)) return sign;
+    float v = f32_from(b);
+    return f32_bits(1.0f / (rsqrt ? sqrtf(v) : v));
+}
+
 /* Unary kernels: result from the source lane only. */
 static uint32_t unary32(i686_ctx_t *ctx, unsigned k, uint32_t b)
 {
     float r;
-    int saved = fegetround();
 
+    if (k != 0x51U) return reciprocal32(b, k == 0x52U);
     b = sse_f32_src(ctx, b);
     if (f32_nan(b)) {
-        if (f32_snan(b)) {
-            ctx->sse_raised |= MXCSR_IE;
-        }
+        if (f32_snan(b)) ctx->sse_raised |= MXCSR_IE;
         return f32_quiet(b);
     }
-    if ((b & 0x7FFFFFFFu) == 0U) {
-        return (k == 0x51U) ? b : ((b & 0x80000000u) | F32_POS_INF);
-    }
-    if ((b & 0x80000000u) != 0U && k != 0x53U) {
+    if ((b & 0x7FFFFFFFu) == 0U) return b;
+    if (b & 0x80000000u) {
         ctx->sse_raised |= MXCSR_IE;
         return F32_QNAN_INDEF;
     }
-    if (k == 0x51U) {
-        volatile float v = f32_from(b);
+    volatile float v = f32_from(b);
+    int saved = fegetround();
 
-        (void)fesetround(host_rm(ctx, 0));
-        (void)feclearexcept(FE_ALL_EXCEPT);
-        r = sqrtf(v);
-        if (fetestexcept(FE_INEXACT) != 0) {
-            ctx->sse_raised |= MXCSR_PE;
-        }
-        (void)fesetround(saved);
-    } else if (k == 0x52U) {
-        r = 1.0f / sqrtf(f32_from(b)); /* approximation is allowed */
-    } else {
-        r = 1.0f / f32_from(b);
-    }
+    (void)fesetround(host_rm(ctx, 0));
+    (void)feclearexcept(FE_ALL_EXCEPT);
+    r = sqrtf(v);
+    if (fetestexcept(FE_INEXACT) != 0) ctx->sse_raised |= MXCSR_PE;
+    (void)fesetround(saved);
     return f32_bits(r);
 }
 

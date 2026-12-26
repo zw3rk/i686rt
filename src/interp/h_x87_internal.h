@@ -719,7 +719,7 @@ void i686_x87_op_frndint(i686_ctx_t *ctx);
 void i686_x87_op_fnstenv(i686_ctx_t *ctx, uint32_t va, unsigned op16);
 void i686_x87_op_fldenv(i686_ctx_t *ctx, uint32_t va, unsigned op16);
 void i686_x87_op_fxsave(i686_ctx_t *ctx, uint32_t va);
-void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va);
+int i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va);
 void i686_x87_op_fnsave(i686_ctx_t *ctx, uint32_t va, unsigned op16);
 void i686_x87_op_frstor(i686_ctx_t *ctx, uint32_t va, unsigned op16);
 void i686_x87_op_f2xm1(i686_ctx_t *ctx);

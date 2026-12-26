@@ -195,6 +195,10 @@ static int h_fldcw(i686_ctx_t *ctx, const x86_insn_t *insn)
         return done(ctx, insn);
     }
     ctx->fctrl = (uint16_t)mem_rd(ctx, x87_ea_checked(ctx, insn, 2u, 0u), 2);
+    /* Sticky status survives FLDCW. Newly unmasked flags become pending
+     * now and trap at the next waiting instruction. */
+    ctx->fstat &= ~(SW_ES | SW_B);
+    x87_set_exc(ctx, ctx->fstat);
     return done(ctx, insn);
 }
 
@@ -394,11 +398,12 @@ static int h_fucom(i686_ctx_t *ctx, const x86_insn_t *insn)
         double a = x87_get_f64(ctx, 0);
         double b = x87_get_f64(ctx, insn->modrm_rm);
 
-        un = cc_of_cmp(a, b, ctx);
+        un = isnan(a) || isnan(b);
         /* R7-30: an unmasked raise faults (no pop in this form). */
         if (exc_ie_cmp(ctx, a, b, un, true) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
         }
+        (void)cc_of_cmp(a, b, ctx);
         return done(ctx, insn);
     }
     {
@@ -411,7 +416,6 @@ static int h_fucom(i686_ctx_t *ctx, const x86_insn_t *insn)
         x87_get_ext80(ctx, 0, sa);
         x87_get_ext80(ctx, insn->modrm_rm, sb);
         x87_80_fcom(sa, sb, true, &c3, &c2, &c0);
-        set_cc(ctx, c0, 0, c2, c3);
         if ((c0 && c2 && c3) &&
             (x87_80_is_snan(sa) || x87_80_is_snan(sb))) {
             /* R7-30: an unmasked raise faults (no pop here;
@@ -420,6 +424,7 @@ static int h_fucom(i686_ctx_t *ctx, const x86_insn_t *insn)
                 return I686_EXIT_FAULT;
             }
         }
+        set_cc(ctx, c0, 0, c2, c3);
     }
     return done(ctx, insn);
 }
@@ -493,18 +498,9 @@ static int h_fxrstor(i686_ctx_t *ctx, const x86_insn_t *insn)
     /* R7-43: FXRSTOR faults #GP(0) on misaligned operands before
      * any state side effect. */
     i686_seg_check_align(ctx, va, 16u);
-    /* R7-37: reserved MXCSR image bits fault #GP(0) before any
-     * state commit (DAZ itself loads via the op below). */
-    if (((uint32_t)mem_rd(ctx, va + 24U, 4) & ~0xFFFFu) != 0U) {
-        extern void i686_fault_sig_record(int sig);
-
-        ctx->exit_arg = 13U; /* #GP */
-        i686_fault_sig_record(11); /* SIGSEGV */
-        ctx->exit_dest = 0U; /* error code */
-        ctx->fault_addr = 0u;
+    if (i686_x87_op_fxrstor(ctx, va) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
-    i686_x87_op_fxrstor(ctx, va);
     return done(ctx, insn);
 }
 

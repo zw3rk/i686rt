@@ -9,6 +9,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
+
 #include "interp/h_x87_internal.h"
 #include "interp/sse.h"
 
@@ -48,29 +50,26 @@ static void env_save(i686_ctx_t *ctx, uint32_t va, unsigned op16)
     mem_wr(ctx, va + 24, 2, ctx->fpu_ds);
 }
 
-static void env_load(i686_ctx_t *ctx, uint32_t va, unsigned op16)
+/* The host fault handler can leave via siglongjmp at any guest byte.
+ * Keep all guest reads on the near side of the signal fence. Decode
+ * and validate only the staged bytes, never reread guest memory. */
+static void read_image(const i686_ctx_t *ctx, uint32_t va, uint8_t *img, size_t len)
 {
-    if (op16 != 0U) {
-        ctx->fctrl = (uint16_t)mem_rd(ctx, va + 0, 2);
-        ctx->fstat = (uint16_t)mem_rd(ctx, va + 2, 2);
-        ctx->ftag = (uint16_t)mem_rd(ctx, va + 4, 2);
-        ctx->x87_top = (ctx->fstat >> 11) & 7U;
-        ctx->fpu_ip = (uint32_t)mem_rd(ctx, va + 6, 2);
-        ctx->fpu_cs = (uint16_t)mem_rd(ctx, va + 8, 2);
-        ctx->fpu_dp = (uint32_t)mem_rd(ctx, va + 10, 2);
-        ctx->fpu_ds = (uint16_t)mem_rd(ctx, va + 12, 2);
-        ctx->fop = 0; /* no opcode field in a 14-byte environment */
-        return;
-    }
-    ctx->fctrl = (uint16_t)mem_rd(ctx, va + 0, 2);
-    ctx->fstat = (uint16_t)mem_rd(ctx, va + 4, 2);
-    ctx->ftag = (uint16_t)mem_rd(ctx, va + 8, 2);
+    memcpy(img, i686_guest_ptr(ctx, va), len);
+    atomic_signal_fence(memory_order_seq_cst);
+}
+
+static void env_load(i686_ctx_t *ctx, const uint8_t *img, unsigned op16)
+{
+    ctx->fctrl = img_rd16(img, 0);
+    ctx->fstat = img_rd16(img, op16 ? 2 : 4);
+    ctx->ftag = img_rd16(img, op16 ? 4 : 8);
     ctx->x87_top = (ctx->fstat >> 11) & 7U;
-    ctx->fpu_ip = (uint32_t)mem_rd(ctx, va + 12, 4);
-    ctx->fpu_cs = (uint16_t)mem_rd(ctx, va + 16, 2);
-    ctx->fop = (uint16_t)mem_rd(ctx, va + 18, 2) & 0x7ffU;
-    ctx->fpu_ds = (uint16_t)mem_rd(ctx, va + 24, 2);
-    ctx->fpu_dp = (uint32_t)mem_rd(ctx, va + 20, 4);
+    ctx->fpu_ip = op16 ? img_rd16(img, 6) : img_rd32(img, 12);
+    ctx->fpu_cs = img_rd16(img, op16 ? 8 : 16);
+    ctx->fop = op16 ? 0 : img_rd16(img, 18) & 0x7ffU;
+    ctx->fpu_dp = op16 ? img_rd16(img, 10) : img_rd32(img, 20);
+    ctx->fpu_ds = img_rd16(img, op16 ? 12 : 24);
 }
 
 void i686_x87_op_fnstenv(i686_ctx_t *ctx, uint32_t va, unsigned op16)
@@ -78,11 +77,15 @@ void i686_x87_op_fnstenv(i686_ctx_t *ctx, uint32_t va, unsigned op16)
     env_save(ctx, va, op16);
     /* FNSTENV masks all floating-point exceptions after saving. */
     ctx->fctrl |= 0x3fU;
+    ctx->fstat &= ~(SW_ES | SW_B);
 }
 
 void i686_x87_op_fldenv(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 {
-    env_load(ctx, va, op16);
+    uint8_t img[28];
+
+    read_image(ctx, va, img, op16 ? 14 : 28);
+    env_load(ctx, img, op16);
 }
 
 void i686_x87_op_fxsave(i686_ctx_t *ctx, uint32_t va)
@@ -121,9 +124,20 @@ void x87_save_fx_image(const i686_ctx_t *ctx, uint8_t *img)
     }
 }
 
-void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
+int i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
 {
-    const uint8_t *img = (const uint8_t *)i686_guest_ptr(ctx, va);
+    uint8_t img[512];
+
+    read_image(ctx, va, img, sizeof img);
+    if ((img_rd32(img, 24) & ~0xFFFFu) != 0U) {
+        extern void i686_fault_sig_record(int sig);
+
+        ctx->exit_arg = 13U; /* #GP(0) */
+        i686_fault_sig_record(11);
+        ctx->exit_dest = 0U;
+        ctx->fault_addr = 0U;
+        return I686_EXIT_FAULT;
+    }
 
     ctx->fctrl = img_rd16(img, 0);
     ctx->fstat = img_rd16(img, 2);
@@ -136,7 +150,7 @@ void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
     /* R7-37: MXCSR restores through the canonical setter, so DAZ
      * (bit 6) takes effect exactly as for LDMXCSR (applied to
      * subnormal sources via sse_daz); reserved high bits were
-     * rejected with #GP(0) by the handler before any commit. */
+     * rejected with #GP(0) before any commit. */
     sse_set_mxcsr(ctx, img_rd32(img, 24));
     ctx->ftag = 0;
     for (unsigned i = 0; i < 8; i++) {
@@ -153,6 +167,7 @@ void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
             ctx->ftag |= (uint16_t)(3U << (p * 2U)); /* empty */
         }
     }
+    return I686_INTERP_CONTINUE;
 }
 
 /* R7-29: legacy state images reuse the environment header above
@@ -176,16 +191,13 @@ void i686_x87_op_fnsave(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 
 void i686_x87_op_frstor(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 {
-    const uint8_t *img = (const uint8_t *)i686_guest_ptr(ctx, va);
+    uint8_t img[108];
     uint32_t rbase = (op16 != 0U) ? 14U : 28U;
-    uint16_t tag = img_rd16(img, (op16 != 0U) ? 4U : 8U);
-
-    env_load(ctx, va, op16);
+    read_image(ctx, va, img, rbase + 80U);
+    env_load(ctx, img, op16);
+    uint16_t tag = ctx->ftag;
     for (unsigned p = 0; p < 8; p++) {
-        uint8_t b[10];
-
-        memcpy(b, &img[rbase + 10 * p], 10);
-        x87_set_ext80(ctx, p, b);
+        x87_set_ext80(ctx, p, &img[rbase + 10 * p]);
     }
     /* The full tag restores verbatim after the value loop so the
      * setters' classification cannot resurrect empty slots. */

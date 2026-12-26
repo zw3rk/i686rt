@@ -353,7 +353,7 @@ void x87_80_fcom(const uint8_t av[10], const uint8_t bv[10],
 /* --- fprem / fprem1 --------------------------------------------------------- */
 
 /* R7-42: FPREM/FPREM1 report the low 3 bits of the SIGNED quotient
- * (two's complement, matching the default path's q8 wrap): a
+ * (two's complement): a
  * negative quotient wraps mod 8 instead of reporting magnitude
  * bits, which lose the sign.  (The inc-branch remainder sign
  * !a.sign is correct as written: rounding the quotient up flips
@@ -412,6 +412,13 @@ static unsigned fprem_core(uint8_t out[10], const uint8_t av[10], const uint8_t 
         d = (int64_t)ea - (int64_t)eb;
 
         if (d < 0) {
+            /* FPREM1 rounds 1/2 < |a/b| < 1 to one. Exactly 1/2
+             * rounds to even (zero). Compute 2*mb-ma without overflow. */
+            if (ieee && d == -1 && ma > mb) {
+                *qq = prem_qq(1, a.sign != b.sign);
+                xf_out_sig(out, !a.sign, mb - (ma - mb), ea - 63);
+                return flags;
+            }
             memcpy(out, av, 10);
             return flags;
         }

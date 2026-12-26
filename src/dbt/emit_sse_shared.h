@@ -33,9 +33,8 @@
  * non-default MXCSR control bits (rounding, FTZ, DAZ, unmasked traps),
  * NaN/Inf/denormal FP arithmetic/convert inputs, invalid FP operations,
  * and out-of-range scalar CVTTSS2SI/CVTTSD2SI take the D2 interpret-one
- * path (exact flags, NaN payloads, and 0x80000000), while
- * CVTTPS2PI/CVTTPD2PI NaN/overflow still produce NEON saturation
- * instead of x86's integer indefinite 0x80000000.  SSE guest memory
+ * path. Packed CVTTPS2PI/CVTTPD2PI replay all invalid or saturated
+ * conversions before committing the MMX destination. SSE guest memory
  * loads/stores emit dmb ishld / dmb ish barriers in TSO mode.
  * MMX-writing insns set the x87 tag word to valid (0x0000) and EMMS
  * sets it empty (0xFFFF); fstat.TOP and the x87_st payload otherwise
@@ -479,14 +478,10 @@ static inline void sse_fcmge_sd(a64_buf_t *b, unsigned vd, unsigned vn,
                      (vd & 31U));
 }
 
-static inline void sse_fcmp_s(a64_buf_t *b, unsigned vn, unsigned vm)
+static inline void sse_fcmp(a64_buf_t *b, unsigned dbl, bool signaling)
 {
-    a64_emit(b, 0x1E202000U | ((vm & 31U) << 16) | ((vn & 31U) << 5));
-}
-
-static inline void sse_fcmp_d(a64_buf_t *b, unsigned vn, unsigned vm)
-{
-    a64_emit(b, 0x1E602000U | ((vm & 31U) << 16) | ((vn & 31U) << 5));
+    /* FCMP[E] S0,S1 or D0,D1. */
+    a64_emit(b, (dbl ? 0x1E612000U : 0x1E212000U) | (signaling ? 16U : 0U));
 }
 
 /* Converts. */
@@ -507,16 +502,15 @@ static inline void sse_scvtf_2d(a64_buf_t *b, unsigned vd, unsigned vn)
     a64_emit(b, 0x4E61D800U | ((vn & 31U) << 5) | (vd & 31U));
 }
 
-/* FCVTZS Vd.2D, Vn.2D then XTN Vd.2S, Vd.2D narrows doubles to two
- * s32 (CVTTPD2PI; see the v1 saturation deviation note above). */
+/* CVTTPD2PI uses signed saturating narrowing to detect overflow. */
 static inline void sse_fcvtzs_2d(a64_buf_t *b, unsigned vd, unsigned vn)
 {
     a64_emit(b, 0x4EE1B800U | ((vn & 31U) << 5) | (vd & 31U));
 }
 
-static inline void sse_xtn_2s(a64_buf_t *b, unsigned vd, unsigned vn)
+static inline void sse_sqxtn_2s(a64_buf_t *b, unsigned vd, unsigned vn)
 {
-    a64_emit(b, 0x0EA12800U | ((vn & 31U) << 5) | (vd & 31U));
+    a64_emit(b, 0x0EA14800U | ((vn & 31U) << 5) | (vd & 31U));
 }
 
 static inline void sse_scvtf_4s(a64_buf_t *b, unsigned vd, unsigned vn)

@@ -11,14 +11,13 @@
  *
  * Emitted forms (row id + prefixes; reg-reg and memory where x86
  * defines them):
- *   COMISS/COMISD/UCOMISS/UCOMISD (FCMP; ZF=Z, PF=V, CF=!C|V, clear
+ *   COMISS/COMISD/UCOMISS/UCOMISD (FCMPE/FCMP; ZF=Z, PF=V, CF=!C|V, clear
  *     OF/SF/AF, lazy_op = NONE)
  *   MOVMSKPS/PD (0F 50, SSHR+UMOV sign-bit extraction)
  *   CVTPI2PS/PD, CVTSI2SS/SD (SCVTF; 2S->2D via SSHLL#0 + SCVTF),
  *     CVTTPS2PI, CVTTSS2SI/CVTTSD2SI (FCVTZS), CVTTPD2PI (FCVTZS.2D
- *     + XTN), CVTPS2PD (FCVTL), CVTPD2PS (FCVTN + zero upper),
- *     CVTSS2SD/CVTSD2SS (FCVT); CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ
- *     (R7-51: declined to D2, guest conversion semantics unmet)
+ *     + SQXTN), CVTPS2PD (FCVTL), CVTPD2PS (FCVTN + zero upper),
+ *     CVTSS2SD/CVTSD2SS (FCVT), CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ
  *   LDMXCSR/STMXCSR (0F AE /2 /3, m32; LDMXCSR bails to the
  *     interpreter to enforce #GP on reserved bits),
  *     SFENCE lives in emit_sse.c
@@ -41,7 +40,65 @@
 
 #include "dbt/emit_sse_shared.h"
 
-/* COMISS/COMISD/UCOMISS/UCOMISD: FCMP + eflags {ZF=Z, PF=V,
+/* Branch to D2 before committing the instruction. These tests preserve
+ * NZCV, including when a preceding instruction has lazy guest flags. */
+static void interpret_if_w9(i686_emit_ctx_t *e, const x86_insn_t *insn)
+{
+    size_t ok = a64_emit_cbz_w_placeholder(&e->buf, false, SSE_W9);
+    i686_emit_exit(e, I686_EXIT_UNDEF, insn->len, e->insn_pc);
+    a64_patch_cbz_w(&e->buf, ok, e->buf.count);
+    e->block_open = true;
+}
+
+/* Native conversions and comparisons require default MXCSR controls
+ * and host FPCR. Ignore guest sticky bits and start a fresh FPSR. */
+static void begin_fp(i686_emit_ctx_t *e, const x86_insn_t *insn)
+{
+    a64_buf_t *b = &e->buf;
+    a64_emit_ldr_imm_w(b, SSE_W8, A64_XCTX, 0x198U);
+    a64_emit_ubfm_w(b, SSE_W9, SSE_W8, 6U, 15U);
+    a64_emit_sub_imm_w(b, false, SSE_W9, SSE_W9, 0x7EU, 0U);
+    a64_emit(b, 0xD53B440AU); /* mrs x10, fpcr */
+    a64_emit_orr_reg_w(b, SSE_W9, SSE_W9, SSE_W10, A64_SHIFT_LSL, 0U);
+    interpret_if_w9(e, insn);
+    a64_emit(b, 0xD51B443FU); /* msr fpsr, xzr */
+}
+
+/* IXC maps directly to masked PE. Any other exception (including
+ * SQXTN saturation) needs D2 before publishing the destination. */
+static void finish_conversion(i686_emit_ctx_t *e, const x86_insn_t *insn)
+{
+    a64_buf_t *b = &e->buf;
+    a64_emit(b, 0xD53B4429U); /* mrs x9, fpsr */
+    a64_emit_movz_w(b, SSE_W10, 0x10U, 0U);
+    a64_emit_and_reg_w(b, false, SSE_W10, SSE_W10, SSE_W9, A64_SHIFT_LSL, 0U);
+    a64_emit_bic_reg_w(b, false, SSE_W9, SSE_W9, SSE_W10, A64_SHIFT_LSL, 0U);
+    interpret_if_w9(e, insn);
+    a64_emit_ldr_imm_w(b, SSE_W8, A64_XCTX, 0x198U);
+    a64_emit_orr_reg_w(b, SSE_W8, SSE_W8, SSE_W10, A64_SHIFT_LSL, 1U);
+    a64_emit_str_imm_w(b, SSE_W8, A64_XCTX, 0x198U);
+}
+
+/* FCMP does not report denormal operands with FPCR.FZ clear. Check the
+ * low lane only and leave both signed zeros on the native path. */
+static void guard_denormal(i686_emit_ctx_t *e, const x86_insn_t *insn,
+                           unsigned v, unsigned dbl)
+{
+    a64_buf_t *b = &e->buf;
+    sse_umov_d(b, SSE_W8, v, 0U);
+    a64_emit_ubfx_x_to_w(b, SSE_W9, SSE_W8, dbl ? 52U : 23U, dbl ? 11U : 8U);
+    size_t normal = a64_emit_cbz_w_placeholder(b, true, SSE_W9);
+    if (dbl) {
+        a64_emit_ubfx_x_to_w(b, SSE_W9, SSE_W8, 32U, 20U);
+        a64_emit_orr_reg_w(b, SSE_W9, SSE_W9, SSE_W8, A64_SHIFT_LSL, 0U);
+    } else {
+        a64_emit_ubfm_w(b, SSE_W9, SSE_W8, 0U, 22U);
+    }
+    interpret_if_w9(e, insn);
+    a64_patch_cbz_w(b, normal, b->count);
+}
+
+/* COMISS/COMISD/UCOMISS/UCOMISD: FCMP(E) + eflags {ZF=Z, PF=V,
  * CF=!C|V}, OF/SF/AF cleared, other bits kept, lazy_op = NONE.
  *
  * C6a seam: the park/blr/reload dance in sse_flags_sync is only
@@ -76,6 +133,7 @@ static int sse_emit_comis(i686_emit_ctx_t *e, const x86_insn_t *insn)
         sse_flags_sync(e);
         break;
     }
+    begin_fp(e, insn);
     sse_q_ldr(e, 0U, insn->modrm_reg & 7U);
     if (dbl != 0U) {
         if (insn->modrm_mod == 3U) {
@@ -84,7 +142,6 @@ static int sse_emit_comis(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_guest_addr(e, insn);
             sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
         }
-        sse_fcmp_d(b, 0U, 1U);
     } else {
         if (insn->modrm_mod == 3U) {
             sse_s_ldr(e, 1U, insn->modrm_rm & 7U);
@@ -92,8 +149,17 @@ static int sse_emit_comis(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_guest_addr(e, insn);
             sse_guest_mem(e, insn, SSE_LDR_S, 1U, 0U);
         }
-        sse_fcmp_s(b, 0U, 1U);
     }
+    guard_denormal(e, insn, 0U, dbl);
+    guard_denormal(e, insn, 1U, dbl);
+    /* FCMPE signals any NaN; FCMP signals only sNaN. FPSR.IOC and
+     * MXCSR.IE both occupy bit zero. Leave NZCV live for EFLAGS. */
+    sse_fcmp(b, dbl, insn->op == I686_OP_COMISS);
+    a64_emit(b, 0xD53B4429U); /* mrs x9, fpsr */
+    a64_emit_ldr_imm_w(b, SSE_W8, A64_XCTX, 0x198U);
+    a64_emit_ubfm_w(b, SSE_W9, SSE_W9, 0U, 0U);
+    a64_emit_orr_reg_w(b, SSE_W8, SSE_W8, SSE_W9, A64_SHIFT_LSL, 0U);
+    a64_emit_str_imm_w(b, SSE_W8, A64_XCTX, 0x198U);
 
     /* A64 FCMP: less N=1; greater NZCV=0010; equal 0110; unordered
      * 0011 (Z=0, C=1, V=1).  x86 COMIS*: ZF = Z | V (unordered sets
@@ -130,6 +196,7 @@ static int sse_emit_cvtpi2(i686_emit_ctx_t *e, const x86_insn_t *insn)
     a64_buf_t *b = &e->buf;
 
     if (insn->pfx_rep == 1U) { /* CVTSI2SS: s0 = (f32)i32, upper kept */
+        begin_fp(e, insn);
         if (insn->modrm_mod == 3U) {
             a64_emit_mov_w(b, SSE_W8, i686_w(insn->modrm_rm));
         } else {
@@ -137,6 +204,7 @@ static int sse_emit_cvtpi2(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_guest_mem(e, insn, SSE_LDR_W, SSE_W8, 0U);
         }
         sse_scvtf_s_w(b, 2U, SSE_W8);
+        finish_conversion(e, insn);
         sse_s_str(e, insn->modrm_reg & 7U, 2U);
         return 0;
     }
@@ -153,9 +221,11 @@ static int sse_emit_cvtpi2(i686_emit_ctx_t *e, const x86_insn_t *insn)
     }
     sse_q_ldr(e, 0U, insn->modrm_reg & 7U);
     if (insn->pfx_opsize == 0U) { /* CVTPI2PS: 2 x s32 -> 2 f32 */
+        begin_fp(e, insn);
         sse_mmx_file(e);
         sse_src_d_mmx(e, insn);
         sse_scvtf_2s(b, 2U, 1U);
+        finish_conversion(e, insn);
         sse_ins_s_elt(b, 0U, 0U, 2U, 0U);
         sse_ins_s_elt(b, 0U, 1U, 2U, 1U);
     } else { /* CVTPI2PD: 2 x s32 -> 2 f64 via SSHLL#0 + SCVTF */
@@ -268,29 +338,27 @@ static int sse_emit_cvttpi(i686_emit_ctx_t *e, const x86_insn_t *insn)
         e->block_open = true; /* guard exit closed it; NEON path inlines */
         return 0;
     }
-    /* CVTTPS2PI mm, xmm/m64 (plain, MMX dest) and CVTTPD2PI (66, m128/
-     * xmm src); MMX dest: tags -> valid. */
+    /* Packed MMX destination. FCVTZS.2D catches invalid int64 results,
+     * SQXTN catches the remaining int32 overflows through FPSR.QC. */
+    begin_fp(e, insn);
     if (insn->modrm_mod == 3U) {
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
     } else {
         sse_guest_addr(e, insn);
-        if (insn->pfx_opsize != 0U) {
-            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U); /* CVTTPD2PI reads m128 */
-        } else {
-            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
-        }
+        sse_guest_mem(e, insn, insn->pfx_opsize ? SSE_LDR_Q : SSE_LDR_D, 1U, 0U);
     }
-    if (insn->pfx_opsize != 0U) {
-        sse_fcvtzs_2d(b, 2U, 1U); /* 2 x f64 -> 2 x s64 */
-        sse_xtn_2s(b, 2U, 2U);    /* narrow: low 64 of v2 = 2 x s32 */
-        sse_mmx_file(e);
-        sse_str_d(b, 2U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
-        sse_mmx_tags_valid(e);
-        return 0;
+    guard_denormal(e, insn, 1U, insn->pfx_opsize);
+    sse_ext_16b(b, 2U, 1U, 1U, insn->pfx_opsize ? 8U : 4U);
+    guard_denormal(e, insn, 2U, insn->pfx_opsize);
+    if (insn->pfx_opsize) {
+        sse_fcvtzs_2d(b, 2U, 1U);
+        sse_sqxtn_2s(b, 2U, 2U);
+    } else {
+        sse_fcvtzs_2s(b, 2U, 1U);
     }
-    sse_fcvtzs_2s(b, 0U, 1U);
+    finish_conversion(e, insn);
     sse_mmx_file(e);
-    sse_str_d(b, 0U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
+    sse_str_d(b, 2U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
     sse_mmx_tags_valid(e);
     return 0;
 }
@@ -298,108 +366,48 @@ static int sse_emit_cvttpi(i686_emit_ctx_t *e, const x86_insn_t *insn)
 /* CVTPS2PD/CVTSS2SD/CVTSD2SS/CVTPD2PS (0F 5A). CVTPS2PD and CVTPD2PS
  * fully overwrite the dest, so they skip the dst preimage load and
  * write the computed scratch register through. */
-static int sse_emit_cvt_5a(i686_emit_ctx_t *e, const x86_insn_t *insn);
-
-/* NaN-lane guard for the narrowing converts below: test one double
- * lane whose bits are in xn (w_hi/w_lo/w_tmp are W scratch) and return
- * a forward branch slot taken when the lane is a NaN (exponent
- * all-ones, nonzero fraction).  The caller patches it to the D2
- * interpret-one exit.  Integer bit test only: no NZCV/FPSR side
- * effects, so pending lazy flags survive. */
-static size_t sse_guard_nan_lane(a64_buf_t *b, unsigned xn, unsigned w_hi,
-                                 unsigned w_lo, unsigned w_tmp)
-{
-    size_t to_lane_ok, to_nan;
-    a64_emit_ubfx_x_to_w(b, w_hi, xn, 32U, 32U);
-    a64_emit_ubfx_x_to_w(b, w_lo, xn, 0U, 32U);
-    a64_emit_ubfm_w(b, w_tmp, w_hi, 20U, 30U); /* exponent */
-    a64_emit_sub_imm_w(b, false, w_tmp, w_tmp, 0x7FFU, 0U);
-    to_lane_ok = a64_emit_cbz_w_placeholder(b, true, w_tmp);
-    /* Exponent all-ones: NaN iff the fraction is nonzero (an Inf lane
-     * falls through to the fast path). */
-    a64_emit_ubfm_w(b, w_tmp, w_hi, 0U, 19U);
-    a64_emit_orr_reg_w(b, w_tmp, w_tmp, w_lo, A64_SHIFT_LSL, 0U);
-    to_nan = a64_emit_cbz_w_placeholder(b, true, w_tmp);
-    a64_patch_cbz_w(b, to_lane_ok, b->count);
-    return to_nan;
-}
-
 static int sse_emit_cvt_5a(i686_emit_ctx_t *e, const x86_insn_t *insn)
 {
     a64_buf_t *b = &e->buf;
+    bool scalar = insn->pfx_rep != 0U;
+    bool narrow = scalar ? insn->pfx_rep == 2U : insn->pfx_opsize != 0U;
+    unsigned dst = insn->modrm_reg & 7U;
 
-    if (insn->pfx_rep == 0U && insn->pfx_opsize == 0U) {
-        /* CVTPS2PD: dest.2d = (double)src.s[0..1] */
-        if (insn->modrm_mod == 3U) {
-            sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
-        } else {
-            sse_guest_addr(e, insn);
-            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
-        }
-        sse_fcvtl_2d(b, 0U, 1U);
-        sse_q_str(e, insn->modrm_reg & 7U, 0U);
-    } else if (insn->pfx_rep == 0U) {
-        /* CVTPD2PS: dest.s[0..1] = (float)src.d[0..1]; bits 127:64 = 0 */
-        size_t to_nan0, to_nan1, to_done;
-        if (insn->modrm_mod == 3U) {
-            sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
-        } else {
-            sse_guest_addr(e, insn);
-            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
-        }
-        /* Host FCVTN keeps the source sign/payload (0x7FC00000 for the
-         * canonical double quiet NaN) while the interpreter
-         * canonicalizes every NaN to -QNaN 0xFFC00000
-         * (sse_round_f64_to_f32): any NaN lane takes the D2
-         * interpret-one path, which produces the exact result and
-         * MXCSR effects.  Finite lanes (including Infs) stay on the
-         * fast NEON instruction. */
-        sse_umov_d(b, 8U, 1U, 0U);
-        to_nan0 = sse_guard_nan_lane(b, 8U, SSE_W10, SSE_W11, SSE_W12);
-        sse_ext_16b(b, 2U, 1U, 1U, 8U);
-        sse_umov_d(b, 9U, 2U, 0U);
-        to_nan1 = sse_guard_nan_lane(b, 9U, SSE_W10, SSE_W11, SSE_W12);
-        sse_fcvtn_2s(b, 2U, 1U);
-        sse_ins_s_elt(b, 0U, 0U, 2U, 0U);
-        sse_ins_s_elt(b, 0U, 1U, 2U, 1U);
-        sse_ins_d_gpr(b, 0U, 1U, 31U);
-        sse_q_str(e, insn->modrm_reg & 7U, 0U);
-        to_done = a64_emit_b_cond_placeholder(b, A64_COND_AL);
-        a64_patch_cbz_w(b, to_nan0, b->count);
-        a64_patch_cbz_w(b, to_nan1, b->count);
-        i686_emit_exit(e, I686_EXIT_UNDEF, insn->len, e->insn_pc);
-        a64_patch_b_cond(b, to_done, b->count);
-        e->block_open = true; /* guard exit closed it; NEON path inlines */
-    } else if (insn->pfx_rep == 1U) { /* CVTSS2SD */
-        if (insn->modrm_mod == 3U) {
-            sse_s_ldr(e, 1U, insn->modrm_rm & 7U);
-        } else {
-            sse_guest_addr(e, insn);
-            sse_guest_mem(e, insn, SSE_LDR_S, 1U, 0U);
-        }
-        sse_fcvt_d_s(b, 2U, 1U);
-        sse_d_str(e, insn->modrm_reg & 7U, 2U);
-    } else { /* CVTSD2SS */
-        size_t to_nan, to_done;
-        if (insn->modrm_mod == 3U) {
-            sse_d_ldr(e, 1U, insn->modrm_rm & 7U);
-        } else {
-            sse_guest_addr(e, insn);
-            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
-        }
-        /* Same NaN canonicalization as CVTPD2PS above: a NaN source
-         * takes the D2 interpret-one path (exact 0xFFC00000 result and
-         * MXCSR effects); finite sources convert natively. */
-        sse_umov_d(b, 8U, 1U, 0U);
-        to_nan = sse_guard_nan_lane(b, 8U, SSE_W10, SSE_W11, SSE_W12);
-        sse_fcvt_s_d(b, 2U, 1U);
-        sse_s_str(e, insn->modrm_reg & 7U, 2U);
-        to_done = a64_emit_b_cond_placeholder(b, A64_COND_AL);
-        a64_patch_cbz_w(b, to_nan, b->count);
-        i686_emit_exit(e, I686_EXIT_UNDEF, insn->len, e->insn_pc);
-        a64_patch_b_cond(b, to_done, b->count);
-        e->block_open = true; /* guard exit closed it; NEON path inlines */
+    if (narrow) begin_fp(e, insn);
+    if (insn->modrm_mod == 3U) {
+        sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
+    } else {
+        sse_guest_addr(e, insn);
+        enum sse_access load = scalar ? (narrow ? SSE_LDR_D : SSE_LDR_S)
+                                      : (narrow ? SSE_LDR_Q : SSE_LDR_D);
+        sse_guest_mem(e, insn, load, 1U, 0U);
     }
+    if (!narrow) {
+        if (scalar) {
+            sse_fcvt_d_s(b, 2U, 1U);
+            sse_d_str(e, dst, 2U);
+        } else {
+            sse_fcvtl_2d(b, 2U, 1U);
+            sse_q_str(e, dst, 2U);
+        }
+        return 0;
+    }
+    /* Let D2 canonicalize NaNs. Check both lanes for packed converts.
+     * FCVTN clears the upper half as required by CVTPD2PS. */
+    for (unsigned i = 0; i < (scalar ? 1U : 2U); i++) {
+        sse_umov_d(b, SSE_W8, 1U, i);
+        a64_emit_ubfx_x_to_w(b, SSE_W9, SSE_W8, 52U, 11U);
+        a64_emit_sub_imm_w(b, false, SSE_W9, SSE_W9, 0x7FFU, 0U);
+        size_t finite = a64_emit_cbz_w_placeholder(b, true, SSE_W9);
+        i686_emit_exit(e, I686_EXIT_UNDEF, insn->len, e->insn_pc);
+        a64_patch_cbz_w(b, finite, b->count);
+        e->block_open = true;
+    }
+    if (scalar) sse_fcvt_s_d(b, 2U, 1U);
+    else sse_fcvtn_2s(b, 2U, 1U);
+    finish_conversion(e, insn);
+    if (scalar) sse_s_str(e, dst, 2U);
+    else sse_q_str(e, dst, 2U);
     return 0;
 }
 

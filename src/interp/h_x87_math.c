@@ -645,70 +645,21 @@ void i686_x87_op_fprem(i686_ctx_t *ctx, int ieee)
         return;
     }
 
-    unsigned c0 = 0;
-    unsigned c1 = 0;
-    unsigned c3 = 0;
+    /* Binary64 operands widen exactly. Reduce the integer significands
+     * in both modes so the quotient bits survive even a 63-bit shift.
+     * Neither FPREM nor FPREM1 reports a precision exception. */
+    uint8_t a[10], b[10], r[10];
+    uint32_t qq;
+    bool complete;
 
-    if (ctx->x87_80) {
-        uint8_t a[10];
-        uint8_t b[10];
-        uint8_t r[10];
-        uint32_t qq = 0;
-        bool complete;
-        unsigned exc;
-
-        x87_get_ext80(ctx, 0, a);
-        x87_get_ext80(ctx, 1, b);
-        exc = ieee ? x87_80_fprem1(r, a, b, &qq, &complete)
-                   : x87_80_fprem(r, a, b, &qq, &complete);
-        /* R7-30: an unmasked raise inhibits the store/CC below. */
-        if (x87_exc_raise(ctx, exc) != I686_INTERP_CONTINUE) {
-            return;
-        }
-        x87_set_ext80(ctx, 0, r);
-        if (complete) {
-            c1 = qq & 1U;
-            c3 = (qq >> 1) & 1U;
-            c0 = (qq >> 2) & 1U;
-        }
-        set_cc(ctx, c0, c1, complete ? 0U : 1U, c3);
+    x87_get_ext80(ctx, 0, a);
+    x87_get_ext80(ctx, 1, b);
+    unsigned exc = ieee ? x87_80_fprem1(r, a, b, &qq, &complete)
+                        : x87_80_fprem(r, a, b, &qq, &complete);
+    if (x87_exc_raise(ctx, exc) != I686_INTERP_CONTINUE) {
         return;
     }
-    {
-        double a = x87_get_f64(ctx, 0);
-        double b = x87_get_f64(ctx, 1);
-        double q;
-        double r;
-
-        if (isnan(a) || isnan(b) || isinf(a) || b == 0.0) {
-            if (!isnan(a) && !isnan(b)) {
-                /* R7-30: an unmasked raise inhibits the
-                 * store/CC below. */
-                if (x87_exc_raise(ctx, SW_IE) !=
-                    I686_INTERP_CONTINUE) {
-                    return;
-                }
-            }
-            x87_set_f64(ctx, 0, (double)NAN);
-            set_cc(ctx, 1, 0, 0, 1);
-            return;
-        }
-        q = ieee ? nearbyint(a / b) : trunc(a / b);
-        r = ieee ? remainder(a, b) : fmod(a, b);
-        /* R7-30: an unmasked raise inhibits the store below. */
-        if (r != a && x87_exc_raise(ctx, SW_PE) !=
-            I686_INTERP_CONTINUE) {
-            return;
-        }
-        x87_set_f64(ctx, 0, r);
-        {
-            double q8 = fmod(q, 8.0);
-            uint32_t qq = (uint32_t)(q8 < 0.0 ? q8 + 8.0 : q8);
-
-            c1 = qq & 1U;
-            c3 = (qq >> 1) & 1U;
-            c0 = (qq >> 2) & 1U;
-        }
-        set_cc(ctx, c0, c1, 0, c3);
-    }
+    x87_set_ext80(ctx, 0, r);
+    if (!complete) qq = 0;
+    set_cc(ctx, (qq >> 2) & 1U, qq & 1U, !complete, (qq >> 1) & 1U);
 }

@@ -61,72 +61,49 @@ bool sse_daz(const i686_ctx_t *ctx)
 }
 
 /* ------------------------------------------------------------------ */
-/* double -> float32 under MXCSR RC/FTZ + flags                        */
+/* Binary32 arithmetic and conversion under MXCSR RC/FTZ              */
 /* ------------------------------------------------------------------ */
+
+/* Run a single binary32 operation at guest precision. Volatile operands
+ * and result keep the operation between the two fenv calls, even when
+ * the compiler otherwise assumes round-to-nearest. */
+static void begin_f32(const i686_ctx_t *ctx, fenv_t *saved)
+{
+    static const int mode[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+
+    (void)feholdexcept(saved);
+    (void)fesetround(mode[sse_round_mode(ctx)]);
+}
+
+static uint32_t finish_f32(i686_ctx_t *ctx, const fenv_t *saved, float result)
+{
+    int flags = fetestexcept(FE_INEXACT | FE_OVERFLOW | FE_UNDERFLOW);
+    uint32_t bits = f32_bits(result);
+
+    (void)fesetenv(saved);
+    if (flags & FE_INEXACT) ctx->sse_raised |= MXCSR_PE;
+    if (flags & FE_OVERFLOW) ctx->sse_raised |= MXCSR_OE;
+    if (flags & FE_UNDERFLOW) ctx->sse_raised |= MXCSR_UE;
+    if (f32_den(bits) && sse_ftz(ctx)) {
+        ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
+        return bits & 0x80000000u;
+    }
+    return bits;
+}
 
 static uint32_t sse_round_f64_to_f32(i686_ctx_t *ctx, double d)
 {
-    float f;
-    uint32_t fb;
+    fenv_t saved;
     uint64_t db = f64_bits(d);
-    unsigned rc = sse_round_mode(ctx);
-    unsigned mag;
 
     if (f64_nan(db)) {
+        if (f64_snan(db)) ctx->sse_raised |= MXCSR_IE;
         return F32_QNAN_INDEF;
     }
-    if ((db & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull) {
-        return (db >> 63) != 0U ? F32_NEG_INF : F32_POS_INF;
-    }
-
-    f = (float)d;
-    /* I686-R5-1: (float)d rounds to nearest-even, which may already lie
-     * on the desired side of the exact value d. Step only when the
-     * nearest result is on the wrong side of d. */
-    if ((double)f != d && rc != 0U) {
-        if (rc == 1U) {
-            if ((double)f > d) {
-                f = nextafterf(f, -INFINITY);
-            }
-        } else if (rc == 2U) {
-            if ((double)f < d) {
-                f = nextafterf(f, INFINITY);
-            }
-        } else {
-            if (fabs((double)f) > fabs(d)) {
-                f = nextafterf(f, 0.0f);
-            }
-        }
-    }
-    fb = f32_bits(f);
-    mag = fb & 0x7FFFFFFFu;
-
-    if (mag >= 0x7F800000u) {
-        ctx->sse_raised |= MXCSR_OE | MXCSR_PE;
-        if (rc == 0U || (rc == 2U && d > 0.0) || (rc == 1U && d < 0.0)) {
-            return (d < 0.0) ? F32_NEG_INF : F32_POS_INF;
-        }
-        return (d < 0.0) ? (F32_MAX_BITS | 0x80000000u) : F32_MAX_BITS;
-    }
-
-    if (mag < 0x00800000u) {
-        if ((db & 0x7FFFFFFFFFFFFFFFull) == 0U) {
-            return fb;
-        }
-        if (sse_ftz(ctx)) {
-            ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
-            return fb & 0x80000000u;
-        }
-        if ((double)f32_from(fb) != d) {
-            ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
-        }
-        return fb;
-    }
-
-    if ((double)f32_from(fb) != d) {
-        ctx->sse_raised |= MXCSR_PE;
-    }
-    return fb;
+    begin_f32(ctx, &saved);
+    volatile double src = d;
+    volatile float result = (float)src;
+    return finish_f32(ctx, &saved, result);
 }
 
 /* ------------------------------------------------------------------ */
@@ -142,7 +119,7 @@ static int f32_same_inf_sign(uint32_t a, uint32_t b)
 
 static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
 {
-    double da, db, dr = 0.0;
+    fenv_t saved;
 
     a = sse_f32_src(ctx, a);
     b = sse_f32_src(ctx, b);
@@ -155,8 +132,7 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
         return f32_quiet(pick);
     }
 
-    da = (double)f32_from(a);
-    db = (double)f32_from(b);
+    volatile float da = f32_from(a), db = f32_from(b), dr = 0.0f;
 
     if (k == FOP_DIV && db == 0.0) {
         if (da == 0.0) {
@@ -174,6 +150,7 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
         return F32_QNAN_INDEF;
     }
 
+    begin_f32(ctx, &saved);
     switch (k) {
     case FOP_ADD: dr = da + db; break;
     case FOP_SUB: dr = da - db; break;
@@ -181,7 +158,7 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
     case FOP_DIV: dr = da / db; break;
     default: break;
     }
-    return sse_round_f64_to_f32(ctx, dr);
+    return finish_f32(ctx, &saved, dr);
 }
 
 static int f64_same_inf_sign(uint64_t a, uint64_t b)
@@ -768,7 +745,10 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
         if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
         }
-        mm_wr(ctx, insn->modrm_reg, out);
+        /* D2 replay must publish the same physical MMX register and
+         * all-valid tag word as the native conversion, only on success. */
+        mmx_set(ctx, insn->modrm_reg, out);
+        ctx->ftag = 0;
     }
     return sse_done_nocheck(ctx, insn);
 }

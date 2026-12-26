@@ -44,9 +44,7 @@
  * interpreter), and — R7-51 — ADD/SUB/MUL/DIV PS/PD/SS/SD plus the
  * CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ row (guest rounding/status/result
  * semantics unmet). See the shared header and emit_sse2.c for the rows
- * owned there. Remaining known v1 deviations (CVTTPS2PI/CVTTPD2PI
- * saturation, TSO plain Q stores, MMX tag rules) are documented in
- * emit_sse_shared.h and unchanged.
+ * owned there.
  */
 
 #include <stdint.h>
