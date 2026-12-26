@@ -13,6 +13,10 @@
 #include "os/host_errno.h"
 #include "sys_misc_internal.h"
 #include "rt32/rt32_vm_internal.h"
+#ifdef __linux__
+#include "os/wake_signal.h"
+#include <pthread.h>
+#endif
 
 /* Guest MAP_* -> host MAP_*: identical bits; x86-only hints stripped.
  * File-local for now (shared export deferred per the lane card). */
@@ -37,13 +41,6 @@ static int64_t host_epoll_create(int size)
 static int64_t host_epoll_ctl(int epfd, int op, int fd, i686_host_epoll_event_t *events)
 {
     return fixup((int64_t)epoll_ctl(epfd, op, fd, events));
-}
-
-static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int maxevents,
-                               int timeout_ms)
-{
-    return fixup((int64_t)epoll_wait(epfd, events,
-                                     maxevents, timeout_ms));
 }
 
 static int64_t host_sysinfo(uint8_t *out112)
@@ -78,16 +75,6 @@ static int64_t host_epoll_ctl(int epfd, int op, int fd, i686_host_epoll_event_t 
     (void)op;
     (void)fd;
     (void)events;
-    return i686_host_error(ENOSYS);
-}
-
-static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int maxevents,
-                               int timeout_ms)
-{
-    (void)epfd;
-    (void)events;
-    (void)maxevents;
-    (void)timeout_ms;
     return i686_host_error(ENOSYS);
 }
 
@@ -436,26 +423,58 @@ static int64_t r_epoll_ctl(i686_ctx_t *ctx)
                           (int)ctx->gpr[I686_REG_EDX], &host_ev);
 }
 
+/* A sender publishes the guest bit before sending the wake signal.
+ * Block that signal across the guest mask swap and pending check, then
+ * atomically restore the original host mask as the kernel starts waiting.
+ * The guest mask must never be installed as the host mask. */
+static int64_t epoll_wait_masked(i686_ctx_t *ctx, int epfd,
+                                 i686_host_epoll_event_t *events, int count,
+                                 int timeout_ms, uint32_t mask_va, uint32_t size)
+{
+#ifdef __linux__
+    sigset_t wake, saved;
+    if (sigemptyset(&wake) || sigaddset(&wake, I686RT_HOST_WAKE_SIG))
+        return i686_host_error(errno);
+    int rc = pthread_sigmask(SIG_BLOCK, &wake, &saved);
+    if (rc) return i686_host_error(rc);
+#else
+    (void)epfd; (void)events; (void)count; (void)timeout_ms;
+#endif
+    uint64_t old = 0;
+    int64_t r = wait_mask_begin(ctx, mask_va, size, &old);
+    if (r == 0) {
+#ifdef __linux__
+        if (!mask_va && pselect_deliverable(ctx, __atomic_load_n(&ctx->sig_mask,
+                                                                  __ATOMIC_SEQ_CST)))
+            r = -EINTR;
+        else
+            r = fixup(epoll_pwait(epfd, events, count, timeout_ms, &saved));
+#else
+        r = i686_host_error(ENOSYS);
+#endif
+        if (mask_va) wait_mask_end(ctx, old, r);
+    }
+#ifdef __linux__
+    rc = pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    if (rc) return i686_host_error(rc);
+#endif
+    return r;
+}
+
 static int64_t do_epoll_wait(i686_ctx_t *ctx, uint32_t epfd, uint32_t ev_va,
                              uint32_t maxevents, int32_t timeout_ms,
                              uint32_t mask_va, uint32_t sigsetsize)
 {
     i686_host_epoll_event_t *host_arr = NULL;
     uint8_t *guest_arr = NULL;
-    uint64_t old = 0;
 
     if ((int32_t)maxevents <= 0 || maxevents > (INT32_MAX / I686_HOST_EPOLL_SZ)) {
         return -EINVAL;
     }
     host_arr = malloc((size_t)maxevents * I686_HOST_EPOLL_SZ);
     if (host_arr == NULL) return -ENOMEM;
-    int e = wait_mask_begin(ctx, mask_va, sigsetsize, &old);
-    if (e != 0) {
-        free(host_arr);
-        return e;
-    }
-    int64_t r = host_epoll_wait((int)epfd, host_arr, (int)maxevents, (int)timeout_ms);
-    if (mask_va) wait_mask_end(ctx, old, r);
+    int64_t r = epoll_wait_masked(ctx, (int)epfd, host_arr, (int)maxevents,
+                                  timeout_ms, mask_va, sigsetsize);
     if (r > 0) {
         guest_arr = (uint8_t *)malloc((size_t)r * 12u);
         if (guest_arr == NULL) {

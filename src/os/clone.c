@@ -11,7 +11,7 @@
 #include "os/host_errno.h"
 #include <errno.h>
 #include <pthread.h>
-#include <signal.h>
+#include "os/wake_signal.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,8 +204,6 @@ struct clone_arg {
  * buffer.  No SA_RESTART, deliberately: the EINTR is the point (the
  * same EINTR a native kernel produces for an interrupting guest
  * signal). */
-
-#define I686RT_HOST_WAKE_SIG SIGUSR1
 
 static pthread_once_t s_wake_once = PTHREAD_ONCE_INIT;
 
