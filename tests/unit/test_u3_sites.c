@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "dbt/aot/aot.h"
@@ -100,7 +101,7 @@ static void t_site_ring(void)
 static void t_aot_roundtrip(void)
 {
     uint8_t code[64];
-    uint8_t buf[512];
+    _Alignas(dbt_mem_site_t) uint8_t buf[512];
     dbt_mem_site_t sites[2];
     i686_aot_block_hdr_t hdr;
     const uint8_t *rcode;
@@ -129,6 +130,28 @@ static void t_aot_roundtrip(void)
     CHECK(rsites[0].sp_rollback_delta == -4, "aot site0 rollback");
     CHECK(rsites[1].width == 2u, "aot site1 width");
 
+    static i686_ctx_t other;
+    other.personality = I686_OS2;
+    memcpy(buf + offsetof(i686_aot_block_hdr_t, personality),
+           &other.personality, sizeof other.personality);
+    CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL),
+          "aot tampered personality rejected even in matching context");
+    other.personality = I686_LINUX;
+    memcpy(buf + offsetof(i686_aot_block_hdr_t, personality),
+           &other.personality, sizeof other.personality);
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        other.aot_personality_hash = UINT64_C(1) << shift;
+        memcpy(buf + offsetof(i686_aot_block_hdr_t, abi_hash),
+               &other.aot_personality_hash, sizeof other.aot_personality_hash);
+        CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL),
+              "aot tampered ABI hash rejected in matching context");
+    }
+    memset(buf + offsetof(i686_aot_block_hdr_t, abi_hash), 0, sizeof hdr.abi_hash);
+    memmove(buf + 1, buf, n);
+    CHECK(!i686_aot_read_block(buf + 1, n, NULL, NULL, &rsites),
+          "aot misaligned site address rejected");
+    memmove(buf, buf + 1, n);
+
     /* Corruption anywhere rejects the whole entry. */
     buf[n / 2] ^= 0xFFu;
     CHECK(i686_aot_read_block(buf, n, NULL, NULL, NULL) == 0u,
@@ -147,8 +170,16 @@ static void t_aot_roundtrip(void)
 
 static void t_regime_file(void)
 {
-    void *before;
-    void *after;
+    void *before = NULL;
+    FILE *file = tmpfile();
+    CHECK(file != NULL, "temporary COW backing");
+    if (!file) return;
+    CHECK(rt_host_map_anon(NULL, 8192u, RT_PROT_READ | RT_PROT_WRITE,
+                           0, 0, &before) == 0 && before, "map COW staging pages");
+    if (!before) { fclose(file); return; }
+    const uint64_t arena = (uintptr_t)before - 0x08048000u;
+    CHECK(pwrite(fileno(file), "A", 1, 0) == 1 &&
+          pwrite(fileno(file), "Z", 1, 8191) == 1, "seed both COW pages");
     size_t promoted;
     CHECK(i686_vm_regime_for_host_page(4096u) == I686_VM_REGIME_A1,
           "4K selects A1");
@@ -156,15 +187,21 @@ static void t_regime_file(void)
           "16K selects A2");
     CHECK(i686_vm_regime_for_host_page(65536u) == I686_VM_REGIME_A2,
           "64K selects A2");
-    CHECK(i686_vm_file_init(0x100000000ULL) == 0, "vm_file init");
+    CHECK(i686_vm_file_init(arena) == 0, "vm_file init");
     i686_vm_file_set_prot(0x08048000u, 8192u, 0x03u);
     CHECK(i686_vm_file_prot(0x08048000u) == 0x03u, "prot sticks");
-    i686_vm_file_set_state(0x08048000u, 8192u, 1u); /* COW_CLEAN */
-    before = (void *)(uintptr_t)(0x100000000ULL + 0x08048000ULL);
+    CHECK(!i686_vm_file_map_private(arena, 0x08048000u, 8192u, fileno(file), 0),
+          "map two private pages");
+    volatile uint8_t *p = before;
+    CHECK(p[0] == 'A' && p[8191] == 'Z', "private map populated");
     promoted = i686_vm_file_promote_cow(0x08048000u, 8192u);
-    after = (void *)(uintptr_t)(0x100000000ULL + 0x08048000ULL);
     CHECK(promoted == 2u, "two pages promoted");
-    CHECK(before == after, "HVA stable across COW promotion");
+    CHECK(p[0] == 'A' && p[8191] == 'Z', "original HVA retains both pages");
+    p[0] = 'B';
+    char ch;
+    CHECK(p[0] == 'B' && pread(fileno(file), &ch, 1, 0) == 1 && ch == 'A',
+          "original HVA writable and private after promotion");
+    CHECK(!rt_host_unmap(before, 8192u) && !fclose(file), "release private map");
     CHECK(i686_vm_file_state(0x08048000u) == 2u, "state is DIRTY");
     CHECK(i686_vm_file_promote_cow(0x08048000u, 8192u) == 0u,
           "second promotion is empty");
@@ -337,41 +374,55 @@ static void t_backend_futex(void)
 }
 
 struct wake_case {
-    _Atomic uint32_t cell;
-    rt_futex_key_t key;
+    _Atomic uint32_t *cell;
+    uint32_t mask;
     int64_t result;
 };
 
-static void *futex_waker(void *arg)
+static void *futex_waiter(void *arg)
 {
     struct wake_case *w = arg;
-    struct timespec nap = {0, 50000000L};
-    while (nanosleep(&nap, &nap) < 0 && errno == EINTR) {}
-    atomic_store(&w->cell, 200u);
-    w->result = rt_host_futex_wake_bitset(&w->cell, &w->key, 1, UINT32_MAX);
+    struct timespec ts = {3, 0};
+    w->result = rt_host_futex_wait_bitset(w->cell, NULL, 100u, &ts, 0, 0,
+                                          w->mask, NULL, 0u);
     return NULL;
 }
 
 static void t_backend_futex_threaded(void)
 {
-    struct wake_case w = {.cell = 100u, .key.kind = RT_FUTEX_KEY_PRIVATE};
-    struct timespec ts = {5, 0}, start, end;
-    pthread_t th;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "wake timer");
-    int err = pthread_create(&th, NULL, futex_waker, &w);
-    CHECK(!err, "waker spawns");
-    if (err) return;
-    int64_t rc = rt_host_futex_wait_bitset(&w.cell, &w.key, 100u, &ts,
-                                           0, 0, UINT32_MAX, NULL, 0u);
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0, "wake timer end");
-    CHECK(rc == 0 && atomic_load(&w.cell) == 200u, "waiter woke with new value");
-    CHECK(elapsed_ns(start, end) < INT64_C(5000000000), "wake before deadline");
-    CHECK(pthread_join(th, NULL) == 0, "waker joins");
-#ifdef __linux__
-    CHECK(w.result == 1, "Linux woke one waiter");
-#else
-    CHECK(w.result == 0, "Darwin wake succeeded");
-#endif
+    _Atomic uint32_t src = 100, dst = 0, last = 0;
+    struct wake_case w[3] = {{&src, 1, -1}, {&src, 2, -1}, {&src, 2, -1}};
+    pthread_t th[3];
+    uint32_t cmp = 99;
+    CHECK(rt_host_futex_requeue(&src, NULL, 0, &dst, NULL, 1, &cmp) == -11,
+          "compare mismatch rejects requeue");
+    cmp = 100;
+    unsigned started = 0;
+    while (started < 3 && !pthread_create(&th[started], NULL, futex_waiter,
+                                         &w[started])) ++started;
+    CHECK(started == 3, "waiters spawned");
+    /* A counted move proves admission. Never change the compared word
+     * while a late waiter could still be entering the kernel. */
+    int moved = 0;
+    struct timespec nap = {0, 1000000L};
+    for (int retry = 0; moved < 3 && retry < 1000; ++retry) {
+        int64_t n = rt_host_futex_requeue(&src, NULL, 0, &dst, NULL, 1, &cmp);
+        if (n < 0 || n > 1) break;
+        moved += (int)n;
+        if (!n) nanosleep(&nap, NULL);
+    }
+    CHECK(moved == 3, "all three waiters admitted and requeued one at a time");
+    CHECK(rt_host_futex_wake_bitset(&src, NULL, 3, UINT32_MAX) == 0,
+          "source empty after requeue");
+    CHECK(rt_host_futex_wake_bitset(&dst, NULL, 3, 4) == 0, "no matching bit");
+    CHECK(rt_host_futex_wake_bitset(&dst, NULL, 1, 2) == 1, "limit one of two");
+    CHECK(rt_host_futex_wake_bitset(&dst, NULL, 3, 2) == 1, "only matching bit");
+    cmp = 0;
+    CHECK(rt_host_futex_requeue(&dst, NULL, 1, &last, NULL, 1, &cmp) == 1,
+          "requeue counts woken waiter");
+    CHECK(rt_host_futex_wake_bitset(&last, NULL, 1, 1) == 0, "wake before move");
+    for (unsigned i = 0; i < started; ++i)
+        CHECK(!pthread_join(th[i], NULL) && w[i].result == 0, "waiter woke successfully");
 }
 
 static void t_backend_epoll(void)
@@ -404,6 +455,28 @@ static void t_backend_epoll(void)
     CHECK(rt_host_epoll_ctl(epfd, 2, fds[0], NULL) == 0, "epoll del");
     (void)close(fds[0]);
     (void)close(fds[1]);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0) {
+        event.events = 5;
+        CHECK(!rt_host_epoll_ctl(epfd, 1, fds[0], &event), "add read/write");
+        CHECK(write(fds[1], "y", 1) == 1, "socket readable");
+        for (int limit = 4; limit >= 1; limit -= 3) {
+            n = rt_host_epoll_pwait(epfd, events, limit, 100, NULL, NULL, 0);
+            CHECK(n == 1 && events[0].events == 5 && events[0].data.u64 == cookie,
+                  "one combined event per registration");
+        }
+        event.events = 1;
+        event.data.u64++;
+        CHECK(!rt_host_epoll_ctl(epfd, 3, fds[0], &event), "remove write interest");
+        n = rt_host_epoll_pwait(epfd, events, 4, 100, NULL, NULL, 0);
+        CHECK(n == 1 && events[0].events == 1 && events[0].data.u64 == cookie + 1,
+              "modified registration");
+        CHECK(read(fds[0], &byte, 1) == 1, "drain socket");
+        CHECK(!rt_host_epoll_pwait(epfd, events, 4, 0, NULL, NULL, 0),
+              "deleted write filter stays silent");
+        CHECK(!rt_host_epoll_ctl(epfd, 2, fds[0], NULL), "remove socket");
+        close(fds[0]);
+        close(fds[1]);
+    } else CHECK(0, "socket pair");
 #ifdef __linux__
     (void)close((int)epfd);
 #endif

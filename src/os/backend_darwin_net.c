@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "i686rt.h"
 #include "os/host_errno.h"
 #include "os/backend.h"
 #include "os/backend_futex_time.h"
@@ -44,7 +45,6 @@ extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 
 #define I686_UL_COMPARE_AND_WAIT 1u
-#define I686_ULF_WAKE_ALL 0x100u
 
 /* Linux epoll constants mirrored for the kqueue emulation. */
 #define I686_EPOLLIN 0x001u
@@ -65,6 +65,7 @@ typedef struct {
 
 typedef struct {
     int kq;
+    unsigned cursor;
     i686_epoll_slot_t slots[I686_EPOLL_MAX];
 } i686_epoll_set_t;
 
@@ -348,70 +349,54 @@ static i686_epoll_slot_t *epoll_find(i686_epoll_set_t *set, int fd)
     return NULL;
 }
 
+static int epoll_filter(int kq, int fd, i686_epoll_slot_t *slot,
+                        uint32_t bit, uint32_t mask)
+{
+    struct kevent change;
+    int filter = bit == I686_EPOLLIN ? EVFILT_READ : EVFILT_WRITE;
+    EV_SET(&change, (uintptr_t)fd, filter, (mask & bit) ? EV_ADD : EV_DELETE,
+           0, 0, slot);
+    if (!kevent(kq, &change, 1, NULL, 0, NULL)) return 0;
+    if (!(mask & bit) && errno == ENOENT) return 0;
+    return i686_host_error(errno);
+}
+
 int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
                           const void *linux_epoll_event)
 {
     i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
     const i686_host_epoll_event_t *ev = linux_epoll_event;
-    i686_epoll_slot_t *slot;
-    struct kevent kev[2];
-    int n = 0;
-    if (set == NULL) {
-        return -EINVAL;
-    }
+    if (!set || (op != I686_EPOLL_CTL_DEL && !ev)) return -EINVAL;
+    i686_epoll_slot_t *slot = epoll_find(set, fd);
     if (op == I686_EPOLL_CTL_ADD) {
-        size_t i;
-        if (ev == NULL || epoll_find(set, fd) != NULL) {
-            return -EEXIST;
-        }
-        slot = NULL;
-        for (i = 0u; i < I686_EPOLL_MAX; i++) {
-            if (set->slots[i].used == 0) {
+        if (slot) return -EEXIST;
+        for (unsigned i = 0; i < I686_EPOLL_MAX; ++i) {
+            if (!set->slots[i].used) {
                 slot = &set->slots[i];
                 break;
             }
         }
-        if (slot == NULL) {
-            return -ENOSPC;
-        }
-        slot->used = 1;
-        slot->fd = fd;
-        slot->events = ev->events;
-        slot->data = ev->data.u64;
-    } else if (op == I686_EPOLL_CTL_MOD) {
-        if (ev == NULL) {
-            return -EINVAL;
-        }
-        slot = epoll_find(set, fd);
-        if (slot == NULL) {
-            return -ENOENT;
-        }
-        slot->events = ev->events;
-        slot->data = ev->data.u64;
-    } else if (op == I686_EPOLL_CTL_DEL) {
-        slot = epoll_find(set, fd);
-        if (slot == NULL) {
-            return -ENOENT;
-        }
-        EV_SET(&kev[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        EV_SET(&kev[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        (void)kevent(set->kq, kev, 2, NULL, 0, NULL);
-        slot->used = 0;
-        return 0;
-    } else {
-        return -EINVAL;
+        if (!slot) return -ENOSPC;
+    } else if (op == I686_EPOLL_CTL_MOD || op == I686_EPOLL_CTL_DEL) {
+        if (!slot) return -ENOENT;
+    } else return -EINVAL;
+
+    uint32_t mask = op == I686_EPOLL_CTL_DEL ? 0 : ev->events;
+    uint32_t changed = mask ^ slot->events;
+    if (changed & I686_EPOLLIN) {
+        int rc = epoll_filter(set->kq, fd, slot, I686_EPOLLIN, mask);
+        if (rc) return rc;
     }
-    if ((slot->events & I686_EPOLLIN) != 0u) {
-        EV_SET(&kev[n], (uintptr_t)fd, EVFILT_READ, EV_ADD, 0, 0, slot);
-        n++;
+    if (changed & I686_EPOLLOUT) {
+        int rc = epoll_filter(set->kq, fd, slot, I686_EPOLLOUT, mask);
+        if (rc) {
+            if (changed & I686_EPOLLIN)
+                (void)epoll_filter(set->kq, fd, slot, I686_EPOLLIN, slot->events);
+            return rc;
+        }
     }
-    if ((slot->events & I686_EPOLLOUT) != 0u) {
-        EV_SET(&kev[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD, 0, 0, slot);
-        n++;
-    }
-    if (n > 0 && kevent(set->kq, kev, n, NULL, 0, NULL) != 0) {
-        return (int64_t)i686_host_error(errno);
-    }
+    if (op == I686_EPOLL_CTL_DEL) memset(slot, 0, sizeof *slot);
+    else *slot = (i686_epoll_slot_t){1, fd, mask, ev->data.u64};
     return 0;
 }
 
@@ -422,7 +407,9 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
 {
     i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
     i686_host_epoll_event_t *out = linux_epoll_events_out;
-    struct kevent evts[I686_EPOLL_MAX];
+    /* A registration can produce two filters, even with maxevents == 1. */
+    struct kevent evts[2 * I686_EPOLL_MAX];
+    uint32_t ready[I686_EPOLL_MAX] = {0};
     struct timespec ts;
     struct timespec *tsp = NULL;
     int n;
@@ -440,14 +427,14 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
         ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
         tsp = &ts;
     }
-    n = kevent(set->kq, NULL, 0, evts, maxevents, tsp);
+    n = kevent(set->kq, NULL, 0, evts, 2 * I686_EPOLL_MAX, tsp);
     if (n < 0) {
         return (int64_t)i686_host_error(errno);
     }
-    for (i = 0; i < n && got < maxevents; i++) {
+    for (i = 0; i < n; i++) {
         i686_epoll_slot_t *slot = (i686_epoll_slot_t *)evts[i].udata;
         uint32_t re = 0u;
-        if (slot == NULL) {
+        if (!slot || !slot->used || (uintptr_t)slot->fd != evts[i].ident) {
             continue;
         }
         if (evts[i].filter == EVFILT_READ) {
@@ -462,13 +449,17 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
         if ((evts[i].flags & EV_EOF) != 0) {
             re |= I686_EPOLLHUP;
         }
-        out[got].events = re & slot->events;
-        if ((re & (I686_EPOLLERR | I686_EPOLLHUP)) != 0u) {
-            out[got].events |= re & (I686_EPOLLERR | I686_EPOLLHUP);
-        }
-        out[got].pad = 0u;
-        out[got].data.u64 = slot->data;
-        got++;
+        ready[slot - set->slots] |= re & (slot->events | I686_EPOLLERR | I686_EPOLLHUP);
+    }
+    /* Rotate among level-triggered registrations when the buffer fills. */
+    unsigned start = set->cursor;
+    for (unsigned j = 0; j < I686_EPOLL_MAX && got < maxevents; ++j) {
+        unsigned index = (start + j) % I686_EPOLL_MAX;
+        if (!ready[index]) continue;
+        out[got].events = ready[index];
+        out[got].pad = 0;
+        out[got++].data.u64 = set->slots[index].data;
+        set->cursor = (index + 1) % I686_EPOLL_MAX;
     }
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;
@@ -501,84 +492,132 @@ static int futex_remaining_us(clockid_t clk, const struct timespec *deadline,
     return 0;
 }
 
-int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
-                                  const rt_futex_key_t *key,
-                                  uint32_t host_endian_val,
-                                  const struct timespec *timeout,
+/* One private wait word per sleeper. Queue membership, comparison and
+ * changes of key are serialized. A wake that wins before __ulock_wait
+ * changes the word, so the subsequent sleep cannot miss it. */
+struct darwin_waiter {
+    struct darwin_waiter *next;
+    rt_futex_key_t key;
+    uint32_t mask;
+    _Atomic uint32_t signaled;
+};
+
+static _Atomic uint32_t queue_lock;
+static struct darwin_waiter *waiters;
+
+void i686_darwin_futex_fork_child(void)
+{
+    /* Other threads' stack records no longer exist in the child. */
+    waiters = NULL;
+    atomic_store(&queue_lock, 0);
+}
+
+static rt_futex_key_t futex_key(_Atomic uint32_t *addr, const rt_futex_key_t *key)
+{
+    rt_futex_key_t k = key ? *key : (rt_futex_key_t){.kind = RT_FUTEX_KEY_PRIVATE};
+    if (k.kind == RT_FUTEX_KEY_PRIVATE) k.offset = (uintptr_t)addr;
+    return k;
+}
+
+static bool same_futex(rt_futex_key_t a, rt_futex_key_t b)
+{
+    return a.kind == b.kind && a.owner_id == b.owner_id &&
+           a.mount_id == b.mount_id && a.offset == b.offset;
+}
+
+int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *addr, const rt_futex_key_t *key,
+                                  uint32_t value, const struct timespec *timeout,
                                   int is_abs_timeout, int clock_realtime,
                                   uint32_t bitset, rt_worker_sync_t *ws,
                                   uint32_t expected_seq)
 {
     struct timespec deadline;
     clockid_t clk = clock_realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-    (void)key;
     if (!bitset) return -EINVAL;
-    if (!lease_valid(ws, expected_seq)) return -EINTR;
-    if (atomic_load(pinned_host_uaddr) != host_endian_val)
-        return i686_host_error(EAGAIN);
     if (timeout) {
         int err = futex_deadline(timeout, is_abs_timeout, clk, &deadline);
         if (err) return err;
     }
-    for (;;) {
-        uint32_t timeout_us = 0;
+    struct darwin_waiter w = {.key = futex_key(addr, key), .mask = bitset};
+    i686_spin_lock(&queue_lock);
+    if (atomic_load(addr) != value) {
+        i686_spin_unlock(&queue_lock);
+        return i686_host_error(EAGAIN);
+    }
+    struct darwin_waiter **link = &waiters;
+    while (*link) link = &(*link)->next;
+    *link = &w;
+    i686_spin_unlock(&queue_lock);
+
+    int result = 0;
+    if (ws) atomic_store(&ws->ulock_wait_addr, (uintptr_t)&w.signaled);
+    while (!atomic_load(&w.signaled)) {
+        uint32_t us = 0;
         if (timeout) {
-            int err = futex_remaining_us(clk, &deadline, &timeout_us);
-            if (err) return err;
+            result = futex_remaining_us(clk, &deadline, &us);
+            if (result) break;
         }
-        if (ws) {
-            atomic_store(&ws->ulock_wait_addr, (uintptr_t)pinned_host_uaddr);
-            if (!lease_valid(ws, expected_seq)) {
-                atomic_store(&ws->ulock_wait_addr, 0u);
-                return -EINTR;
-            }
+        if (!lease_valid(ws, expected_seq)) break;
+        if (__ulock_wait(I686_UL_COMPARE_AND_WAIT, &w.signaled, 0, us) < 0) {
+            if (timeout && errno == ETIMEDOUT) continue;
+            result = i686_host_error(errno);
+            break;
         }
-        int rc = __ulock_wait(I686_UL_COMPARE_AND_WAIT, (void *)pinned_host_uaddr,
-                              host_endian_val, timeout_us);
-        int error = errno;
-        if (ws) atomic_store(&ws->ulock_wait_addr, 0u);
-        if (!lease_valid(ws, expected_seq)) return -EINTR;
-        if (rc >= 0) return 0;
-        /* Long waits may need several bounded ulock intervals. */
-        if (timeout && error == ETIMEDOUT) continue;
-        return i686_host_error(error);
     }
+    if (ws) atomic_store(&ws->ulock_wait_addr, 0);
+    i686_spin_lock(&queue_lock);
+    link = &waiters;
+    while (*link != &w) link = &(*link)->next;
+    *link = w.next;
+    if (atomic_load(&w.signaled)) result = 0;
+    i686_spin_unlock(&queue_lock);
+    return lease_valid(ws, expected_seq) ? result : -EINTR;
 }
 
-int64_t rt_host_futex_wake_bitset(_Atomic uint32_t *pinned_host_uaddr,
-                                  const rt_futex_key_t *key, int count,
-                                  uint32_t bitset)
+static int64_t wake_or_move(_Atomic uint32_t *addr, rt_futex_key_t from,
+                            uint32_t mask, int wakes, const rt_futex_key_t *to,
+                            int moves, const uint32_t *cmp)
 {
-    int rc;
-    (void)key;
-    (void)bitset;
-    if (count <= 0) {
-        return 0;
+    if (!mask || wakes < 0 || moves < 0) return -EINVAL;
+    int64_t count = 0;
+    i686_spin_lock(&queue_lock);
+    if (cmp && atomic_load(addr) != *cmp) {
+        i686_spin_unlock(&queue_lock);
+        return i686_host_error(EAGAIN);
     }
-    rc = __ulock_wake(I686_UL_COMPARE_AND_WAIT | I686_ULF_WAKE_ALL,
-                      (void *)pinned_host_uaddr, 0u);
-    if (rc < 0 && errno != ENOENT) {
-        return (int64_t)i686_host_error(errno);
+    for (struct darwin_waiter *w = waiters; w && (wakes || moves); w = w->next) {
+        if (!same_futex(w->key, from) || !(mask & w->mask) ||
+            atomic_load(&w->signaled)) continue;
+        if (wakes) {
+            --wakes;
+            atomic_store(&w->signaled, 1);
+            /* ENOENT means the waiter has not entered the kernel yet. */
+            while (__ulock_wake(I686_UL_COMPARE_AND_WAIT, &w->signaled, 0) < 0 &&
+                   errno == EINTR) {}
+        } else {
+            --moves;
+            w->key = *to;
+        }
+        ++count;
     }
-    return 0;
+    i686_spin_unlock(&queue_lock);
+    return count;
 }
 
-int64_t rt_host_futex_requeue(_Atomic uint32_t *pinned_host_uaddr1,
-                              const rt_futex_key_t *key1, int wake_count,
-                              _Atomic uint32_t *pinned_host_uaddr2,
+int64_t rt_host_futex_wake_bitset(_Atomic uint32_t *addr, const rt_futex_key_t *key,
+                                  int count, uint32_t bitset)
+{
+    return wake_or_move(addr, futex_key(addr, key), bitset, count, NULL, 0, NULL);
+}
+
+int64_t rt_host_futex_requeue(_Atomic uint32_t *src, const rt_futex_key_t *key1,
+                              int wake_count, _Atomic uint32_t *dst,
                               const rt_futex_key_t *key2, int requeue_count,
-                              const uint32_t *host_endian_cmp_val)
+                              const uint32_t *cmp)
 {
-    /* No kernel requeue on Darwin: wake the first queue; waiters re-sleep
-     * on the second queue via the futex idiom (value re-check). */
-    int64_t rc;
-    (void)pinned_host_uaddr2;
-    (void)key1;
-    (void)key2;
-    (void)requeue_count;
-    (void)host_endian_cmp_val;
-    rc = rt_host_futex_wake_bitset(pinned_host_uaddr1, key1, wake_count, 0u);
-    return rc;
+    rt_futex_key_t to = futex_key(dst, key2);
+    return wake_or_move(src, futex_key(src, key1), UINT32_MAX, wake_count,
+                        &to, requeue_count, cmp);
 }
 
 int64_t rt_host_clock_gettime(int linux_clk_id, struct timespec *tp)

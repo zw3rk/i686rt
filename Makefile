@@ -382,6 +382,8 @@ $(BUILD_DIR)/test_threads: tests/unit/test_threads.c src/os/clone.c $(THREAD_RUN
 
 test-threads: $(BUILD_DIR)/test_threads ## Exercise clone, exit, wait4 and robust futex ownership
 	timeout --kill-after=5s 30s ./$<
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) tests/unit/test_pthread_errors.c -o $(BUILD_DIR)/test_pthread_errors -pthread
+	timeout --kill-after=5s 10s ./$(BUILD_DIR)/test_pthread_errors
 
 .PHONY: test-vm-rollback
 check-full: test-vm-rollback

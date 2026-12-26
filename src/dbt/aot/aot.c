@@ -25,7 +25,9 @@ static uint32_t aot_crc32(const uint8_t *p, size_t len)
     size_t i;
     unsigned k;
     for (i = 0u; i < len; i++) {
-        crc ^= p[i];
+        /* Check the serialized header too, treating its checksum as zero. */
+        const size_t field = offsetof(i686_aot_block_hdr_t, crc32);
+        if (i < field || i >= field + sizeof(uint32_t)) crc ^= p[i];
         for (k = 0u; k < 8u; k++) {
             crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
         }
@@ -244,7 +246,7 @@ size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
         memcpy(buf + off, sites, site_count * sizeof(*sites));
         off += site_count * sizeof(*sites);
     }
-    hdr.crc32 = aot_crc32(buf + sizeof(hdr), off - sizeof(hdr));
+    hdr.crc32 = aot_crc32(buf, off);
     memcpy(buf, &hdr, sizeof(hdr));
     return off;
 }
@@ -280,8 +282,10 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
     if (len < need) {
         return 0u;
     }
-    crc = aot_crc32(buf + sizeof(hdr), need - sizeof(hdr));
-    if (crc != hdr.crc32) {
+    crc = aot_crc32(buf, need);
+    const uint8_t *table = buf + sizeof(hdr) + hdr.code_len;
+    if (crc != hdr.crc32 || (out_sites && hdr.site_count &&
+                             (uintptr_t)table % _Alignof(dbt_mem_site_t))) {
         return 0u;
     }
     if (out_hdr != NULL) {
@@ -291,8 +295,7 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
         *out_code = buf + sizeof(hdr);
     }
     if (out_sites != NULL) {
-        *out_sites = (const dbt_mem_site_t *)(const void *)(buf + sizeof(hdr) +
-                                                            hdr.code_len);
+        *out_sites = hdr.site_count ? (const dbt_mem_site_t *)(const void *)table : NULL;
     }
     return need;
 }

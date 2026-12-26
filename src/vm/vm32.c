@@ -112,6 +112,9 @@ void i686_vm32_fork_parent(void)
 void i686_vm32_fork_child(void)
 {
     vm32_atfork_child();
+#if defined(__APPLE__)
+    i686_darwin_futex_fork_child();
+#endif
 }
 
 /* I686-R10-2: the execve success path drops orphaned FUTEX_WAIT slots so
