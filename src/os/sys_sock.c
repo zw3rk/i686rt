@@ -52,7 +52,7 @@
  *    compat sets MSG_CTRUNC when controllen < cmsg_len).
  *
  * Layout conversions (32-bit x86 guest -> 64-bit host):
- *   sockaddr  byte-identical, passed in-window (never sign-extended);
+ *   sockaddr  checked copies, native family and length in the backend;
  *   socklen_t unsigned int on both;
  *   iovec     {u32 base,u32 len} -> {host base, host len} walk;
  *   msghdr    28 B i686_msghdr_t -> struct msghdr;
@@ -78,6 +78,8 @@
  * struct must parse before any of that lands. */
 #include "marshal.h"
 #include "os/backend.h"
+#include "os/signal_state.h"
+#include "os/clone_resources.h"
 #include "os/sys_sock_internal.h"
 #include "structs_i386.h"
 
@@ -112,38 +114,38 @@ static int64_t sock_socket(uint32_t domain, uint32_t type, uint32_t protocol)
     return rt_host_socket((int)domain, (int)type, (int)protocol);
 }
 
-/* Backends translate Linux addresses as needed. The kernel reads
- * at most sizeof(struct sockaddr_storage) bytes (net/compat.c clamps
- * msg_namelen; move_addr_to_kernel copies min(len, 128)), so the bounds
- * pre-check uses that clamp. */
-static int64_t sock_bind(i686_ctx_t *ctx, uint32_t fd, uint32_t addr_va,
-                         uint32_t len)
+/* Darwin rewrites the sockaddr header in userspace. Keep those accesses
+ * behind checked guest copies on both backends, including truncated names. */
+static int address_in(i686_ctx_t *ctx, struct sockaddr_storage *addr,
+                      uint32_t va, uint32_t n)
 {
-    const struct sockaddr *sa = NULL;
-
-    if (addr_va != 0U) {
-        uint32_t nlen = (len > I686_SOCKADDR_MAX) ? I686_SOCKADDR_MAX : len;
-        if (!va_ok(addr_va, nlen)) {
-            return -EFAULT;
-        }
-        sa = (const struct sockaddr *)i686_guest_ptr(ctx, addr_va);
-    }
-    return rt_host_bind((int)fd, sa, len);
+    if (n > sizeof *addr) return -EINVAL;
+    if (!va_ok(va, n)) return -EFAULT;
+    return i686_copy_from_guest(ctx, addr, va, n);
 }
 
-static int64_t sock_connect(i686_ctx_t *ctx, uint32_t fd, uint32_t addr_va,
-                            uint32_t len)
+static int address_out(i686_ctx_t *ctx, const struct sockaddr_storage *addr,
+                       uint32_t va, uint32_t lenp, uint32_t capacity, uint32_t len)
 {
-    const struct sockaddr *sa = NULL;
+    uint32_t copy = len < capacity ? len : capacity;
+    if (copy > sizeof *addr) copy = sizeof *addr;
+    if (copy && (!va_ok(va, copy) || i686_copy_to_guest(ctx, va, addr, copy)))
+        return -EFAULT;
+    return i686_copy_to_guest(ctx, lenp, &len, sizeof len);
+}
 
-    if (addr_va != 0U) {
-        uint32_t nlen = (len > I686_SOCKADDR_MAX) ? I686_SOCKADDR_MAX : len;
-        if (!va_ok(addr_va, nlen)) {
-            return -EFAULT;
-        }
-        sa = (const struct sockaddr *)i686_guest_ptr(ctx, addr_va);
-    }
-    return rt_host_connect((int)fd, sa, len, NULL, 0U);
+static int64_t sock_bind(i686_ctx_t *ctx, uint32_t fd, uint32_t va, uint32_t len)
+{
+    struct sockaddr_storage addr;
+    int rc = address_in(ctx, &addr, va, len);
+    return rc ? rc : rt_host_bind((int)fd, &addr, len);
+}
+
+static int64_t sock_connect(i686_ctx_t *ctx, uint32_t fd, uint32_t va, uint32_t len)
+{
+    struct sockaddr_storage addr;
+    int rc = address_in(ctx, &addr, va, len);
+    return rc ? rc : rt_host_connect((int)fd, &addr, len, NULL, 0);
 }
 
 static int64_t sock_listen(uint32_t fd, uint32_t backlog)
@@ -151,59 +153,29 @@ static int64_t sock_listen(uint32_t fd, uint32_t backlog)
     return rt_host_listen((int)fd, (int)backlog);
 }
 
-/* accept/accept4: the out sockaddr (bounded by the guest-supplied socklen,
- * u32 on both sides) and the length field live in the window and are handed
- * to the host directly — the kernel copies min(*len, addr) bytes back and
- * stores the real length (compat move_addr_to_user). */
-static int64_t sock_accept4(i686_ctx_t *ctx, uint32_t fd, uint32_t addr_va,
-                            uint32_t lenp_va, uint32_t flags)
+static int64_t sock_accept4(i686_ctx_t *ctx, uint32_t fd, uint32_t va,
+                            uint32_t lenp, uint32_t flags)
 {
-    struct sockaddr *sa  = NULL;
-    socklen_t       *sl  = NULL;
-
-    if (addr_va != 0U) {
-        if (lenp_va == 0U) {
-            return -EFAULT;
-        }
-        if (lenp_va < 0x1000U || lenp_va > UINT32_MAX - 3U) {
-            return -EFAULT;
-        }
-        if (!va_ok(addr_va, I686_SOCKADDR_MAX)) {
-            return -EFAULT;
-        }
-        sa  = (struct sockaddr *)i686_guest_ptr(ctx, addr_va);
-        sl  = (socklen_t *)i686_guest_ptr(ctx, lenp_va);
-    }
-    if (flags == 0U) {
-        return rt_host_accept4((int)fd, sa, (uint32_t *)sl, 0, NULL, 0U);
-    }
-    return rt_host_accept4((int)fd, sa, (uint32_t *)sl, (int)flags, NULL, 0U);
+    if (!va) return rt_host_accept4((int)fd, NULL, NULL, (int)flags, NULL, 0);
+    struct sockaddr_storage addr = {0};
+    uint32_t cap, len = sizeof addr;
+    if (!va_ok(lenp, 4) || i686_copy_from_guest(ctx, &cap, lenp, 4)) return -EFAULT;
+    int64_t child = rt_host_accept4((int)fd, &addr, &len, (int)flags, NULL, 0);
+    if (child < 0) return child;
+    int rc = address_out(ctx, &addr, va, lenp, cap, len);
+    if (rc) close((int)child);
+    return rc ? rc : child;
 }
 
-/* getsockname/getpeername share the staging: in-window sockaddr (bounded
- * by the 128-byte clamp) plus an in-place u32 length the host updates. */
-static int64_t sock_getname(i686_ctx_t *ctx, uint32_t fd, uint32_t addr_va,
-                            uint32_t lenp_va, int peer)
+static int64_t sock_getname(i686_ctx_t *ctx, uint32_t fd, uint32_t va,
+                            uint32_t lenp, int peer)
 {
-    struct sockaddr *sa = NULL;
-    socklen_t       *sl = NULL;
-
-    if (addr_va != 0U) {
-        if (!va_ok(addr_va, I686_SOCKADDR_MAX)) {
-            return -EFAULT;
-        }
-        sa = (struct sockaddr *)i686_guest_ptr(ctx, addr_va);
-    }
-    if (lenp_va != 0U) {
-        if (lenp_va < 0x1000U || lenp_va > UINT32_MAX - 3U) {
-            return -EFAULT;
-        }
-        sl = (socklen_t *)i686_guest_ptr(ctx, lenp_va);
-    }
-    if (peer) {
-        return rt_host_getpeername((int)fd, sa, (uint32_t *)sl);
-    }
-    return rt_host_getsockname((int)fd, sa, (uint32_t *)sl);
+    struct sockaddr_storage addr = {0};
+    uint32_t cap, len = sizeof addr;
+    if (!va_ok(lenp, 4) || i686_copy_from_guest(ctx, &cap, lenp, 4)) return -EFAULT;
+    int64_t rc = peer ? rt_host_getpeername((int)fd, &addr, &len)
+                      : rt_host_getsockname((int)fd, &addr, &len);
+    return rc ? rc : address_out(ctx, &addr, va, lenp, cap, len);
 }
 
 static int64_t sock_getsockname(i686_ctx_t *ctx, uint32_t fd, uint32_t addr_va,
@@ -234,22 +206,17 @@ static int64_t sock_sendto(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va,
                            uint32_t len, uint32_t flags, uint32_t addr_va,
                            uint32_t addrlen)
 {
-    const struct sockaddr *sa = NULL;
-
-    if (!va_ok(buf_va, len)) {
-        return -EFAULT;
+    struct sockaddr_storage addr;
+    if (!va_ok(buf_va, len)) return -EFAULT;
+    if (addr_va) {
+        int rc = address_in(ctx, &addr, addr_va, addrlen);
+        if (rc) return rc;
     }
-    if (addr_va != 0U) {
-        uint32_t nlen =
-            (addrlen > I686_SOCKADDR_MAX) ? I686_SOCKADDR_MAX : addrlen;
-        if (!va_ok(addr_va, nlen)) {
-            return -EFAULT;
-        }
-        sa = (const struct sockaddr *)i686_guest_ptr(ctx, addr_va);
-    }
-    return rt_host_sendto((int)fd,
+    int64_t result = rt_host_sendto((int)fd,
                             (len != 0U) ? i686_guest_ptr(ctx, buf_va) : NULL,
-                            (size_t)len, (int)flags, sa, addrlen, NULL, 0U);
+                            (size_t)len, (int)flags, addr_va ? &addr : NULL, addrlen, NULL, 0U);
+    if (result == -EPIPE && !(flags & 0x4000)) i686_signal_pipe(ctx);
+    return result;
 }
 
 /* recvfrom covers SYS_RECV (from == 0) and the direct nr 371. */
@@ -257,29 +224,17 @@ static int64_t sock_recvfrom(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va,
                              uint32_t len, uint32_t flags, uint32_t from_va,
                              uint32_t fromlenp_va)
 {
-    struct sockaddr *sa = NULL;
-    socklen_t       *sl = NULL;
-
-    if (!va_ok(buf_va, len)) {
+    struct sockaddr_storage addr = {0};
+    uint32_t cap = 0, n = sizeof addr;
+    if (!va_ok(buf_va, len)) return -EFAULT;
+    if (from_va && (!va_ok(fromlenp_va, 4) ||
+                    i686_copy_from_guest(ctx, &cap, fromlenp_va, 4))) return -EFAULT;
+    int64_t rc = rt_host_recvfrom((int)fd, len ? i686_guest_ptr(ctx, buf_va) : NULL,
+                                  len, (int)flags, from_va ? &addr : NULL,
+                                  from_va ? &n : NULL, NULL, 0);
+    if (rc >= 0 && from_va && address_out(ctx, &addr, from_va, fromlenp_va, cap, n))
         return -EFAULT;
-    }
-    if (from_va != 0U) {
-        if (fromlenp_va == 0U) {
-            return -EFAULT;
-        }
-        if (fromlenp_va < 0x1000U || fromlenp_va > UINT32_MAX - 3U) {
-            return -EFAULT;
-        }
-        if (!va_ok(from_va, I686_SOCKADDR_MAX)) {
-            return -EFAULT;
-        }
-        sa = (struct sockaddr *)i686_guest_ptr(ctx, from_va);
-        sl = (socklen_t *)i686_guest_ptr(ctx, fromlenp_va);
-    }
-    return rt_host_recvfrom((int)fd,
-                              (len != 0U) ? i686_guest_ptr(ctx, buf_va) : NULL,
-                              (size_t)len, (int)flags, sa, (uint32_t *)sl,
-                              NULL, 0U);
+    return rc;
 }
 
 static int64_t sock_shutdown(uint32_t fd, uint32_t how)
@@ -318,13 +273,14 @@ static int64_t sock_setsockopt(i686_ctx_t *ctx, uint32_t fd, uint32_t level,
         return rt_host_setsockopt((int)fd, (int)level, (int)optname, &tv,
                                   (uint32_t)sizeof(tv));
     }
-    if (val_va != 0U && !va_ok(val_va, optlen)) {
-        return -EFAULT;
-    }
-    return rt_host_setsockopt((int)fd, (int)level, (int)optname,
-                              (val_va != 0U) ? i686_guest_ptr(ctx, val_va)
-                                             : NULL,
-                              optlen);
+    if (optlen > 65536) return -EINVAL;
+    if (!va_ok(val_va, optlen)) return -EFAULT;
+    void *value = optlen ? malloc(optlen) : NULL;
+    if (optlen && !value) return -ENOMEM;
+    int64_t rc = optlen ? i686_copy_from_guest(ctx, value, val_va, optlen) : 0;
+    if (!rc) rc = rt_host_setsockopt((int)fd, (int)level, (int)optname, value, optlen);
+    free(value);
+    return rc;
 }
 
 static int64_t sock_getsockopt(i686_ctx_t *ctx, uint32_t fd, uint32_t level,
@@ -364,19 +320,18 @@ static int64_t sock_getsockopt(i686_ctx_t *ctx, uint32_t fd, uint32_t level,
         }
         return 0;
     }
-    if (val_va != 0U && val_va < 0x1000U) {
-        return -EFAULT;
-    }
-    if (lenp_va != 0U &&
-        (lenp_va < 0x1000U || lenp_va > UINT32_MAX - 3U)) {
-        return -EFAULT;
-    }
-    return rt_host_getsockopt((int)fd, (int)level, (int)optname,
-                              (val_va != 0U) ? i686_guest_ptr(ctx, val_va)
-                                             : NULL,
-                              (lenp_va != 0U)
-                                  ? (uint32_t *)i686_guest_ptr(ctx, lenp_va)
-                                  : NULL);
+    uint32_t len;
+    if (!va_ok(lenp_va, 4) || i686_copy_from_guest(ctx, &len, lenp_va, 4)) return -EFAULT;
+    uint32_t cap = len > 65536 ? 65536 : len;
+    void *value = calloc(1, cap ? cap : 1);
+    if (!value) return -ENOMEM;
+    len = cap;
+    int64_t rc = rt_host_getsockopt((int)fd, (int)level, (int)optname, value, &len);
+    if (!rc && (len > cap || !va_ok(val_va, len) ||
+                (len && i686_copy_to_guest(ctx, val_va, value, len)) ||
+                i686_copy_to_guest(ctx, lenp_va, &len, 4))) rc = -EFAULT;
+    free(value);
+    return rc;
 }
 
 /* ---- registry adapters ------------------------------------------------ */
@@ -397,23 +352,34 @@ static int64_t r_socketcall(i686_ctx_t *ctx)
                              (size_t)s_sc_nargs[call] * 4U) != 0) {
         return -EFAULT;
     }
+    /* Descriptor creation must pass the same file-table publication path
+     * as direct syscalls. The multiplexer arguments are guest memory. */
+    if (call == I686_SC_SOCKET || call == I686_SC_SOCKETPAIR ||
+        call == I686_SC_ACCEPT || call == I686_SC_ACCEPT4) {
+        uint32_t saved[8];
+        memcpy(saved, ctx->gpr, sizeof saved);
+        ctx->gpr[I686_REG_EBX] = a[0];
+        ctx->gpr[I686_REG_ECX] = a[1];
+        ctx->gpr[I686_REG_EDX] = a[2];
+        ctx->gpr[I686_REG_ESI] = a[3];
+        long nr = call == I686_SC_SOCKET ? I686_SOCK_NR_SOCKET :
+                  call == I686_SC_SOCKETPAIR ? I686_SOCK_NR_SOCKETPAIR : I686_SOCK_NR_ACCEPT4;
+        int64_t rc = i686_sys_dispatch(ctx, nr);
+        memcpy(ctx->gpr, saved, sizeof saved);
+        return rc;
+    }
+    a[0] = (uint32_t)i686_resource_fd((int)a[0]);
     switch (call) {
-    case I686_SC_SOCKET:
-        return sock_socket(a[0], a[1], a[2]);
     case I686_SC_BIND:
         return sock_bind(ctx, a[0], a[1], a[2]);
     case I686_SC_CONNECT:
         return sock_connect(ctx, a[0], a[1], a[2]);
     case I686_SC_LISTEN:
         return sock_listen(a[0], a[1]);
-    case I686_SC_ACCEPT:
-        return sock_accept4(ctx, a[0], a[1], a[2], 0U);
     case I686_SC_GETSOCKNAME:
         return sock_getsockname(ctx, a[0], a[1], a[2]);
     case I686_SC_GETPEERNAME:
         return sock_getpeername(ctx, a[0], a[1], a[2]);
-    case I686_SC_SOCKETPAIR:
-        return sock_socketpair(ctx, a[0], a[1], a[2], a[3]);
     case I686_SC_SEND:
         return sock_sendto(ctx, a[0], a[1], a[2], a[3], 0U, 0U);
     case I686_SC_SENDTO:
@@ -432,8 +398,6 @@ static int64_t r_socketcall(i686_ctx_t *ctx)
         return i686_sock_sendmsg(ctx, a[0], a[1], a[2]);
     case I686_SC_RECVMSG:
         return i686_sock_recvmsg(ctx, a[0], a[1], a[2]);
-    case I686_SC_ACCEPT4:
-        return sock_accept4(ctx, a[0], a[1], a[2], a[3]);
     case I686_SC_RECVMMSG:
         return i686_sock_recvmmsg(ctx, a[0], a[1], a[2], a[3], a[4], 0);
     case I686_SC_SENDMMSG:

@@ -9,6 +9,7 @@
 #include "os/host_errno.h"
 #include "os/sys_sock_internal.h"
 #include "os/darwin_socket.h"
+#include "os/signal_state.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -256,7 +257,7 @@ static int msghdr_build(i686_ctx_t *ctx, uint32_t msg_va, int dir_recv,
             return -EFAULT;
         }
         if (nlen != 0U) {
-            name_buf = (uint8_t *)malloc((nlen != 0U) ? nlen : 1U);
+            name_buf = calloc(1, dir_recv ? I686_SOCKADDR_MAX : nlen);
             if (name_buf == NULL) {
                 return -ENOMEM;
             }
@@ -269,7 +270,7 @@ static int msghdr_build(i686_ctx_t *ctx, uint32_t msg_va, int dir_recv,
             }
         }
         hm->msg_name    = (nlen != 0U) ? name_buf : NULL;
-        hm->msg_namelen = nlen;
+        hm->msg_namelen = dir_recv && nlen ? I686_SOCKADDR_MAX : nlen;
     } else if (dir_recv) {
         hm->msg_namelen = 0U;
     }
@@ -464,6 +465,7 @@ int64_t i686_sock_sendmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     if (rc != 0) {
         return (int64_t)rc;
     }
+    bool suppress_pipe = (flags & 0x4000) != 0;
 #ifdef __APPLE__
     if (hm.msg_name && (rc = darwin_address(hm.msg_name, hm.msg_name, hm.msg_namelen))) {
         msghdr_free(&hm, hiov, stack_iov, gm.msg_iovlen, hctl, stack_ctl);
@@ -474,6 +476,7 @@ int64_t i686_sock_sendmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     r = sendmsg((int)fd, &hm, (int)flags);
     if (r < 0) {
         r = i686_host_error(errno);
+        if (r == -EPIPE && !suppress_pipe) i686_signal_pipe(ctx);
     }
     msghdr_free(&hm, hiov, stack_iov, gm.msg_iovlen, hctl, stack_ctl);
     return r;
@@ -544,7 +547,7 @@ int64_t i686_sock_recvmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
                        : gm.msg_namelen)
                 : 0U;
 #ifdef __APPLE__
-        if (hm.msg_name && nlen_in >= 2) linux_address(hm.msg_name, hm.msg_namelen);
+        if (hm.msg_name) linux_address(hm.msg_name, hm.msg_namelen);
         hm.msg_flags = (int)linux_message_flags(hm.msg_flags);
 #endif
         gm.msg_namelen    = (uint32_t)hm.msg_namelen;

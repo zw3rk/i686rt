@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "interp/seg.h"
@@ -104,6 +105,14 @@ static void check_pipe(void)
     CHECK(cpu.pending_signals == cpu.sig_mask);
     cpu.sig_mask = 0;
     CHECK(!i686_deliver_pending(&cpu) && frame().sig == 13);
+    CHECK(!close(fds[1]));
+
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds) && !close(fds[0]));
+    cpu.gpr[I686_REG_EDI] = cpu.gpr[I686_REG_EBP] = 0;
+    CHECK(invoke(&cpu, I686__NR_sendto, fds[1], DATA, 1, 0x4000) == -EPIPE);
+    CHECK(!(cpu.pending_signals & (1u << 12)));
+    CHECK(invoke(&cpu, I686__NR_sendto, fds[1], DATA, 1, 0) == -EPIPE);
+    CHECK(cpu.pending_signals & (1u << 12));
     CHECK(!close(fds[1]));
 }
 

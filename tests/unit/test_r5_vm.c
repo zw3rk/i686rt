@@ -57,14 +57,19 @@ static void readonly_move(void)
 
 static void private_eof(void)
 {
-    int fd = backing(H, 0);
+    /* Mounted filesystems may reject extending an unlinked file. Keep
+     * the name until after the growth, including the EOF fault probe. */
+    char name[] = "_build/grow-XXXXXX";
+    int fd = mkstemp(name);
+    CHECK(fd >= 0 && ftruncate(fd, H) == 0 && pwrite(fd, "X", 1, 0) == 1);
     CHECK(rt32_vm_mmap2(&cpu, A, 2*H, 3, 0x12, fd, 0) == A);
     put(A + 1, 'Y');
     CHECK(rt32_vm_mremap(&cpu, A, 2*H, 2*H, 3, B) == B);
     CHECK(byte(B) == 'X' && byte(B + 1) == 'Y');
     uint8_t v;
     CHECK(i686_copy_from_guest(&cpu, &v, B + H, 1) == -EFAULT);
-    CHECK(ftruncate(fd, 2*H) == 0);
+    int grown = ftruncate(fd, 2*H);
+    CHECK(!unlink(name) && grown == 0);
     (void)i686_vm_file_note_ftruncate(&cpu, fd, 2*H);
     CHECK(byte(B + H) == 0);
 }

@@ -16,6 +16,7 @@
 #include "os/syscalls_i386.h"
 #include "interp/interp.h"
 #include "os/marshal.h"
+#include "os/clone_resources.h"
 #include "os/threads.h"
 #include "os/backend.h"
 #include <dirent.h>
@@ -177,7 +178,7 @@ int i686_exec_open(const i686_ctx_t *ctx, const char *path)
             }
         }
     }
-    return open(path, O_RDONLY | O_CLOEXEC);
+    return i686_resource_exec_open(path);
 }
 
 /* binfmt_script reinterpretation (kernel semantics): `#! interp [arg]`
@@ -355,6 +356,7 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
         return rc;
     }
     i686_thread_exec_commit(ctx);
+    i686_resources_exec();
     exec_close_cloexec_fds();
     extern void i686_vm32_futex_reset(void);
     i686_vm32_futex_reset();

@@ -14,6 +14,7 @@
 #include "sys_misc_internal.h"
 #include "rt32/rt32_vm_internal.h"
 #include "os/wake_signal.h"
+#include "os/clone_resources.h"
 #include <pthread.h>
 
 /* Guest MAP_* -> host MAP_*: identical bits; x86-only hints stripped.
@@ -190,7 +191,7 @@ static int64_t do_select(i686_ctx_t *ctx, uint32_t n, uint32_t in_va,
     if (have_tv && (orig_sec != 0u || orig_usec != 0u)) {
         (void)clock_gettime(CLOCK_MONOTONIC, &start);
     }
-    rc = pselect((int)n,
+    rc = i686_resource_select((int)n,
                  (in_va != 0u) ? (fd_set *)(void *)hin : NULL,
                  (out_va != 0u) ? (fd_set *)(void *)hout : NULL,
                  (exc_va != 0u) ? (fd_set *)(void *)hexc : NULL,
@@ -379,17 +380,9 @@ static int64_t r_poll(i686_ctx_t *ctx)
     uint32_t fds_va = ctx->gpr[I686_REG_EBX];
     uint32_t nfds = ctx->gpr[I686_REG_ECX];
     int32_t timeout = (int32_t)ctx->gpr[I686_REG_EDX];
-    int r;
-
-    if (nfds > 0U && fds_va < 0x1000U) {
+    if (nfds && (fds_va < 0x1000U || (uint64_t)fds_va + (uint64_t)nfds * 8U > 0x100000000ULL))
         return -EFAULT;
-    }
-    if ((uint64_t)fds_va + (uint64_t)nfds * 8U > 0x100000000ULL) {
-        return -EFAULT;
-    }
-    r = poll((struct pollfd *)(void *)i686_guest_ptr(ctx, fds_va),
-             (nfds_t)nfds, (int)timeout);
-    return (r < 0) ? i686_host_error(errno) : (int64_t)r;
+    return i686_resource_poll(ctx, fds_va, nfds, timeout);
 }
 
 /* ------------------------------------------------------------------ */
@@ -750,7 +743,7 @@ static int64_t r_old_mmap(i686_ctx_t *ctx)
     }
     {
         uint32_t r = rt32_vm_mmap2(ctx, a.addr, a.len, a.prot,
-                                   mmap_flags_to_host(a.flags), (int)a.fd,
+                                   mmap_flags_to_host(a.flags), i686_resource_fd((int)a.fd),
                                    a.offset >> 12);
         return (int64_t)(int32_t)r;
     }
