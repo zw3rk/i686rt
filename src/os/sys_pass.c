@@ -255,7 +255,7 @@ static long sys_sigaltstack(i686_ctx_t *ctx, uint32_t ss_va, uint32_t old_ss_va)
     uint32_t old_sp = ctx->altstack_sp;
     uint32_t old_size = ctx->altstack_size;
     uint32_t old_flags = ctx->altstack_flags;
-    if (ctx->altstack_onstack != 0U) {
+    if (i686_on_altstack(ctx)) {
         old_flags |= 0x1U;
     }
     if (ss_va != 0U) {
@@ -265,8 +265,7 @@ static long sys_sigaltstack(i686_ctx_t *ctx, uint32_t ss_va, uint32_t old_ss_va)
             i686_copy_from_guest(ctx, staged, ss_va, sizeof staged) != 0) {
             return -EFAULT;
         }
-        if (((ctx->altstack_flags & 1U) != 0U) ||
-            ctx->altstack_onstack != 0U) {
+        if (old_flags & 1U) {
             return -EPERM; /* already executing on the alternate stack */
         }
         flags = rd_le32(staged + 4U);

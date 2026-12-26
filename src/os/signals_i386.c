@@ -162,7 +162,7 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
      * faulting (guard-adjacent) stack.  Deliver from its top when
      * active and we are not already inside it. */
     uint64_t alt_top = (uint64_t)ctx->altstack_sp + ctx->altstack_size;
-    int on_alt = ctx->altstack_sp && sp > ctx->altstack_sp && sp <= alt_top;
+    int on_alt = i686_on_altstack(ctx);
     if ((ga->flags & SA_ONSTACK_) && ctx->altstack_sp &&
         !(ctx->altstack_flags & 2U /* SS_DISABLE */) && !on_alt) {
         if (alt_top > UINT32_MAX) return -1;
@@ -259,7 +259,6 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
         __atomic_store_n(&ctx->sig_pselect_oldmask_valid, 0U, __ATOMIC_SEQ_CST);
     uint64_t blocked = live_mask | action_mask;
     __atomic_store_n(&ctx->sig_mask, blocked, __ATOMIC_SEQ_CST);
-    if (enter_altstack) ctx->altstack_onstack = 1U;
     if (disarm_altstack) {
         ctx->altstack_sp = 0U;
         ctx->altstack_size = 0U;
@@ -388,10 +387,9 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
     ctx->sig_last_frame_va = 0U;
     if ((saved_flags & 0x80000000U) != 0U) { /* SS_AUTODISARM */
         ctx->altstack_sp = saved_sp;
-        ctx->altstack_flags = ctx->altstack_onstack ? saved_flags : saved_flags & ~1U;
+        ctx->altstack_flags = saved_flags & ~1U;
         ctx->altstack_size = saved_size;
     }
-    ctx->altstack_onstack = 0U;
     __atomic_store_n(&ctx->sig_mask, restored, __ATOMIC_SEQ_CST);
     ctx->gpr[I686_REG_EDI] = sc.edi; ctx->gpr[I686_REG_ESI] = sc.esi;
     ctx->gpr[I686_REG_EBP] = sc.ebp; ctx->gpr[I686_REG_ESP] = sc.esp;

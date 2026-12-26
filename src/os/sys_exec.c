@@ -398,7 +398,6 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
     ctx->altstack_sp = 0U;
     ctx->altstack_size = 0U;
     ctx->altstack_flags = 0x2U;
-    ctx->altstack_onstack = 0U;
     ctx->sig_last_frame_va = 0U;
     ctx->sig_last_frame_rt = 0U;
     return 0;

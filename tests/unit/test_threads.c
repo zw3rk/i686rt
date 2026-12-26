@@ -6,6 +6,8 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -78,7 +80,9 @@ static uint32_t window[8192];
 enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG,
                 FORK_TID, CLONE_TID, ROBUST_LIMIT, ROBUST_TAGS, EXIT_ONE,
                 SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64,
-                ORIGIN, HANDLER, PSELECT, PREWAIT, ALARM, RESTART };
+                ORIGIN, HANDLER, PSELECT, PREWAIT, ALARM, RESTART, RESTART_READ, RESTART_WRITE,
+                RESTART_WAIT, AUTO_STACK, NEST_STACK, EXEC_ROBUST,
+                BAD_CLONE, VM_CLONE, SHARED_FUTEX };
 static enum scenario which;
 
 #define REQUIRE(expr) do { if (!(expr)) { \
@@ -255,6 +259,31 @@ static void check_delivery(void)
     REQUIRE(i686_vm32_init(&leader, UINT64_MAX) == 0);
     REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x8000, 3, 0x32, -1, 0) == 0x10000);
     REQUIRE(i686_vdso_map(&leader) != 0);
+    if (which == AUTO_STACK || which == NEST_STACK) {
+        uint32_t *stack = i686_guest_ptr(&leader, 0x12000);
+        stack[0] = 0x13000;
+        stack[1] = which == AUTO_STACK ? 0x80000000U : 0;
+        stack[2] = 0x3000;
+        set_action(4U | NODEFER_FLAG | 0x08000000U, 0);
+        REQUIRE(!invoke(&leader, I686__NR_sigaltstack, 0x12000, 0, 0, 0));
+        uint32_t outer = deliver();
+        REQUIRE(outer > 0x13000 && outer < 0x16000);
+        if (which == NEST_STACK) {
+            REQUIRE(deliver() < outer);
+            restore(1);
+            REQUIRE(leader.gpr[I686_REG_ESP] == outer);
+        }
+        REQUIRE(!invoke(&leader, I686__NR_sigaltstack, 0, 0x12010, 0, 0));
+        REQUIRE(stack[5] == (which == AUTO_STACK ? 2U : 1U));
+        stack[0] = 0x10000;
+        stack[1] = 0;
+        REQUIRE(invoke(&leader, I686__NR_sigaltstack, 0x12000, 0, 0, 0) ==
+                (which == AUTO_STACK ? 0 : -EPERM));
+        restore(1);
+        REQUIRE(!invoke(&leader, I686__NR_sigaltstack, 0, 0x12010, 0, 0));
+        REQUIRE(stack[4] == 0x13000 && stack[5] == (which == AUTO_STACK ? 0x80000000U : 0));
+        return;
+    }
     if (which == NODEFER) {
         set_action(NODEFER_FLAG, 2U);
         uint32_t first = deliver();
@@ -306,8 +335,9 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
 {
     pthread_t sender;
     sigset_t pending, blocked;
-    REQUIRE(which == PSELECT && nfds == 0 && ts != NULL);
-    REQUIRE(readfds == NULL && writefds == NULL && exceptfds == NULL);
+    REQUIRE((which == PSELECT && nfds == 0) || (which == PWAIT && nfds > 0));
+    REQUIRE(ts != NULL);
+    REQUIRE((readfds == NULL) == (which == PSELECT) && !writefds && !exceptfds);
     REQUIRE(pthread_create(&sender, NULL, interrupt_leader, NULL) == 0);
     REQUIRE(pthread_join(sender, NULL) == 0);
     REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &blocked) == 0);
@@ -343,10 +373,10 @@ static void check_interrupt(void)
     extern long i686_handle_syscall(i686_ctx_t *);
     extern void i686_host_alarm_set(int, int);
     uint32_t action[] = {0x2000, 4U, 0, 0, 0};
-    uint32_t sig = (which == ALARM || which == RESTART) ? 14 :
+    uint32_t sig = (which >= ALARM && which <= RESTART_WAIT) ? 14 :
                    which == ORIGIN ? 32 : SIGNAL_NR;
     uint32_t pid = (uint32_t)getpid();
-    if (which == RESTART) action[1] |= 0x10000000U;
+    if (which >= RESTART) action[1] |= 0x10000000U;
     memcpy(&window[1024], action, sizeof(action));
     REQUIRE(invoke(&leader, I686__NR_rt_sigaction, sig, 0x1000, 0, 8) == 0);
     leader.gpr[I686_REG_ESP] = 0x7000;
@@ -371,25 +401,63 @@ static void check_interrupt(void)
         REQUIRE(leader.sig_mask == SIGNAL_BIT && !leader.sig_pselect_oldmask_valid);
         return;
     }
-    if (which == ALARM || which == RESTART) {
+    if (which >= ALARM && which <= RESTART_WAIT) {
         struct itimerval timer = { {0,0}, {0,50000} };
         struct sigaction sa;
         i686_signals_i386_init();
         REQUIRE(sigaction(SIGALRM, NULL, &sa) == 0 && !(sa.sa_flags & SA_RESTART));
         i686_host_alarm_set(1, 0);
         if (which == ALARM) REQUIRE(setitimer(ITIMER_REAL, &timer, NULL) == 0);
-        else REQUIRE(pthread_create(&worker, NULL, alarm_from_worker, NULL) == 0);
+        else if (which == RESTART) REQUIRE(pthread_create(&worker, NULL, alarm_from_worker, NULL) == 0);
         leader.gpr[I686_REG_EAX] = I686__NR_futex;
         leader.gpr[I686_REG_EBX] = 0x1200;
         leader.gpr[I686_REG_ECX] = 128;
         leader.gpr[I686_REG_EDX] = leader.gpr[I686_REG_ESI] = 0;
+        int fds[2];
+        pid_t child = 0;
+        if (which >= RESTART_READ) {
+            REQUIRE(!pipe(fds));
+            if (which == RESTART_WAIT) {
+                child = fork();
+                REQUIRE(child >= 0);
+                if (!child) {
+                    char byte;
+                    close(fds[1]);
+                    (void)read(fds[0], &byte, 1);
+                    _exit(0);
+                }
+                leader.gpr[I686_REG_EAX] = I686__NR_wait4;
+                leader.gpr[I686_REG_EBX] = (uint32_t)child;
+                leader.gpr[I686_REG_ECX] = 0;
+            } else {
+                if (which == RESTART_WRITE) {
+                    char buf[4096] = {0};
+                    REQUIRE(!fcntl(fds[1], F_SETFL, O_NONBLOCK));
+                    while (write(fds[1], buf, sizeof buf) > 0) {}
+                    while (write(fds[1], buf, 1) > 0) {}
+                    REQUIRE(errno == EAGAIN);
+                    REQUIRE(!fcntl(fds[1], F_SETFL, 0));
+                }
+                leader.gpr[I686_REG_EAX] = which == RESTART_READ ? I686__NR_read : I686__NR_write;
+                leader.gpr[I686_REG_EBX] = (uint32_t)fds[which == RESTART_WRITE];
+                leader.gpr[I686_REG_ECX] = 0x1200;
+                leader.gpr[I686_REG_EDX] = 1;
+            }
+        }
+        uint32_t nr = leader.gpr[I686_REG_EAX];
+        if (which >= RESTART_READ) REQUIRE(setitimer(ITIMER_REAL, &timer, NULL) == 0);
         REQUIRE(i686_handle_syscall(&leader) == -EINTR);
+        if (which >= RESTART_READ) {
+            close(fds[0]);
+            close(fds[1]);
+            if (child) REQUIRE(waitpid(child, NULL, 0) == child);
+        }
         if (which == RESTART) REQUIRE(pthread_join(worker, NULL) == 0);
         REQUIRE(leader.eip == 0x2000 && leader.gpr[I686_REG_EAX] == sig);
         restore(1);
-        REQUIRE(leader.eip == (which == RESTART ? 0x3000U : 0x3002U));
+        REQUIRE(leader.eip == (which >= RESTART ? 0x3000U : 0x3002U));
         REQUIRE(leader.gpr[I686_REG_EAX] ==
-                (which == RESTART ? I686__NR_futex : (uint32_t)-EINTR));
+                (which >= RESTART ? nr : (uint32_t)-EINTR));
         return;
     }
     leader.sig_mask = UINT64_C(1) << (sig - 1);
@@ -461,6 +529,9 @@ int epoll_pwait(int fd, struct epoll_event *events, int count, int ms,
 {
     if (interrupt_pwait) {
         pthread_t sender;
+        sigset_t blocked;
+        REQUIRE(!pthread_sigmask(SIG_SETMASK, NULL, &blocked));
+        REQUIRE(sigismember(&blocked, SIGALRM) == 1);
         interrupt_pwait = 0;
         REQUIRE(pthread_create(&sender, NULL, interrupt_leader, NULL) == 0);
         REQUIRE(pthread_join(sender, NULL) == 0);
@@ -473,6 +544,8 @@ int epoll_wait(int fd, struct epoll_event *events, int count, int ms)
     return epoll_pwait(fd, events, count, ms, NULL);
 }
 
+#endif
+
 static void check_pwait_race(uint32_t fd)
 {
     sigset_t mask;
@@ -481,9 +554,14 @@ static void check_pwait_race(uint32_t fd)
     leader.sig_mask = SIGNAL_BIT;
     leader.pending_signals = 0;
     window[0x1100 / 4] = 2U;
+#ifdef __linux__
     interrupt_pwait = 1;
+#endif
     REQUIRE(invoke(&leader, I686__NR_epoll_pwait, fd, 0x1200, 1, 100) == -EINTR);
-    REQUIRE(!interrupt_pwait && leader.pending_signals == SIGNAL_BIT);
+#ifdef __linux__
+    REQUIRE(!interrupt_pwait);
+#endif
+    REQUIRE(leader.pending_signals == SIGNAL_BIT);
     REQUIRE(leader.sig_mask == 2U && leader.sig_pselect_oldmask_valid);
     REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
     REQUIRE(!sigismember(&mask, SIGUSR1) && sigismember(&mask, SIGUSR2) == 1);
@@ -495,7 +573,6 @@ static void check_pwait_race(uint32_t fd)
     REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
     REQUIRE(!sigismember(&mask, SIGUSR1) && sigismember(&mask, SIGUSR2) == 1);
 }
-#endif
 
 static void check_pwait(void)
 {
@@ -525,10 +602,58 @@ static void check_pwait(void)
     REQUIRE(rc == 0);
     REQUIRE(leader.sig_mask == 0 && !leader.sig_pselect_oldmask_valid);
     REQUIRE(leader.pending_signals == SIGNAL_BIT);
-#ifdef __linux__
     check_pwait_race((uint32_t)fd);
-#endif
     REQUIRE(invoke(&leader, 6, (uint32_t)fd, 0, 0, 0) == 0);
+}
+
+static void shared_memory(void)
+{
+    leader.region_count = 0;
+    REQUIRE(!i686_vm32_init(&leader, UINT64_MAX));
+    uint32_t flags = which == SHARED_FUTEX ? 0x31 : 0x32;
+    REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x4000, 3, flags, -1, 0) == 0x10000);
+    _Atomic uint32_t *data = i686_guest_ptr(&leader, 0x10000);
+    uint32_t *timeout = i686_guest_ptr(&leader, 0x10100);
+    timeout[0] = 1;
+    long pid = which == VM_CLONE ?
+        invoke(&leader, I686__NR_clone, I686_CLONE_VM | 17, 0x13ff0, 0, 0) : fork();
+    REQUIRE(pid >= 0);
+    if (!pid) {
+        alarm(3);
+        atomic_store(data, 42);
+        if (which == SHARED_FUTEX)
+            REQUIRE(!invoke(&leader, I686__NR_futex, 0x10004, 0, 0, 0x10100));
+        else {
+            while (atomic_load(data) != 43) (void)sched_yield();
+            atomic_store(data, 44);
+        }
+        _exit(7);
+    }
+    struct timespec delay = {0, 1000000};
+    for (int i = 0; i < 500 && atomic_load(data) != 42; ++i) nanosleep(&delay, NULL);
+    bool visible = atomic_load(data) == 42;
+    long woke = 0;
+    if (which == SHARED_FUTEX) {
+        for (int i = 0; i < 500 && !woke; ++i) {
+            woke = invoke(&leader, I686__NR_futex, 0x10004, 1, 1, 0);
+            if (!woke) nanosleep(&delay, NULL);
+        }
+    } else if (visible) atomic_store(data, 43);
+    else (void)kill((pid_t)pid, SIGKILL);
+    int status;
+    REQUIRE(waitpid((pid_t)pid, &status, 0) == pid);
+    REQUIRE(visible && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+    REQUIRE(which == SHARED_FUTEX ? woke == 1 : atomic_load(data) == 44);
+    if (which == VM_CLONE) {
+        pid_t ordinary = fork();
+        REQUIRE(ordinary >= 0);
+        if (!ordinary) {
+            atomic_store(data, 45);
+            _exit(0);
+        }
+        REQUIRE(waitpid(ordinary, &status, 0) == ordinary && !status);
+        REQUIRE(atomic_load(data) == 44);
+    }
 }
 
 static void run_case(void)
@@ -542,7 +667,7 @@ static void run_case(void)
     leader.regions[0].prot = 3;
     leader.altstack_sp = 0x3000;
     leader.altstack_size = 8192;
-    leader.altstack_onstack = 1;
+    if (which == ALTSTACK) leader.gpr[I686_REG_ESP] = 0x4000;
     leader.clear_child_tid = 0x1000;
     window[1024] = 42;
     i686_syscalls_init_once();
@@ -555,6 +680,28 @@ static void run_case(void)
     }
 #endif
     switch (which) {
+    case BAD_CLONE: {
+        uint32_t bad[] = { I686_CLONE_VM | I686_CLONE_THREAD, I686_CLONE_THREAD,
+                           I686_CLONE_SIGHAND, I686_CLONE_THREAD | I686_CLONE_SIGHAND };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+            REQUIRE(invoke(&leader, I686__NR_clone, bad[i], 0, 0, 0) == -EINVAL);
+        return;
+    }
+    case VM_CLONE: case SHARED_FUTEX:
+        shared_memory();
+        return;
+    case EXEC_ROBUST:
+        window[1024] = 0x1010;
+        window[1025] = 4;
+        window[1028] = 0x1000;
+        window[1029] = (uint32_t)getpid() | 0x80000000U;
+        i686_thread_set_robust(&leader, 0x1000, 12);
+        REQUIRE(invoke(&leader, I686__NR_execve, 0x2000, 0, 0, 0) < 0);
+        REQUIRE(window[1029] == ((uint32_t)getpid() | 0x80000000U));
+        REQUIRE(!i686_thread_exec_begin(&leader));
+        REQUIRE(window[1029] == 0xc0000000U);
+        i686_thread_exec_commit(&leader);
+        return;
     case FORK_TID: case CLONE_TID:
         check_fork_tid();
         return;
@@ -568,9 +715,10 @@ static void run_case(void)
         REQUIRE((intptr_t)result == 42);
         return;
     }
-    case SIG_FRAME: case RT_FRAME: case NODEFER:
+    case AUTO_STACK: case NEST_STACK: case SIG_FRAME: case RT_FRAME: case NODEFER:
         check_delivery();
         return;
+    case RESTART_READ: case RESTART_WRITE: case RESTART_WAIT:
     case ORIGIN: case HANDLER: case PSELECT: case PREWAIT: case ALARM: case RESTART:
         check_interrupt();
         return;
@@ -646,11 +794,13 @@ int main(void)
         "backend thread exit", "sigframe", "rt_sigframe", "SA_NODEFER",
         "epoll_pwait", "LOCK_PI2 time32", "LOCK_PI2 time64",
         "SI_TKILL", "handler state", "pselect6 wake race", "pending futex",
-        "alarm EINTR", "alarm SA_RESTART"
+        "alarm EINTR", "alarm SA_RESTART", "read restart", "write restart",
+        "wait4 restart", "autodisarm", "nested altstack", "exec robust",
+        "invalid clone", "shared VM clone", "process shared futex"
     };
     int failures = 0;
     /* Keep terminal syscalls and registry state isolated per scenario. */
-    for (which = GROUP; which <= RESTART; ++which) {
+    for (which = GROUP; which <= SHARED_FUTEX; ++which) {
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {

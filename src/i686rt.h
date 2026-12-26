@@ -289,11 +289,7 @@ typedef struct i686_ctx {
     uint32_t dbt_fault_nzcv;     /* NZCV word spilled by the fault landing pad */
     uint32_t dbt_fault_w21;      /* w21 (faulting EA scratch) spilled by the landing pad */
     uint64_t vm_reserved[2];
-    /* C2-2: kernel sigaltstack SS_ONSTACK query state.  Set when a
-     * handler is entered on the alternate stack, cleared by sigreturn.
-     * A siglongjmp out of the handler intentionally leaves it set,
-     * matching the kernel (longjmp never clears on-stack state). */
-    uint32_t altstack_onstack;   /* 1 = executing on the alternate stack */
+    uint32_t reserved_altstack; /* SS_ONSTACK is derived from ESP */
     /* pselect6 old-mask stash (M2): when pselect swaps in its temporary
      * mask while a deliverable signal is already pending (or the host
      * wait is interrupted by one), the pre-swap mask is stashed here
@@ -318,6 +314,14 @@ typedef struct i686_ctx {
     uint32_t exec_retire;      /* atomic request to leave the old image */
     uint64_t sig_sender[64];    /* first queued sender, see os/wake_signal.h */
 } i686_ctx_t;
+
+/* Downward-growing i386 stack. The top is a valid empty ESP. */
+static inline bool i686_on_altstack(const i686_ctx_t *ctx)
+{
+    uint32_t sp = ctx->gpr[I686_REG_ESP];
+    return !(ctx->altstack_flags & 2U) && sp > ctx->altstack_sp &&
+           sp - ctx->altstack_sp <= ctx->altstack_size;
+}
 
 #define I686_PERSONA_3GB 0x08000000U
 static inline uint32_t i686_task_top(const i686_ctx_t *ctx)

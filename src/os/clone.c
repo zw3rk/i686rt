@@ -9,6 +9,7 @@
  */
 
 #include "os/host_errno.h"
+#include "os/child_context.h"
 #include <errno.h>
 #include <pthread.h>
 #include "os/wake_signal.h"
@@ -85,6 +86,7 @@ static void register_leader_locked(i686_ctx_t *ctx)
     s_registry_n = 1;
 }
 
+static void robust_exit_walk(i686_ctx_t *ctx, uint32_t tid);
 static i686_ctx_t *s_exec_owner;
 static void interrupt_peers(i686_ctx_t *owner);
 
@@ -92,10 +94,10 @@ int i686_thread_exec_begin(i686_ctx_t *ctx)
 {
     if (!ctx) return -EINVAL;
     (void)pthread_mutex_lock(&s_registry_lock);
-    bool registered = false;
+    uint32_t tid = 0;
     for (size_t i = 0; i < s_registry_n; ++i)
-        if (s_registry[i].ctx == ctx && s_registry[i].tid) registered = true;
-    if (s_exec_owner || (s_registry_n && !registered)) {
+        if (s_registry[i].ctx == ctx) tid = s_registry[i].tid;
+    if (s_exec_owner || (s_registry_n && !tid)) {
         (void)pthread_mutex_unlock(&s_registry_lock);
         return -EINTR;
     }
@@ -115,6 +117,9 @@ int i686_thread_exec_begin(i686_ctx_t *ctx)
         (void)pthread_cond_timedwait(&s_empty, &s_registry_lock, &until);
     }
     (void)pthread_mutex_unlock(&s_registry_lock);
+    /* This is the point of no return. Peers have left, the caller still
+     * owns its old tid, and its list is in the still-live guest window. */
+    if (tid) robust_exit_walk(ctx, tid);
     return 0;
 }
 
@@ -552,7 +557,6 @@ static void reset_clone_altstack(i686_ctx_t *ctx, uint32_t flags)
         ctx->altstack_sp = 0;
         ctx->altstack_size = 0;
         ctx->altstack_flags = 2; /* SS_DISABLE */
-        ctx->altstack_onstack = 0;
     }
 }
 
@@ -613,15 +617,12 @@ static int64_t r_clone(i686_ctx_t *ctx)
         free(child); free(ca);
         return -ENOMEM;
     }
-    memcpy(child, ctx, sizeof(*child));
+    i686_child_context(child, ctx);
     reset_clone_altstack(child, flags);
     /* A copied ctx must not inherit the parent's exit coordination: the
      * child starts with no pending signals, no robust list, and a
      * clear_child_tid only when CLONE_CHILD_CLEARTID was passed (else
      * the child would clear the parent's TID word on exit). */
-    child->exec_retire = 0;
-    child->pending_signals = 0U;
-    memset(child->sig_sender, 0, sizeof child->sig_sender);
     child->robust_list_head = 0U;
     child->robust_list_len = 0U;
     child->clear_child_tid =

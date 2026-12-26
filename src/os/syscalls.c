@@ -419,11 +419,13 @@ long i686_handle_syscall(i686_ctx_t *ctx)
     if (ret == -EINTR) {
         extern void i686_deliver_wait_signal(i686_ctx_t *, uint32_t);
         bool futex = nr == I686__NR_futex || nr == I686__NR_futex_time64;
-        if (futex || nr == I686__NR_pselect6 || nr == I686__NR_pselect6_time64) {
-            uint32_t cmd = ctx->gpr[I686_REG_ECX] & 127U;
-            bool retry = futex && (cmd == 0 || cmd == 9) && !ctx->gpr[I686_REG_ESI];
+        uint32_t cmd = ctx->gpr[I686_REG_ECX] & 127U;
+        bool retry = (futex && (cmd == 0 || cmd == 9) && !ctx->gpr[I686_REG_ESI]) ||
+                     nr == I686__NR_read || nr == I686__NR_write ||
+                     nr == I686__NR_readv || nr == I686__NR_writev ||
+                     nr == I686__NR_waitpid || nr == I686__NR_wait4;
+        if (retry || futex || nr == I686__NR_pselect6 || nr == I686__NR_pselect6_time64)
             i686_deliver_wait_signal(ctx, retry ? (uint32_t)nr : 0);
-        }
     }
     return ret;
 }
