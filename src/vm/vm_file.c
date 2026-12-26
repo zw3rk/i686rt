@@ -66,6 +66,18 @@ typedef struct {
 
 static file_map_t s_maps[I686_FILE_MAX_MAPS];
 
+size_t i686_vm_file_snapshot(struct i686_vm_file_view *views, int *fds)
+{
+    size_t n = 0;
+    for (unsigned i = 0; i < I686_FILE_MAX_MAPS; ++i) {
+        const file_map_t *m = &s_maps[i];
+        if (!m->used || m->owned_fd < 0) continue;
+        views[n] = (struct i686_vm_file_view){m->gva, m->len, m->file_offset, m->kind, m->staged};
+        fds[n++] = m->owned_fd;
+    }
+    return n;
+}
+
 static int dup_map_fd(int fd)
 {
     int dfd;
@@ -294,7 +306,8 @@ int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
  * Use the actual file size even when a staging hook models a short read. */
 static void update_extent(i686_ctx_t *ctx, const file_map_t *m, const struct stat *st)
 {
-    if (!ctx || ctx->vm_regime != I686_VM_REGIME_A2 ||
+    if (!ctx || (ctx->vm_regime != I686_VM_REGIME_A2 &&
+                 !(i686_vm_file_flags(m->gva) & I686_PAGE_DETACHED)) ||
         !S_ISREG(st->st_mode) || st->st_size < 0) return;
     i686_vm32_subpage_lock();
     i686_vm_file_set_extent(m->gva, m->len, m->file_offset, (uint64_t)st->st_size);

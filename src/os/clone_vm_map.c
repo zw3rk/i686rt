@@ -4,15 +4,19 @@
  *
  * The guest image stays at G + va. Reserve a sparse, shared alias range
  * before fork so new anonymous storage can be mapped into every peer at
- * the same offset without a hidden guest-accessible file descriptor.
- * Changes are coalesced per page. A parked process can miss any number of
- * changes without filling a queue or blocking the other participants. */
+ * the same offset. A bounded snapshot of file descriptors keeps file
+ * mappings live independently of their creating process. Changes are
+ * coalesced per page, including while a peer is parked. */
 #define _GNU_SOURCE
 #include "os/clone_vm.h"
 #include "rt32/rt32_vm_internal.h"
 #include "vm/vm_shared.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -33,6 +37,9 @@ struct topology {
     _Atomic uint64_t version;
     uint32_t brk_base, brk_curr, cursor;
     size_t count;
+    size_t nfiles;
+    uint64_t file_version;
+    struct i686_vm_file_view files[I686_FILE_MAX_MAPS];
     i686_region_t regions[I686_MAX_REGIONS];
     uint64_t chunks[CHUNKS];
     struct change pages[CHUNKS * PAGES];
@@ -44,6 +51,75 @@ static _Atomic(struct topology *) group;
 static _Atomic uint64_t seen;
 static uint8_t *storage;
 static _Thread_local bool locked;
+static int rights[2];
+
+/* Both ends survive a sharing fork. Keep exactly one bounded snapshot
+ * queued, never a stream of changes. The group lock serializes consuming
+ * and restoring it, even after the publisher has closed or unlinked its
+ * files and exited. A descriptor number alone has no cross-fork meaning. */
+enum { FD_BATCH = 32 };
+
+static void transfer(int *fds, size_t count, bool send)
+{
+    while (count) {
+        size_t batch = count > FD_BATCH ? FD_BATCH : count;
+        size_t bytes = batch * sizeof(int);
+        union {
+            struct cmsghdr align;
+            unsigned char data[CMSG_SPACE(FD_BATCH * sizeof(int))];
+        } control = {0};
+        unsigned char marker = 1;
+        struct iovec io = {&marker, 1};
+        struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,
+                             .msg_control = control.data, .msg_controllen = CMSG_SPACE(bytes)};
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        if (send) {
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(bytes);
+            memcpy(CMSG_DATA(cm), fds, bytes);
+        }
+        ssize_t n;
+        do {
+            n = send ? sendmsg(rights[0], &msg, MSG_DONTWAIT)
+                     : recvmsg(rights[1], &msg, MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n != 1) _exit(127);
+        if (!send) {
+            cm = CMSG_FIRSTHDR(&msg);
+            if (!cm || (msg.msg_flags & MSG_CTRUNC) || cm->cmsg_level != SOL_SOCKET ||
+                cm->cmsg_type != SCM_RIGHTS || cm->cmsg_len != CMSG_LEN(bytes)) _exit(127);
+            memcpy(fds, CMSG_DATA(cm), bytes);
+        }
+        count -= batch;
+        fds += batch;
+    }
+}
+
+static void publish_files(struct topology *g, uint64_t version)
+{
+    int fds[I686_FILE_MAX_MAPS];
+    transfer(fds, g->nfiles, false);
+    for (size_t i = 0; i < g->nfiles; ++i) (void)close(fds[i]);
+    g->nfiles = i686_vm_file_snapshot(g->files, fds);
+    transfer(fds, g->nfiles, true);
+    g->file_version = version;
+}
+
+static void import_files(struct topology *g)
+{
+    int fds[I686_FILE_MAX_MAPS];
+    if (i686_vm_file_untrack_map(0, RT32_WINDOW_SIZE)) _exit(127);
+    transfer(fds, g->nfiles, false);
+    transfer(fds, g->nfiles, true);
+    for (size_t i = 0; i < g->nfiles; ++i) {
+        const struct i686_vm_file_view *f = &g->files[i];
+        if (i686_vm_file_track_map(fds[i], f->va, f->len, f->offset,
+                                   f->kind, f->staged)) _exit(127);
+        (void)close(fds[i]);
+    }
+}
+
 
 static void acquire(struct topology *g)
 {
@@ -73,22 +149,20 @@ static void alias(i686_ctx_t *ctx, uint32_t start, uint64_t end, bool publish)
     size_t len = hi - lo;
     void *target = i686_guest_ptr(ctx, lo);
     if (publish) {
-        /* New anonymous and heap pages start zeroed. Only migrate a
-         * neighbour the first time its host page joins this backing.
-         * An existing alias must never be copied onto itself. */
+        /* Moved pages and private file images can contain dirty data.
+         * Migrate live bytes once and never read wholly beyond EOF. */
         struct topology *g = atomic_load(&group);
         for (uint64_t a = lo; a < hi; a += I686_PAGE_SIZE) {
-            if (a == start) { a = end - I686_PAGE_SIZE; continue; }
+            bool changed = a >= start && a < end;
             uint32_t va = (uint32_t)a;
             uint8_t flags = i686_vm_file_flags(va);
             if ((flags & (0x80u | I686_PAGE_ALIAS | I686_PAGE_EOF)) != 0x80u ||
-                g->pages[va / I686_PAGE_SIZE].event == VM_MAP) continue;
+                (!changed && g->pages[va / I686_PAGE_SIZE].event == VM_MAP)) continue;
             void *edge = i686_guest_ptr(ctx, va & ~(uint32_t)mask);
             if (mprotect(edge, ctx->vm_host_page, PROT_READ)) _exit(127);
-            memcpy(storage + va, i686_guest_ptr(ctx, va), I686_PAGE_SIZE);
+            memmove(storage + va, i686_guest_ptr(ctx, va), I686_PAGE_SIZE);
             g->pages[va / I686_PAGE_SIZE].event = VM_MAP;
         }
-        memset(storage + start, 0, end - start);
     }
 #ifdef __APPLE__
     mach_vm_address_t dst = (uintptr_t)target;
@@ -106,12 +180,49 @@ static void alias(i686_ctx_t *ctx, uint32_t start, uint64_t end, bool publish)
     if (i686_vm32_widen_prot(ctx, lo, hi)) _exit(127);
 }
 
+/* Recreate shared file mappings directly. Private images instead use the
+ * clone group's writable storage, including bytes dirtied before a move. */
+static void install(i686_ctx_t *ctx, uint32_t va, uint64_t end, bool publish)
+{
+    int fd;
+    uint64_t offset;
+    uint8_t kind;
+    size_t len = end - va;
+    if (!i686_vm_file_lookup_map(va, &fd, &offset, &kind, NULL)) {
+        struct stat st;
+        if (fstat(fd, &st)) _exit(127);
+        if (S_ISREG(st.st_mode) && st.st_size >= 0 &&
+            (kind == I686_BACKING_PRIVATE_FILE || ctx->vm_host_page > I686_PAGE_SIZE))
+            i686_vm_file_set_extent(va, len, offset, (uint64_t)st.st_size);
+        if (kind == I686_BACKING_SHARED_FILE) {
+            if (publish) return;
+            if (rt32_vm_a2_staged_needed(ctx, va, len, 1, offset)) {
+                struct i686_shared_alias *pending = NULL;
+                if (i686_shared_prepare(&pending, ctx, va, end, true, fd, offset))
+                    _exit(127);
+                i686_shared_commit(pending, va, end);
+                alias(ctx, va, end, false);
+            } else {
+                int prot = i686_host_prot(ctx, i686_vm_file_prot(va));
+                if (mmap(i686_guest_ptr(ctx, va), len, prot, MAP_FIXED | MAP_SHARED,
+                         fd, (off_t)offset) == MAP_FAILED) _exit(127);
+                i686_vm_file_flags_add(va, len, I686_PAGE_HOST_SHARED_FILE);
+                if (i686_vm32_widen_prot(ctx, va, end)) _exit(127);
+            }
+            return;
+        }
+        i686_vm_file_flags_add(va, len, I686_PAGE_DETACHED);
+    }
+    alias(ctx, va, end, publish);
+}
+
 static void refresh(i686_ctx_t *ctx, struct topology *g)
 {
     uint64_t local = atomic_load(&seen);
     uint64_t version = atomic_load(&g->version);
     if (local == version) return;
     i686_vm32_subpage_lock();
+    if (g->file_version > local) import_files(g);
     for (unsigned i = 0; i < CHUNKS; ++i) {
         if (g->chunks[i] <= local) continue;
         unsigned last = (i + 1) * PAGES;
@@ -135,7 +246,6 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
                         _exit(127);
                     i686_shared_commit(pending, va, end);
                 }
-                if (i686_vm_file_untrack_map(va, len)) _exit(127);
                 i686_shared_commit(NULL, va, end);
                 i686_vm_file_flags_clear(va, len, UINT8_MAX);
                 i686_vm_file_set_state(va, len, I686_PAGE_ANON);
@@ -145,7 +255,7 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
                     _exit(127);
             }
             i686_vm_file_set_prot(va, len, c->prot);
-            if (c->event == VM_MAP) alias(ctx, va, end, false);
+            if (c->event == VM_MAP) install(ctx, va, end, false);
             else if (i686_vm32_widen_prot(ctx, va, end)) _exit(127);
             j = k;
         }
@@ -185,10 +295,12 @@ static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64
         c->prot = i686_vm_file_prot((uint32_t)va);
         c->shared = i686_vm_file_flags((uint32_t)va) & I686_PAGE_HOST_SHARED_ANON;
     }
+    if (event != VM_PROTECT && end > start) publish_files(g, version);
     if (event == VM_MAP && end > start) {
         i686_vm32_subpage_lock();
-        i686_shared_commit(NULL, start, end);
-        alias(ctx, start, end, true);
+        if (i686_vm_file_lookup_map(start, NULL, NULL, NULL, NULL))
+            i686_shared_commit(NULL, start, end);
+        install(ctx, start, end, true);
         i686_vm32_subpage_unlock();
     }
     g->brk_curr = ctx->brk_curr;
@@ -222,6 +334,24 @@ int i686_clone_vm_attach(void)
         (void)munmap(g, sizeof *g);
         return -1;
     }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, rights)) {
+        (void)munmap(storage, RT32_WINDOW_SIZE);
+        (void)munmap(g, sizeof *g);
+        return -1;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        int high = fcntl(rights[i], F_DUPFD_CLOEXEC, 512);
+        if (high >= 0) {
+            (void)close(rights[i]);
+            rights[i] = high;
+        } else if (fcntl(rights[i], F_SETFD, FD_CLOEXEC)) {
+            (void)close(rights[0]);
+            (void)close(rights[1]);
+            (void)munmap(storage, RT32_WINDOW_SIZE);
+            (void)munmap(g, sizeof *g);
+            return -1;
+        }
+    }
     atomic_init(&g->owner, 0);
     atomic_init(&g->version, 0);
     atomic_store(&seen, 0);
@@ -236,6 +366,8 @@ void i686_clone_vm_detach(void)
     struct topology *g = atomic_exchange(&group, NULL);
     if (!g) return;
     atomic_store(&rt32_vm_observer, NULL);
+    (void)close(rights[0]);
+    (void)close(rights[1]);
     (void)munmap(storage, RT32_WINDOW_SIZE);
     (void)munmap(g, sizeof *g);
 }

@@ -88,6 +88,14 @@ int i686_vm_file_track_map(int fd, uint32_t gva, size_t len,
 /* Prepare descriptor ownership before mutating the host window. Under
  * the VM lock, finish exactly once with either commit or cancellation. */
 #define I686_FILE_MAX_MAPS 256u
+struct i686_vm_file_view {
+    uint32_t va;
+    size_t len;
+    uint64_t offset;
+    uint8_t kind, staged;
+};
+/* A VM-locked snapshot borrows descriptor references until unlock. */
+size_t i686_vm_file_snapshot(struct i686_vm_file_view *views, int *fds);
 struct i686_vm_file_change {
     int tails[I686_FILE_MAX_MAPS];
     int fd, owned;
