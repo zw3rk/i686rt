@@ -65,6 +65,7 @@ typedef struct {
 
 typedef struct {
     int kq;
+    unsigned refs;
     _Atomic uint32_t lock;
     unsigned cursor;
     i686_epoll_slot_t slots[I686_EPOLL_MAX];
@@ -274,16 +275,14 @@ int64_t rt_host_ppoll(void *linux_pollfds, size_t nfds,
     struct pollfd copy[I686_PPOLL_MAX + 1];
     struct pollfd *pf = linux_pollfds;
     nfds_t n = (nfds_t)nfds;
-    sigset_t old;
+    uint64_t old;
     int have_mask = 0;
     int ms = -1;
     int rc;
     size_t i;
     if (linux_sigmask != NULL) {
-        if (pthread_sigmask(SIG_SETMASK, (const sigset_t *)(const void *)linux_sigmask,
-                            &old) != 0) {
-            return (int64_t)i686_host_error(errno);
-        }
+        rc = rt_host_sigprocmask(2, linux_sigmask, &old);
+        if (rc < 0) return rc;
         have_mask = 1;
     }
     if (rel_timeout != NULL) {
@@ -311,7 +310,9 @@ int64_t rt_host_ppoll(void *linux_pollfds, size_t nfds,
         }
     }
     if (have_mask != 0) {
-        (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+        int saved = errno;
+        (void)rt_host_sigprocmask(2, &old, NULL);
+        errno = saved;
     }
     if (rc < 0) {
         return (int64_t)i686_host_error(errno);
@@ -337,6 +338,127 @@ int64_t rt_host_epoll_create1(int linux_flags)
         return i686_host_error(e);
     }
     return (int64_t)(intptr_t)set; /* opaque handle, not a host fd */
+}
+
+/* The backing descriptor is never exposed as an integer cast of a
+ * pointer. Each guest alias owns a reference, as does each active ctl
+ * or wait. The descriptor mutex is never held across kevent. */
+typedef struct epoll_fd {
+    int fd;
+    i686_epoll_set_t *set;
+    struct epoll_fd *next;
+} epoll_fd_t;
+
+static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static epoll_fd_t *epoll_fds;
+
+static epoll_fd_t **lookup_fd(int fd)
+{
+    epoll_fd_t **p = &epoll_fds;
+    while (*p && (*p)->fd != fd) p = &(*p)->next;
+    return p;
+}
+
+static void drop_ref(i686_epoll_set_t *set)
+{
+    if (--set->refs == 0) {
+        (void)close(set->kq);
+        free(set);
+    }
+}
+
+static void drop_alias(int fd)
+{
+    epoll_fd_t **p = lookup_fd(fd);
+    if (*p) {
+        epoll_fd_t *old = *p;
+        *p = old->next;
+        drop_ref(old->set);
+        free(old);
+    }
+}
+
+int64_t i686_epoll_acquire(int fd)
+{
+    pthread_mutex_lock(&fd_lock);
+    epoll_fd_t *slot = *lookup_fd(fd);
+    int64_t handle;
+    if (slot) {
+        ++slot->set->refs;
+        handle = (int64_t)(intptr_t)slot->set;
+    } else {
+        handle = fcntl(fd, F_GETFD) < 0 ? -EBADF : -EINVAL;
+    }
+    pthread_mutex_unlock(&fd_lock);
+    return handle;
+}
+
+void i686_epoll_release(int64_t handle)
+{
+    pthread_mutex_lock(&fd_lock);
+    drop_ref((i686_epoll_set_t *)(intptr_t)handle);
+    pthread_mutex_unlock(&fd_lock);
+}
+
+int i686_fd_close(int fd)
+{
+    pthread_mutex_lock(&fd_lock);
+    drop_alias(fd);
+    int rc = close(fd) ? i686_host_error(errno) : 0;
+    pthread_mutex_unlock(&fd_lock);
+    return rc;
+}
+
+int i686_fd_dup(int from, int to, int command)
+{
+    pthread_mutex_lock(&fd_lock);
+    epoll_fd_t *src = *lookup_fd(from);
+    epoll_fd_t *copy = src ? malloc(sizeof *copy) : NULL;
+    int result;
+    if (src && !copy) result = -ENOMEM;
+    else {
+        result = command < 0 ? dup2(from, to) : fcntl(from, command, to);
+        if (result < 0) result = i686_host_error(errno);
+        else if (result != from) {
+            drop_alias(result);
+            if (copy) {
+                ++src->set->refs;
+                *copy = (epoll_fd_t){result, src->set, epoll_fds};
+                epoll_fds = copy;
+                copy = NULL;
+            }
+        }
+    }
+    free(copy);
+    pthread_mutex_unlock(&fd_lock);
+    return result;
+}
+
+int i686_epoll_open(int flags)
+{
+    int64_t handle = rt_host_epoll_create1(flags);
+    if (handle < 0) return (int)handle;
+    i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)handle;
+    epoll_fd_t *slot = malloc(sizeof *slot);
+    if (!slot) {
+        close(set->kq);
+        free(set);
+        return -ENOMEM;
+    }
+    pthread_mutex_lock(&fd_lock);
+    int fd = fcntl(set->kq, flags ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+    if (fd < 0) {
+        fd = i686_host_error(errno);
+        close(set->kq);
+        free(set);
+        free(slot);
+    } else {
+        set->refs = 1;
+        *slot = (epoll_fd_t){fd, set, epoll_fds};
+        epoll_fds = slot;
+    }
+    pthread_mutex_unlock(&fd_lock);
+    return fd;
 }
 
 static i686_epoll_slot_t *epoll_find(i686_epoll_set_t *set, int fd)

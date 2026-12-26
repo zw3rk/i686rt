@@ -504,54 +504,65 @@ int64_t rt_host_waitid(int idtype, int64_t id, void *linux_siginfo_out,
     return 0;
 }
 
+/* Indexed by Linux i386 signal number. Darwin has no counterpart for
+ * SIGSTKFLT, SIGPWR or the real-time signals. */
+static const int host_signals[32] = {
+    0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS,
+    SIGFPE, SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM,
+    0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
+    SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS
+};
+
+static int host_signal(int sig)
+{
+    if (sig == 0) return 0; /* existence probe */
+    return sig > 0 && sig < 32 && host_signals[sig] ? host_signals[sig] : -1;
+}
+
+static int linux_signal(int sig)
+{
+    for (int i = 1; i < 32; ++i) {
+        if (host_signals[i] == sig) return i;
+    }
+    return 0;
+}
+
 int64_t rt_host_kill(int64_t pid, int linux_sig)
 {
-    return (kill((pid_t)pid, linux_sig) == 0) ? 0 : (int64_t)i686_host_error(errno);
+    int sig = host_signal(linux_sig);
+    if (sig < 0) return -EINVAL;
+    return kill((pid_t)pid, sig) == 0 ? 0 : i686_host_error(errno);
 }
 
 int64_t rt_host_tgkill(int64_t tgid, int64_t tid, int linux_sig)
 {
-    /* Darwin pthread_t convention (see rt_host_preempt_worker). Signal
-     * numbers 1..31 coincide with Linux. */
-    pthread_t target;
-    int rc;
     (void)tgid;
-    target = (tid != 0)
-                 ? (pthread_t)(uintptr_t)(uint64_t)tid
-                 : pthread_self();
-    rc = pthread_kill(target, linux_sig);
-    return (rc == 0) ? 0 : (int64_t)-rc;
+    int sig = host_signal(linux_sig);
+    if (sig < 0) return -EINVAL;
+    pthread_t target = tid ? (pthread_t)(uintptr_t)tid : pthread_self();
+    int rc = pthread_kill(target, sig);
+    return rc == 0 ? 0 : i686_host_error(rc);
 }
 
 int rt_host_sigprocmask(int linux_how, const uint64_t *new_set, uint64_t *old_set)
 {
-    /* Darwin and Linux signal numbers coincide for 1..31; real-time
-     * signals have no Darwin equivalent and are masked to the low word. */
-    sigset_t n, o, *np = NULL, *op = NULL;
-    int i;
-    if (new_set != NULL) {
-        uint64_t w = *new_set;
+    static const int how[] = { SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK };
+    sigset_t n, o;
+    if (linux_how < 0 || linux_how > 2) return -EINVAL;
+    if (new_set) {
         sigemptyset(&n);
-        for (i = 1; i <= 31; i++) {
-            if ((w & (UINT64_C(1) << (unsigned)i)) != 0u) {
-                sigaddset(&n, i);
-            }
+        for (int i = 1; i < 32; ++i) {
+            if (host_signals[i] && (*new_set & (UINT64_C(1) << (i - 1))))
+                sigaddset(&n, host_signals[i]);
         }
-        np = &n;
     }
-    if (old_set != NULL) {
-        op = &o;
-    }
-    int rc = pthread_sigmask(linux_how, np, op);
-    if (rc != 0) {
-        return i686_host_error(rc);
-    }
-    if (old_set != NULL) {
-        uint64_t w = 0u;
-        for (i = 1; i <= 31; i++) {
-            if (sigismember(&o, i) != 0) {
-                w |= UINT64_C(1) << (unsigned)i;
-            }
+    int rc = pthread_sigmask(how[linux_how], new_set ? &n : NULL, old_set ? &o : NULL);
+    if (rc != 0) return i686_host_error(rc);
+    if (old_set) {
+        uint64_t w = 0;
+        for (int i = 1; i < 32; ++i) {
+            if (host_signals[i] && sigismember(&o, host_signals[i]) == 1)
+                w |= UINT64_C(1) << (i - 1);
         }
         *old_set = w;
     }
@@ -575,11 +586,10 @@ static rt_host_preempt_fn s_on_preempt;
 static void darwin_sync_handler(int sig, siginfo_t *si, void *uc)
 {
     rt_host_sync_fault_t f;
-    (void)sig;
     if (s_on_sync == NULL) {
         return;
     }
-    f.linux_si_signo = si->si_signo;
+    f.linux_si_signo = linux_signal(sig);
     f.linux_si_code = si->si_code;
     f.fault_addr = (uintptr_t)si->si_addr;
     f.host_pc = 0u;
@@ -595,7 +605,7 @@ static void darwin_async_handler(int sig, siginfo_t *si, void *uc)
     if (s_on_async == NULL) {
         return;
     }
-    a.linux_si_signo = sig;
+    a.linux_si_signo = linux_signal(sig);
     a.linux_si_code = si->si_code;
     a.sender_pid = si->si_pid;
     a.sender_uid = si->si_uid;

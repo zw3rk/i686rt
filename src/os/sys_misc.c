@@ -64,16 +64,16 @@ static int64_t host_prlimit64(int64_t pid, int resource, const uint8_t *new16,
 static int64_t host_epoll_create(int size)
 {
     (void)size;
-    return i686_host_error(ENOSYS);
+    return i686_epoll_open(0);
 }
 
 static int64_t host_epoll_ctl(int epfd, int op, int fd, i686_host_epoll_event_t *events)
 {
-    (void)epfd;
-    (void)op;
-    (void)fd;
-    (void)events;
-    return i686_host_error(ENOSYS);
+    int64_t handle = i686_epoll_acquire(epfd);
+    if (handle < 0) return handle;
+    int64_t rc = fd == epfd ? -EINVAL : rt_host_epoll_ctl(handle, op, fd, events);
+    i686_epoll_release(handle);
+    return rc;
 }
 
 static int64_t host_sysinfo(uint8_t *out112)
@@ -396,6 +396,17 @@ static int64_t r_epoll_create(i686_ctx_t *ctx)
     return host_epoll_create((int)size);
 }
 
+static int64_t r_epoll_create1(i686_ctx_t *ctx)
+{
+    uint32_t flags = ctx->gpr[I686_REG_EBX];
+    if (flags & ~0x80000U) return -EINVAL;
+#ifdef __linux__
+    return fixup(epoll_create1(flags ? EPOLL_CLOEXEC : 0));
+#else
+    return i686_epoll_open((int)flags);
+#endif
+}
+
 static int64_t r_epoll_ctl(i686_ctx_t *ctx)
 {
     uint32_t op = ctx->gpr[I686_REG_ECX];
@@ -442,8 +453,6 @@ static int64_t epoll_wait_masked(i686_ctx_t *ctx, int epfd,
         return i686_host_error(errno);
     int rc = pthread_sigmask(SIG_BLOCK, &wake, &saved);
     if (rc) return i686_host_error(rc);
-#else
-    (void)epfd; (void)events; (void)count; (void)timeout_ms;
 #endif
     uint64_t old = 0;
     int64_t r = wait_mask_begin(ctx, mask_va, size, &old);
@@ -455,7 +464,13 @@ static int64_t epoll_wait_masked(i686_ctx_t *ctx, int epfd,
         else
             r = fixup(epoll_pwait(epfd, events, count, timeout_ms, &saved));
 #else
-        r = i686_host_error(ENOSYS);
+        int64_t handle = i686_epoll_acquire(epfd);
+        if (handle < 0) r = handle;
+        else {
+            r = i686_wait_interrupted(ctx) ? -EINTR :
+                rt_host_epoll_pwait(handle, events, count, timeout_ms, NULL, NULL, 0);
+            i686_epoll_release(handle);
+        }
 #endif
         if (mask_va) wait_mask_end(ctx, old, r);
     }
@@ -560,6 +575,11 @@ static int64_t do_fcntl(i686_ctx_t *ctx, int fcntl64_entry)
     }
 
     switch (cmd) {
+#ifdef __APPLE__
+    case I686_FC_DUPFD:
+    case I686_FC_DUPFD_CLOEXEC:
+        return i686_fd_dup((int)fd, (int)arg, cmd == I686_FC_DUPFD ? F_DUPFD : F_DUPFD_CLOEXEC);
+#endif
     case I686_FC_GETFL:
         r = fixup((int64_t)fcntl((int)fd, hcmd, 0));
         return (r >= 0) ? (int64_t)i686_oflags_h2g((uint32_t)r) : r;
@@ -772,6 +792,7 @@ void i686_syscalls_misc_init(void)
     i686_sys_register((long)L2E_NR_flock, r_flock);
     i686_sys_register((long)L2E_NR_madvise, r_madvise);
     i686_sys_register((long)L2E_NR_fcntl64, r_fcntl64);
+    i686_sys_register(329, r_epoll_create1);
     i686_sys_register((long)L2E_NR_epoll_create, r_epoll_create);
     i686_sys_register((long)L2E_NR_epoll_ctl, r_epoll_ctl);
     i686_sys_register((long)L2E_NR_epoll_wait, r_epoll_wait);

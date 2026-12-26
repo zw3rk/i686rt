@@ -177,6 +177,14 @@ int64_t rt_host_ppoll(void *linux_pollfds, size_t nfds,
                       const uint64_t *linux_sigmask, rt_worker_sync_t *ws,
                       uint32_t expected_seq);
 int64_t rt_host_epoll_create1(int linux_flags);
+#ifdef __APPLE__
+/* Guest descriptors pin opaque kqueue sets until the last caller leaves. */
+int i686_epoll_open(int flags);
+int64_t i686_epoll_acquire(int fd);
+void i686_epoll_release(int64_t handle);
+int i686_fd_close(int fd);
+int i686_fd_dup(int from, int to, int command);
+#endif
 /* NOTE: epfd is int64_t, not int: on Darwin it carries an opaque pointer
  * to the kqueue-backed set, which does not fit in 32 bits. */
 int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,

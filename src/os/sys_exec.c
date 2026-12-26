@@ -17,6 +17,7 @@
 #include "interp/interp.h"
 #include "os/marshal.h"
 #include "os/threads.h"
+#include "os/backend.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -131,7 +132,11 @@ static void exec_close_cloexec_fds(void)
         }
         fl = fcntl(fd, F_GETFD);
         if (fl >= 0 && (fl & FD_CLOEXEC) != 0) {
+#ifdef __APPLE__
+            (void)i686_fd_close(fd);
+#else
             (void)close(fd);
+#endif
         }
     }
     (void)closedir(d);

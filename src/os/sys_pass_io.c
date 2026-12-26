@@ -110,14 +110,12 @@ static long sys_dup3(uint32_t oldfd, uint32_t newfd, uint32_t flags)
         if (oldfd == newfd) {
             return -EINVAL;
         }
-        fd = dup2((int)oldfd, (int)newfd);
-        if (fd < 0) {
-            return i686_host_error(errno);
-        }
+        fd = i686_fd_dup((int)oldfd, (int)newfd, -1);
+        if (fd < 0) return fd;
         if ((flags & 0x80000u) != 0U) {
             if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
                 int e = errno;
-                (void)close(fd);
+                (void)i686_fd_close(fd);
                 return i686_host_error(e);
             }
         }
@@ -416,12 +414,20 @@ int64_t i686_pass_r_umask(i686_ctx_t *ctx)
 
 int64_t i686_pass_r_dup(i686_ctx_t *ctx)
 {
+#ifdef __APPLE__
+    return i686_fd_dup((int)ctx->gpr[I686_REG_EBX], 0, F_DUPFD);
+#else
     return host_ret_(dup((int)ctx->gpr[I686_REG_EBX]));
+#endif
 }
 
 int64_t i686_pass_r_dup2(i686_ctx_t *ctx)
 {
+#ifdef __APPLE__
+    return i686_fd_dup((int)ctx->gpr[I686_REG_EBX], (int)ctx->gpr[I686_REG_ECX], -1);
+#else
     return host_ret_(dup2((int)ctx->gpr[I686_REG_EBX], (int)ctx->gpr[I686_REG_ECX]));
+#endif
 }
 
 int64_t i686_pass_r_dup3(i686_ctx_t *ctx)

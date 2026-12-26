@@ -57,6 +57,51 @@ static void syscalls(const char *path)
     CHECK(call(3, (uint32_t)fds[0], DATA + 256, 1) == -11);
     close(fds[0]);
     close(fds[1]);
+    /* Guest epoll end-to-end: create/ctl/wait/pwait on the host
+     * backend (kqueue on Darwin), then guest close drops the set. */
+    {
+        int ef[2];
+        REQUIRE(pipe(ef) == 0 && fcntl(ef[0], F_SETFL, O_NONBLOCK) == 0);
+        int64_t ep = call(254, 16, 0, 0);
+        CHECK(ep >= 0);
+        if (ep >= 0) {
+            uint8_t *ev = i686_guest_ptr(&cpu, DATA + 512);
+            uint32_t ev32 = 1;
+            uint64_t cookie = UINT64_C(0x1122334455667788);
+            uint32_t got32 = 0;
+            uint64_t got64 = 0;
+            memset(ev, 0, 12);
+            memcpy(ev, &ev32, 4);
+            memcpy(ev + 4, &cookie, 8);
+            cpu.gpr[I686_REG_ESI] = DATA + 512;
+            CHECK(call(255, (uint32_t)ep, 1, (uint32_t)ef[0]) == 0);
+            int64_t alias = call(41, (uint32_t)ep, 0, 0);
+            REQUIRE(alias >= 0 && alias != ep);
+            CHECK(call(6, (uint32_t)ep, 0, 0) == 0);
+            ep = alias;
+            CHECK(write(ef[1], "z", 1) == 1);
+            memset(ev, 0, 12);
+            cpu.gpr[I686_REG_ESI] = 2000;
+            CHECK(call(256, (uint32_t)ep, DATA + 512, 4) == 1);
+            memcpy(&got32, ev, 4);
+            memcpy(&got64, ev + 4, 8);
+            CHECK((got32 & 1u) != 0 && got64 == cookie);
+            char drain;
+            CHECK(read(ef[0], &drain, 1) == 1);
+            cpu.gpr[I686_REG_ESI] = 100;
+            cpu.gpr[I686_REG_EDI] = 0;
+            cpu.gpr[I686_REG_EBP] = 0;
+            CHECK(call(319, (uint32_t)ep, DATA + 512, 4) == 0);
+            cpu.gpr[I686_REG_ESI] = DATA + 512;
+            CHECK(call(255, (uint32_t)ep, 2, (uint32_t)ef[0]) == 0);
+            CHECK(call(6, (uint32_t)ep, 0, 0) == 0);
+            CHECK(call(255, (uint32_t)ep, 1, (uint32_t)ef[0]) == -9);
+            cpu.gpr[I686_REG_ESI] = 0;
+            CHECK(call(256, (uint32_t)ep, DATA + 512, 4) == -9);
+        }
+        close(ef[0]);
+        close(ef[1]);
+    }
     CHECK(call(136, UINT32_MAX, 0, 0) == 0);
     CHECK(call(136, 0x8000000, 0, 0) == 0);
     CHECK(call(136, UINT32_MAX, 0, 0) == 0x8000000);

@@ -634,7 +634,11 @@ int64_t i686_pass_r_open(i686_ctx_t *ctx)
 
 int64_t i686_pass_r_close(i686_ctx_t *ctx)
 {
+#ifdef __APPLE__
+    return i686_fd_close((int)ctx->gpr[I686_REG_EBX]);
+#else
     return host_ret_(close((int)ctx->gpr[I686_REG_EBX]));
+#endif
 }
 
 int64_t i686_pass_r_readlink(i686_ctx_t *ctx)

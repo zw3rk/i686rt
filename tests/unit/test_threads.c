@@ -500,9 +500,7 @@ static void check_pwait_race(uint32_t fd)
 static void check_pwait(void)
 {
     long fd = invoke(&leader, I686__NR_epoll_create, 1, 0, 0, 0);
-#ifdef __linux__
     REQUIRE(fd >= 0);
-#endif
     uint32_t action[] = {0x2000, 0, 0, 0, 0};
     memcpy(&window[1024], action, sizeof(action));
     REQUIRE(invoke(&leader, I686__NR_rt_sigaction, SIGNAL_NR, 0x1000, 0, 8) == 0);
@@ -519,19 +517,18 @@ static void check_pwait(void)
     REQUIRE(leader.sig_mask == (2U | SIGNAL_BIT));
     restore(0);
     REQUIRE(leader.sig_mask == SIGNAL_BIT && !leader.sig_pselect_oldmask_valid);
-    /* The opposite swap must leave the signal pending. Linux times out
-     * normally, Darwin's guest shim returns ENOSYS. Both restore the mask. */
+    /* The opposite swap must time out and leave the signal pending. */
     leader.sig_mask = 0;
     leader.pending_signals = SIGNAL_BIT;
     window[0x1100 / 4] = SIGNAL_BIT;
     long rc = invoke(&leader, I686__NR_epoll_pwait, (uint32_t)fd, 0x1200, 1, 0);
-    REQUIRE(rc == (fd < 0 ? -38 : 0));
+    REQUIRE(rc == 0);
     REQUIRE(leader.sig_mask == 0 && !leader.sig_pselect_oldmask_valid);
     REQUIRE(leader.pending_signals == SIGNAL_BIT);
 #ifdef __linux__
     check_pwait_race((uint32_t)fd);
 #endif
-    if (fd >= 0) REQUIRE(close((int)fd) == 0);
+    REQUIRE(invoke(&leader, 6, (uint32_t)fd, 0, 0, 0) == 0);
 }
 
 static void run_case(void)

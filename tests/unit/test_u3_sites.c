@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -511,6 +512,87 @@ static void t_backend_epoll(void)
 #endif
 }
 
+#ifdef __APPLE__
+/* ---- backend signal translation -------------------------------------- */
+
+static _Atomic int s_last_async_signo = -1;
+static _Atomic unsigned s_async_hits;
+static _Atomic unsigned s_sync_hits;
+
+static void test_async_cb(const rt_host_async_siginfo_t *a)
+{
+    atomic_store(&s_last_async_signo, a->linux_si_signo);
+    atomic_fetch_add(&s_async_hits, 1u);
+}
+
+static void test_sync_cb(const rt_host_sync_fault_t *f)
+{
+    (void)f;
+    atomic_fetch_add(&s_sync_hits, 1u);
+}
+
+static void test_preempt_cb(void *uc)
+{
+    (void)uc;
+}
+
+static int wait_async_hits(unsigned want)
+{
+    for (int i = 0; i < 1000; i++) {
+        if (atomic_load(&s_async_hits) >= want) {
+            return 1;
+        }
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    return atomic_load(&s_async_hits) >= want;
+}
+
+static void t_backend_signals(void)
+{
+    CHECK(rt_host_install_signal_handlers(test_sync_cb, test_async_cb,
+                                          test_preempt_cb) == 0,
+          "install signal handlers");
+    /* Linux SIGUSR1 is 10; it must not become host SIGBUS on Darwin. */
+    CHECK(rt_host_kill((int64_t)getpid(), 10) == 0, "kill linux SIGUSR1");
+    CHECK(wait_async_hits(1u), "linux SIGUSR1 delivered as async");
+    CHECK(atomic_load(&s_last_async_signo) == 10,
+          "async signo translated back to linux");
+    CHECK(atomic_load(&s_sync_hits) == 0, "SIGUSR1 raises no sync fault");
+    CHECK(rt_host_kill((int64_t)getpid(), 34) == -EINVAL,
+          "linux SIGRTMIN rejected on darwin");
+    CHECK(rt_host_kill((int64_t)getpid(), 32) == -EINVAL,
+          "reserved linux signal rejected on darwin");
+    unsigned before = atomic_load(&s_async_hits);
+    int64_t tid = (int64_t)(uintptr_t)pthread_self();
+    CHECK(rt_host_tgkill((int64_t)getpid(), tid, 10) == 0,
+          "tgkill linux SIGUSR1");
+    CHECK(wait_async_hits(before + 1u), "linux tgkill SIGUSR1 delivered");
+    /* Mask: Linux how values (BLOCK=0, SETMASK=2) and bit (signo-1). */
+    uint64_t zero = 0u, saved = 0u;
+    uint64_t bits = (UINT64_C(1) << 0) | (UINT64_C(1) << 16); /* HUP|CHLD */
+    CHECK(rt_host_sigprocmask(2, &zero, &saved) == 0,
+          "sigprocmask SETMASK clears");
+    CHECK(rt_host_sigprocmask(0, &bits, NULL) == 0, "sigprocmask BLOCK");
+    sigset_t cur;
+    sigemptyset(&cur);
+    CHECK(pthread_sigmask(SIG_BLOCK, NULL, &cur) == 0, "query host mask");
+    CHECK(sigismember(&cur, SIGCHLD) == 1,
+          "linux SIGCHLD bit blocks host SIGCHLD");
+    CHECK(sigismember(&cur, SIGHUP) == 1,
+          "linux SIGHUP bit0 blocks host SIGHUP");
+    CHECK(sigismember(&cur, SIGSTOP) == 0,
+          "linux SIGCHLD bit does not block host SIGSTOP");
+    uint64_t back = 0u;
+    CHECK(rt_host_sigprocmask(2, &zero, &back) == 0, "sigprocmask readback");
+    CHECK((back & bits) == bits, "mask readback keeps signo-1 bits");
+    CHECK((back & (UINT64_C(1) << 1)) == 0 && (back & (UINT64_C(1) << 17)) == 0,
+          "mask readback is not off by one");
+    CHECK(rt_host_sigprocmask(2, &saved, NULL) == 0, "sigprocmask restores");
+}
+
+#endif
+
 int main(void)
 {
     t_site_layout();
@@ -525,6 +607,9 @@ int main(void)
     t_backend_futex_threaded();
     t_guest_requeue();
     t_backend_epoll();
+#ifdef __APPLE__
+    t_backend_signals();
+#endif
     if (s_fail == 0 && s_gap == 0) {
         printf("U3-I686 OK (0 FAIL, 0 GAP)\n");
         return 0;
