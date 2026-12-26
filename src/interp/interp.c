@@ -424,6 +424,7 @@ void i686_interp_init_all(void)
     s_trace = getenv("I686RT_TRACE") != NULL;
     s_trace_no_t = getenv("I686RT_TRACE_NO_T") != NULL;
     i686_interp_alu_init();
+    i686_interp_legacy_init();
     i686_interp_mov_init();
     i686_interp_branch_init();
     i686_interp_muldiv_init();

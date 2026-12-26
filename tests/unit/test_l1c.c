@@ -635,9 +635,13 @@ static void test_segments(i686_ctx_t *ctx)
 {
     x86_insn_t i;
 
-    /* MOV Ew, Sw: 16-bit selector store, upper reg bits preserved. */
+    /* MOV from a segment zero-extends r32 and preserves upper bits for r16. */
     i = mk_rr(I686_OP_MOV_EwSw, I686_SEG_FS, I686_REG_EBX);
     ctx->seg_sel[I686_SEG_FS] = 0x33;
+    ctx->gpr[I686_REG_EBX] = 0xffff1234;
+    CHECK(run(ctx, &i) == 0);
+    CHECK(ctx->gpr[I686_REG_EBX] == 0x33);
+    i.pfx_opsize = 1;
     ctx->gpr[I686_REG_EBX] = 0xffff1234;
     CHECK(run(ctx, &i) == 0);
     CHECK(ctx->gpr[I686_REG_EBX] == 0xffff0033);

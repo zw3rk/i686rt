@@ -10,49 +10,11 @@
  * variants: default double and --x87-80).  Arithmetic is checked against
  * a host long double oracle where the modes agree exactly (dyadic
  * values) and against fixed bit patterns for mode-specific storage,
- * encoding and rounding cases.  tests/unit/x87_80_stub.c stands in for
- * lane L5d's softfloat core (test-only; host long double is binary128).
- *
- * The interpreter-registry stand-in mirrors the L1c pattern: interp.c is
- * not linked, so this file provides i686_interp_register plus no-op
- * stubs for the two cross-module registrations the linked handler files
- * import (h_string.c / h_bit.c are not linked either).
- *
- * Expected final line: L5C OK.
+ * encoding and rounding cases. Use the production interpreter and
+ * extended-precision core for both modes.
  */
 
 #include "test_l5c_internal.h"
-
-
-
-/* Exported by src/interp/h_x87.c. */
-void i686_interp_x87_init(void);
-
-/* ------------------------------------------------------------------ */
-/* interp.c / h_string.c / h_bit.c stand-ins                           */
-/* ------------------------------------------------------------------ */
-
-i686_interp_fn t_tab[I686_OP_COUNT];
-
-void i686_interp_register(uint16_t op, i686_interp_fn fn)
-{
-    if ((unsigned)op < I686_OP_COUNT) {
-        t_tab[op] = fn;
-    }
-}
-
-void i686_interp_string_register(void) /* h_string.c not linked */
-{
-}
-
-void i686_interp_bit_init(void) /* h_bit.c not linked */
-{
-}
-
-/* ------------------------------------------------------------------ */
-/* Fixture                                                             */
-/* ------------------------------------------------------------------ */
-
 
 uint8_t *t_win;
 int t_pass;
@@ -103,6 +65,8 @@ i686_ctx_t *mkctx(int mode80)
 {
     i686_ctx_t *ctx = calloc(1, sizeof(*ctx));
 
+    if (!ctx) exit(1);
+    ctx->seg_sel[I686_SEG_DS] = ctx->seg_sel[I686_SEG_SS] = 0x2b;
     ctx->guest_base = (uint64_t)(uintptr_t)t_win;
     ctx->x87_80 = mode80 != 0;
     ctx->gpr[I686_REG_EAX] = DATA_VA;
@@ -112,19 +76,10 @@ i686_ctx_t *mkctx(int mode80)
 
 int run(i686_ctx_t *ctx, const uint8_t *b, unsigned n)
 {
-    x86_insn_t insn;
-    i686_interp_fn fn;
-
-    memcpy((uint8_t *)i686_guest_ptr(ctx, CODE_VA), b, n);
+    if (!b || !n || n > 15) return -1;
+    memcpy(i686_guest_ptr(ctx, CODE_VA), b, n);
     ctx->eip = CODE_VA;
-    if (x86_decode(ctx, CODE_VA, &insn) != 0) {
-        return -2; /* decode failed (declined group slot) */
-    }
-    fn = (unsigned)insn.op < I686_OP_COUNT ? t_tab[insn.op] : NULL;
-    if (fn == NULL) {
-        return -3;
-    }
-    return fn(ctx, &insn);
+    return i686_interp_step(ctx);
 }
 
 /* runb(ctx, 0xD9, 0xFF, -1): bytes then a negative terminator. */
@@ -563,6 +518,65 @@ static void test_arith(int mode80)
     free(c);
 }
 
+/* Linux SPEC D10 permits misaligned moves even on the interpreter path. */
+static void test_sse_exceptions(void)
+{
+    i686_ctx_t *c = mkctx(0);
+    /* Only finite nonzero dividends raise ZE when dividing by zero. */
+    for (int finite = 0; finite <= 1; finite++) {
+        double d = finite ? 1.0 : INFINITY;
+        float f = (float)d;
+        uint32_t expected = finite ? 0x1f84 : 0x1f80;
+        c->mxcsr = 0x1f80;
+        memcpy(c->xmm[0], &d, sizeof(d));
+        CHECK(runb(c, 0xf2,0x0f,0x5e,0xc1,-1) == 0);
+        memcpy(&d, c->xmm[0], sizeof(d));
+        CHECK(d == INFINITY && c->mxcsr == expected);
+        c->mxcsr = 0x1f80;
+        memcpy(c->xmm[0], &f, sizeof(f));
+        CHECK(runb(c, 0xf3,0x0f,0x5e,0xc1,-1) == 0);
+        memcpy(&f, c->xmm[0], sizeof(f));
+        CHECK(f == INFINITY && c->mxcsr == expected);
+    }
+    /* The same 0x80000000 result can mean INT_MIN or invalid. */
+    static const struct {
+        double input;
+        int opcode;
+        uint32_t rc, result, flags;
+    } conversions[] = {
+        {-2147483648.5, 0x2c, 0, 0x80000000u, 0x20},
+        {-2147483649.0, 0x2c, 0, 0x80000000u, 1},
+        {-2147483648.5, 0x2d, 0, 0x80000000u, 0x20},
+        {-2147483648.5, 0x2d, 1, 0x80000000u, 1},
+        { 2147483647.75, 0x2d, 3, 0x7fffffffu, 0x20},
+        { 2147483647.75, 0x2d, 2, 0x80000000u, 1}
+    };
+    for (size_t i = 0; i < sizeof(conversions) / sizeof(conversions[0]); i++) {
+        c->mxcsr = 0x1f80 | (conversions[i].rc << 13);
+        memcpy(c->xmm[1], &conversions[i].input, sizeof(double));
+        CHECK(runb(c, 0xf2,0x0f,conversions[i].opcode,0xc1,-1) == 0);
+        CHECK(c->gpr[0] == conversions[i].result);
+        CHECK((c->mxcsr & 0x3f) == conversions[i].flags);
+    }
+    free(c);
+}
+
+static void test_linux_alignment(void)
+{
+    i686_ctx_t *c = mkctx(0);
+    c->gpr[0] = DATA_VA + 4;
+    memset(c->xmm[0], 0xa5, 16);
+    CHECK(runb(c, 0x0f,0x29,0x00,-1) == 0);
+    CHECK(!memcmp(c->xmm[0], i686_guest_ptr(c, DATA_VA + 4), 16));
+    memset(c->xmm[0], 0x5a, 16);
+    CHECK(runb(c, 0x66,0x0f,0x7f,0x00,-1) == 0);
+    CHECK(!memcmp(c->xmm[0], i686_guest_ptr(c, DATA_VA + 4), 16));
+    memset(c->xmm[0], 0x42, 16);
+    CHECK(runb(c, 0x66,0x0f,0xe7,0x00,-1) == 0);
+    CHECK(!memcmp(c->xmm[0], i686_guest_ptr(c, DATA_VA + 4), 16));
+    free(c);
+}
+
 int main(void)
 {
     t_win = malloc(WIN_SIZE);
@@ -572,8 +586,10 @@ int main(void)
     }
     memset(t_win, 0, WIN_SIZE);
 
-    i686_interp_x87_init();
+    i686_interp_init_all();
 
+    test_linux_alignment();
+    test_sse_exceptions();
     test_state_core();
     test_conversions();
     for (int mode = 0; mode <= 1; mode++) {
@@ -585,6 +601,7 @@ int main(void)
         test_declined(mode);
     }
 
+    free(t_win);
     printf("%d checks, %d failed\n", t_pass, t_fail);
     if (t_fail != 0) {
         return 1;

@@ -447,13 +447,16 @@ void test_int_trap(void)
     CHECK(ctx.exit_arg == 3U);
     CHECK(ctx.eip == 0x1001U);
 
-    /* INTO / IRET / UD2: undefined in v1, no state change */
+    /* INTO consumes the opcode on both paths. */
     in = mk_insn(I686_OP_INTO);
     in.len = 1U;
     reset_ctx();
     ctx.eip = 0x1000U;
-    CHECK(run(I686_OP_INTO, &ctx, &in) == (int)I686_EXIT_UNDEF);
-    CHECK(ctx.eip == 0x1000U);
+    CHECK(run(I686_OP_INTO, &ctx, &in) == I686_INTERP_CONTINUE);
+    CHECK(ctx.eip == 0x1001U);
+    ctx.eflags |= I686_EF_OF;
+    CHECK(run(I686_OP_INTO, &ctx, &in) == (int)I686_EXIT_FAULT);
+    CHECK(ctx.exit_arg == 4 && ctx.eip == 0x1002U);
 
     in = mk_insn(I686_OP_IRET);
     in.len = 1U;

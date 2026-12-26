@@ -29,7 +29,9 @@ static void g02_sse(i686_ctx_t *c, mock_t *m)
     static const uint8_t invalid[][6] = {
         {0x0f,0x2b,0xc1,0xcc}, {0xf3,0x0f,0xd6,0x00,0xcc},
         {0x66,0x0f,0x73,0x18,1,0xcc}, {0x0f,0xae,0x28,0xcc},
-        {0x0f,0xae,0x30,0xcc}
+        {0x0f,0xae,0x30,0xcc}, {0x0f,0x13,0xc1,0xcc},
+        {0x0f,0x17,0xc1,0xcc}, {0x66,0x0f,0x13,0xc1,0xcc},
+        {0x66,0x0f,0x17,0xc1,0xcc}
     };
     c->gpr[I686_REG_EAX] = 0x90000;
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -37,6 +39,18 @@ static void g02_sse(i686_ctx_t *c, mock_t *m)
         run(c, m, pc, A32H_DEXIT_ILLEGAL);
         CHECK(m->trap.x86_trapno == 6 && m->cpu.eip == pc);
     }
+
+    /* Reserved MXCSR bits must give #GP(0) before any state change. */
+    c->gpr[I686_REG_EAX] = STACK + 0x200;
+    c->mxcsr = 0x1fc0;
+    PUT(c, STACK + 0x200, 0,0,1,0);
+    PUT(c, pc, 0x0f,0xae,0x10,0xcc);
+    run(c, m, pc, A32H_DEXIT_FAULT);
+    CHECK(m->trap.x86_trapno == 13 && !m->trap.x86_errcode && m->cpu.eip == pc);
+    CHECK(c->mxcsr == 0x1fc0 && m->cpu.mxcsr == 0x1fc0);
+    PUT(c, STACK + 0x200, 0x80,0x1f,0,0);
+    run(c, m, pc, A32H_DEXIT_BKPT);
+    CHECK(c->mxcsr == 0x1f80);
 
     /* MASKMOVDQU XMM1,XMM2 uses the address-size-selected DI and FS. */
     PUT(c, pc, 0x64,0x67,0x66,0x0f,0xf7,0xca,0xcc);

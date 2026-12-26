@@ -4,8 +4,7 @@
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Phase 0: option/env plumbing and the invocation forms only.  No engine is
- * wired yet (Phases 1 and 3); running a guest exits 1 with a clear message.
+ * The Linux and G02-x86 entry paths share engine and precision defaults.
  */
 
 /* POSIX 2008: setenv/environ under strict -std=c11 with musl. */
@@ -73,7 +72,7 @@ static int parse_x87(const char *s, bool *x87_80)
 }
 
 /* Returns the index of the guest PATH in argv[], or -1 on error. */
-static int parse_args(i686_ctx_t *ctx, int argc, char **argv)
+static int parse_args(i686_ctx_t *ctx, int argc, char **argv, bool *explicit_x87)
 {
     int i = 1;
 
@@ -111,25 +110,24 @@ static int parse_args(i686_ctx_t *ctx, int argc, char **argv)
             if (parse_engine(argv[i + 1], &ctx->engine) != 0) {
                 return -1;
             }
-        } else if (strcmp(argv[i], "--x87-80") == 0) {
-            ctx->x87_80 = true;
-            i--; /* flag without argument: undo the i+1 advance below */
-        } else if (strcmp(argv[i], "--x87-64") == 0) {
-            ctx->x87_80 = false;
-            i--;
+        } else if (!strcmp(argv[i], "--x87-80") || !strcmp(argv[i], "--x87-64")) {
+            ctx->x87_80 = !strcmp(argv[i], "--x87-80");
+            *explicit_x87 = true;
+            i++;
+            continue;
         } else {
             return -1;
         }
         i += 2;
     }
 
-    if (i >= argc) {
+    if (i >= argc - 1) {
         return -1; /* missing "-- PATH" */
     }
     return i + 1; /* first token after "--" */
 }
 
-static void apply_env(i686_ctx_t *ctx)
+static void apply_env(i686_ctx_t *ctx, bool explicit_x87)
 {
     const char *s;
 
@@ -141,7 +139,14 @@ static void apply_env(i686_ctx_t *ctx)
             exit(2);
         }
     }
-    if (!ctx->x87_80 && (s = getenv("I686RT_X87")) != NULL) {
+    if (ctx->engine < 0) {
+#ifdef I686RT_NO_DBT
+        ctx->engine = I686_ENGINE_INTERP;
+#else
+        ctx->engine = I686_ENGINE_DBT;
+#endif
+    }
+    if (!explicit_x87 && (s = getenv("I686RT_X87")) != NULL) {
         if (parse_x87(s, &ctx->x87_80) != 0) {
             fprintf(stderr, "i686rt: bad I686RT_X87=%s\n", s);
             exit(2);
@@ -320,13 +325,6 @@ static int run_guest(i686_ctx_t *ctx)
     }
 #endif
 
-    if (ctx->engine < 0) {
-#ifdef I686RT_NO_DBT
-        ctx->engine = I686_ENGINE_INTERP;
-#else
-        ctx->engine = I686_ENGINE_DBT;
-#endif
-    }
     {
         extern void i686_threads_main_init(i686_ctx_t *);
         extern void i686_signals_i386_init(void);
@@ -356,25 +354,26 @@ static int run_guest(i686_ctx_t *ctx)
 int main(int argc, char **argv)
 {
     _Alignas(64) i686_ctx_t ctx;
+    bool explicit_x87 = false;
     int path_idx;
     int st;
 
     memset(&ctx, 0, sizeof(ctx));
-    ctx.engine = -1; /* unset: --engine or I686RT_ENGINE; INTERP default */
+    ctx.engine = -1; /* apply_env resolves both entry paths */
 
     const char *base = strrchr(argv[0], '/');
     bool slim = !strcmp(base ? base + 1 : argv[0], "i686rt-slim");
     if (slim || (argc == 2 && !strcmp(argv[1], "--g02-x86"))) {
         if (slim && argc != 1) return 2;
-        apply_env(&ctx);
+        apply_env(&ctx, false);
         return i686_bridge_slim(&ctx, env_window());
     }
-    path_idx = parse_args(&ctx, argc, argv);
+    path_idx = parse_args(&ctx, argc, argv, &explicit_x87);
     if (path_idx < 0) {
         usage(stderr);
         return 2;
     }
-    apply_env(&ctx);
+    apply_env(&ctx, explicit_x87);
     ctx.exec_path = argv[path_idx];
     ctx.guest_argc = argc - path_idx;
     ctx.guest_argv = &argv[path_idx];

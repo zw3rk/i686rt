@@ -224,8 +224,9 @@ static void classify_sse_x87_modrm(const x86_insn_t *insn,
                                    subpage_access_t *acc)
 {
     uint16_t op = insn->op;
-    /* x87 memory ops */
-    if (op == I686_OP_FLDCW || op == I686_OP_FILD_m16) {
+    if (op == I686_OP_BOUND) { span_add(acc, ea, 2 * op_bytes, 1); return; }
+    if (op == I686_OP_ARPL) { span_add(acc, ea, 2, 3); return; }
+    if (op == I686_OP_FLDCW || op == I686_OP_FILD_m16 || op == I686_OP_FI16) {
         span_add(acc, ea, 2u, 0x01u);
         return;
     }
@@ -236,7 +237,7 @@ static void classify_sse_x87_modrm(const x86_insn_t *insn,
         return;
     }
     if ((op >= I686_OP_FADD_m32 && op <= I686_OP_FDIVR_m32) ||
-        op == I686_OP_FLD_m32 || op == I686_OP_FILD_m32) {
+        op == I686_OP_FLD_m32 || op == I686_OP_FILD_m32 || op == I686_OP_FI32) {
         span_add(acc, ea, 4u, 0x01u);
         return;
     }
@@ -256,11 +257,11 @@ static void classify_sse_x87_modrm(const x86_insn_t *insn,
         span_add(acc, ea, 8u, 0x02u);
         return;
     }
-    if (op == I686_OP_FLD_m80) {
+    if (op == I686_OP_FLD_m80 || op == I686_OP_FBLD) {
         span_add(acc, ea, 10u, 0x01u);
         return;
     }
-    if (op == I686_OP_FSTP_m80) {
+    if (op == I686_OP_FSTP_m80 || op == I686_OP_FBSTP) {
         span_add(acc, ea, 10u, 0x02u);
         return;
     }
@@ -459,12 +460,11 @@ static int build_insn_access(i686_ctx_t *ctx, const x86_insn_t *insn,
 
     /* 3. Stack instructions */
     switch (op) {
-    case I686_OP_PUSH_Gv:
-    case I686_OP_PUSH_Iz:
+    case I686_OP_PUSH_Gv: case I686_OP_PUSH_Iz:
     case I686_OP_PUSH_Ib:
     case I686_OP_PUSHF:
-    case I686_OP_PUSH_ES:
-    case I686_OP_PUSH_DS:
+    case I686_OP_PUSH_ES: case I686_OP_PUSH_CS:
+    case I686_OP_PUSH_DS: case I686_OP_PUSH_SS:
     case I686_OP_PUSH_FS:
     case I686_OP_PUSH_GS:
     case I686_OP_CALL_Jz:

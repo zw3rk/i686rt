@@ -427,10 +427,8 @@ static int h_movdqa(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
         return sse_done_nocheck(ctx, insn);
     }
-    /* R7-43/N2: only MOVDQA (66, no REP prefix) faults #GP(0) on
-     * misaligned memory operands, before any side effect (the MMX
-     * MOVQ path above has none).  MOVDQU (F3) permits misalignment. */
-    if (insn->pfx_66 != 0U && insn->pfx_rep == 0U) {
+    /* G02 checks MOVDQA alignment. Linux follows SPEC D10. */
+    if (ctx->bridge && insn->pfx_66 && !insn->pfx_rep) {
         sse_align16(ctx, insn);
     }
     if (load) {
@@ -492,10 +490,11 @@ static int h_movnt(i686_ctx_t *ctx, const x86_insn_t *insn)
     }
     if (insn->op == I686_OP_MOVNTPS || insn->pfx_66 != 0U) {
         uint8_t buf[16];
-        if (insn->op == I686_OP_MOVNTPS) sse_align16(ctx, insn);
+        if (ctx->bridge || insn->op == I686_OP_MOVNTPS) sse_align16(ctx, insn);
         sse_get_xmm(ctx, insn->modrm_reg, buf);
         sse_st(ctx, insn, buf, 16);
     } else {
+        if (ctx->bridge) i686_seg_check_align(ctx, sse_ea(ctx, insn), 8);
         uint64_t v = mm_rd(ctx, insn->modrm_reg);
         sse_st(ctx, insn, &v, 8);
     }
@@ -682,7 +681,11 @@ static int h_ldmxcsr(i686_ctx_t *ctx, const x86_insn_t *insn)
     sse_ld(ctx, insn, &v, 4);
     /* I686-R5-2: reserved MXCSR bits set -> #GP (guest SIGSEGV) without
      * modifying MXCSR or advancing EIP. */
-    if ((v & ~0xFFFFu) != 0U) {
+    if ((v & ~MXCSR_DEFINED) != 0U) {
+        extern void i686_fault_sig_record(int sig);
+        ctx->exit_arg = 13;
+        ctx->exit_dest = ctx->fault_addr = 0;
+        i686_fault_sig_record(11); /* SIGSEGV */
         return I686_EXIT_FAULT;
     }
     sse_set_mxcsr(ctx, v);

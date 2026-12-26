@@ -557,8 +557,12 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
 
         e.insn_pc = pc;
         e.skip_lazy = skip[n];
-        /* The external dispatcher owns syscall policy and resume EIP. */
-        if (ctx->bridge && (insn->op == I686_OP_SYSENTER || insn->op == I686_OP_INT_Ib)) {
+        /* The bridge owns service exits and precise alignment faults.
+         * Linux retains its plain aligned moves per SPEC D10. */
+        if (ctx->bridge && (insn->op == I686_OP_SYSENTER || insn->op == I686_OP_INT_Ib ||
+            (insn->modrm_mod != 3 && (insn->op == I686_OP_MOVAPS ||
+             (insn->op == I686_OP_MOVDQA && insn->pfx_66 && !insn->pfx_rep) ||
+             insn->op == I686_OP_MOVNTDQ)))) {
             i686_emit_exit(&e, I686_EXIT_UNDEF, insn->len, pc);
             break;
         }

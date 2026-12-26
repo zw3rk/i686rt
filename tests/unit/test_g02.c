@@ -30,7 +30,7 @@ typedef struct {
     uint32_t features, redirect, new_fs, new_gs, action, flush;
     a32h_x86_trap_t trap;
     a32h_x86_cpu_state_t cpu;
-    bool invalid, clear, null_tls, omit_last, bad_ptr, edit_state;
+    bool incremental, invalid, clear, null_tls, omit_last, bad_ptr, edit_state;
     uint32_t dirty, prot;
 } mock_t;
 
@@ -61,6 +61,13 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
         a32h_x86_ldt_entry_t *e = (void *)(uintptr_t)s->entries_ptr;
         CHECK(s->capacity == 8192);
         if (m->features & A32H_X86_FEAT_HAIKU_INT63) return 0;
+        if (m->incremental) {
+            CHECK(s->generation == 1);
+            e[0] = (a32h_x86_ldt_entry_t){STACK, 0x123, 2, 3, 0, 1, 9, 0};
+            s->count = 1;
+            s->generation = 2;
+            return 0;
+        }
         if (m->clear) {
             s->flags = A32H_X86_LDT_REPLACE;
             s->generation = 2;
@@ -156,6 +163,9 @@ static void run(i686_ctx_t *c, mock_t *m, uint32_t ip, uint32_t reason)
 #define PUT(c, addr, ...) do { const uint8_t data[] = {__VA_ARGS__}; \
     memcpy(i686_guest_ptr(c, addr), data, sizeof(data)); } while (0)
 
+#include "g02_cpu.h"
+#include "g02_sse.h"
+
 static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t sel,
                   bool ok, uint32_t result)
 {
@@ -198,6 +208,16 @@ static void descriptors(i686_ctx_t *c, mock_t *m)
         CHECK((((uint32_t)sel & ~7u) << 13) + off == flat);
     }
     CHECK(!i686_seg_tile(1u << 29, &sel, &off));
+    /* The host can request an incremental LDT update at a service exit. */
+    m->incremental = true;
+    m->action = A32H_DACT_SYNC_LDT;
+    PUT(c, CODE, 0xcd,0x81);
+    run(c, m, CODE, A32H_DEXIT_SVC_TRAP);
+    m->action = 0;
+    m->incremental = false;
+    CHECK(st->host_generation == 2 && c->eip == CODE + 2);
+    query(c, m, 3, 0xc1, SEL(9), true, 0x123);
+    query(c, m, 3, 0xc1, SEL(2), true, 0xffff);
     m->clear = true;
     CHECK(!i686_bridge_sync_ldt(c) && st->ldt_bm[0] == 0);
     CHECK(i686_seg_tile(0x40012, &sel, &off));
@@ -695,6 +715,12 @@ int main(int argc, char **argv)
             transfer_faults(&cpu, &m);
             enter_faults(&cpu, &m);
             wrap(&cpu, &m);
+            g02_legacy(&cpu, &m);
+            g02_x87(&cpu, &m);
+            g02_sse(&cpu, &m);
+#ifndef I686RT_NO_DBT
+            g02_dbt_cpu(&peer, &m);
+#endif
             thunk(&cpu, &peer, &m);
 #ifndef I686RT_NO_DBT
             dbt_string_faults(&peer, &m);

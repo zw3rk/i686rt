@@ -30,10 +30,7 @@
  * transfers (previously undecodable everywhere) now execute per SDM —
  * the Phase 7 delta.
  *
- * Registration is lazy and idempotent through i686_interp_seg_init();
- * decode.c calls it on every decode (one static-guard branch) because
- * the frozen interp.c init list is closed — the coordinator may move the
- * call into i686_interp_init_all() at S7 (see docs/lanes/phase-7.md).
+ * i686_interp_init_all registers these overrides after the base handlers.
  */
 
 #include <stdint.h>
@@ -154,13 +151,12 @@ static bool non_flat_cs(const i686_ctx_t *ctx)
 
 static int h_seg_mov_swew(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    if (insn->modrm_reg < I686_SEG_COUNT) {
+    if (insn->modrm_reg >= I686_SEG_COUNT || insn->modrm_reg == I686_SEG_CS)
+        return I686_EXIT_UNDEF;
+    {
         uint16_t sel = (uint16_t)x86_rm_read(ctx, insn, 16U);
         int f;
 
-        if (insn->modrm_reg == I686_SEG_CS) {
-            return seg_fault(ctx, SEG_F_GP, 0); /* mov to CS: #GP(0) */
-        }
         f = i686_seg_load(ctx, insn->modrm_reg, sel);
         if (f != SEG_F_OK) {
             return seg_fault(ctx, f, sel);
@@ -475,6 +471,13 @@ static int h_seg_lgs(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* int NN / privileged instructions                                    */
 /* ------------------------------------------------------------------ */
 
+int i686_far_int_fault(i686_ctx_t *ctx, uint8_t vec)
+{
+    if (ctx->v86 || (!ctx->bridge && (vec == 0x80 || !non_flat_cs(ctx))))
+        return I686_EXIT_UNDEF;
+    return seg_fault(ctx, SEG_F_GP, 0);
+}
+
 static int h_seg_int(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t vec = (uint8_t)insn->imm;
@@ -487,19 +490,12 @@ static int h_seg_int(i686_ctx_t *ctx, const x86_insn_t *insn)
             ctx->exit_dest = ctx->eip + insn->len;
             return I686_EXIT_SVC;
         }
-        return seg_fault(ctx, SEG_F_GP, 0);
-    }
-    if (vec == 0x80U) {
-        ctx->eip += (uint32_t)insn->len; /* resume past the int 0x80 */
+    } else if (vec == 0x80U) {
+        ctx->eip += (uint32_t)insn->len;
         ctx->exit_arg = 0x80U;
-        return I686_EXIT_SYSCALL; /* D12, v1 behaviour unchanged */
+        return I686_EXIT_SYSCALL;
     }
-    if (ctx->v86 == 0u && non_flat_cs(ctx)) {
-        /* E09: int NN (NN != 0x80) in non-flat code is a resolvable
-         * fault with EIP at the int (Wine's INSTR/DOSVM/DPMI hook). */
-        return seg_fault(ctx, SEG_F_GP, 0);
-    }
-    return I686_EXIT_UNDEF; /* flat: Phase-1 behaviour unchanged */
+    return i686_far_int_fault(ctx, vec);
 }
 
 /* R7-23: the runtime models CPL=3 (IOPL=0), so CLI/STI/HLT fault

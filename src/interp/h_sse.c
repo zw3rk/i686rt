@@ -163,7 +163,7 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
             ctx->mxcsr |= MXCSR_IE;
             return F32_QNAN_INDEF;
         }
-        ctx->mxcsr |= MXCSR_ZE;
+        if (!f32_inf(a)) ctx->mxcsr |= MXCSR_ZE;
         return (((a ^ b) & 0x80000000u)) | F32_POS_INF;
     }
     if ((k == FOP_DIV && f32_inf(a) && f32_inf(b)) ||
@@ -221,7 +221,7 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
             ctx->mxcsr |= MXCSR_IE;
             return F64_QNAN_INDEF;
         }
-        ctx->mxcsr |= MXCSR_ZE;
+        if (!f64_inf_bits(a)) ctx->mxcsr |= MXCSR_ZE;
         return ((a ^ b) & 0x8000000000000000ull) | F64_POS_INF;
     }
     if ((k == FOP_DIV && f64_inf_bits(a) && f64_inf_bits(b)) ||
@@ -325,7 +325,8 @@ static uint32_t sse_cvtt_f2i(i686_ctx_t *ctx, double d)
 {
     int32_t t;
 
-    if (!(d >= -2147483648.0 && d < 2147483648.0)) {
+    /* The truncated integer must fit, including truncation to INT_MIN. */
+    if (!(d > -2147483649.0 && d < 2147483648.0)) {
         ctx->mxcsr |= MXCSR_IE;
         return 0x80000000u;
     }
@@ -340,7 +341,7 @@ static uint32_t sse_cvt_f2i(i686_ctx_t *ctx, double d)
 {
     double t;
 
-    if (isnan(d) || d < -2147483648.0 || d > 2147483647.5) {
+    if (!(d > -2147483649.0 && d < 2147483648.0)) {
         ctx->mxcsr |= MXCSR_IE;
         return 0x80000000u;
     }
@@ -422,9 +423,9 @@ static int h_movaps(i686_ctx_t *ctx, const x86_insn_t *insn)
     int load = (insn->opnd[0] == I686_OPND_R32);
     uint8_t buf[16];
 
-    /* R7-43: MOVAPS/MOVAPD fault #GP(0) on misaligned memory
-     * operands before any side effect. */
-    sse_align16(ctx, insn);
+    if (insn->pfx_rep) return I686_EXIT_UNDEF;
+    /* The external fault contract is stricter than Linux SPEC D10. */
+    if (ctx->bridge) sse_align16(ctx, insn);
     if (load) {
         src128(ctx, insn, buf);
         sse_set_xmm(ctx, insn->modrm_reg, buf);
@@ -457,6 +458,7 @@ static int h_movlps(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
         sse_set_xmm(ctx, insn->modrm_reg, dst);
     } else {
+        if (insn->modrm_mod == 3U) return I686_EXIT_UNDEF;
         sse_get_xmm(ctx, insn->modrm_reg, src);
         sse_st(ctx, insn, src, 8);
     }
@@ -483,6 +485,7 @@ static int h_movhps(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
         sse_set_xmm(ctx, insn->modrm_reg, dst);
     } else {
+        if (insn->modrm_mod == 3U) return I686_EXIT_UNDEF;
         sse_get_xmm(ctx, insn->modrm_reg, src);
         sse_st(ctx, insn, src + 8, 8);
     }

@@ -34,7 +34,6 @@
         }                                                                    \
     } while (0)
 
-extern i686_interp_fn t_tab[I686_OP_COUNT];
 extern uint8_t *t_win;
 extern int t_pass;
 extern int t_fail;

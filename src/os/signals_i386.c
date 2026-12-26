@@ -698,10 +698,11 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
             return -1;
         }
         if (sig == 11) {
-            /* Segment faults (#GP 13 / #NP 11 / #SS 12, seg.c/h_seg.c)
+            /* INTO, BOUND and segment faults (#GP 13 / #NP 11 / #SS 12)
              * carry their trapno in exit_arg and the error code in
              * exit_dest; every other FAULT is a page fault (#PF 14). */
-            if (ctx->exit_arg != 11U && ctx->exit_arg != 12U &&
+            if (ctx->exit_arg != 4U && ctx->exit_arg != 5U &&
+                ctx->exit_arg != 11U && ctx->exit_arg != 12U &&
                 ctx->exit_arg != 13U) {
                 ctx->exit_arg = 14; /* trapno = #PF: page fault */
             }

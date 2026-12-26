@@ -234,16 +234,10 @@ h2-report: ## Assemble tests/hardening/h2-report.md from the committed runner lo
 ##  Wave U3 — lane u3-i686: two-regime vm32, dual backends, AOT sites   ##
 ## ------------------------------------------------------------------ ##
 
-# Repository-wide file size discipline: every first-party .c/.h/.S
-# file under src, include, and tests stays within 900 lines.
 check-line-limits: ## Enforce the <= 900-line rule on all .c/.h/.S files
-	@fail=0; \
-	for f in $$(find src include tests -type f \( -name '*.c' -o -name '*.h' -o -name '*.S' \) | sort); do \
-	  n=$$(wc -l < "$$f"); \
-	  if [ "$$n" -gt 900 ]; then echo "OVER LIMIT: $$f ($$n lines)"; fail=1; fi; \
-	done; \
-	if [ "$$fail" -ne 0 ]; then echo "FAIL: files over 900 lines"; exit 1; fi; \
-	echo "check-line-limits: all .c/.h/.S files <= 900 lines"
+	@find src include tests experiments tools -type f \( -name '*.c' -o -name '*.h' -o -name '*.S' \) \
+		-exec awk 'FNR == 901 {print "OVER LIMIT: " FILENAME; failed = 1} END {exit failed}' {} +
+	@echo "check-line-limits: all .c/.h/.S files <= 900 lines"
 
 # Native macOS arm64 standalone translator build (_build/i686rt-darwin +
 # _build/i686rt-darwin-arm64 symlink). Compiles every translator TU and
@@ -273,24 +267,45 @@ $(I686RT_DARWIN): $(DARWIN_OBJS)
 
 build-darwin: $(I686RT_DARWIN) test-u3 ## Build native macOS arm64 i686rt translator + run the host check
 
-.PHONY: i686rt-slim test-g02
+.PHONY: i686rt-slim test-g02 test-x87 test-x87-cli
 i686rt-slim: $(I686RT_BIN) ## Build the AArch64 Linux G02-x86 entry point
 	ln -sf i686rt $(BUILD_DIR)/i686rt-slim
 
 ifeq ($(shell uname),Darwin)
+X87_RUNNER := $(I686RT_DARWIN)
 G02_RUNTIME := $(filter-out $(OBJ_DIR)-darwin/main.o,$(DARWIN_OBJS))
 else ifeq ($(shell uname -m),aarch64)
+X87_RUNNER := $(I686RT_BIN)
 G02_RUNTIME := $(filter-out $(OBJ_DIR)/main.o,$(OBJS))
 else
+X87_RUNNER := $(I686RT_X64)
 G02_RUNTIME := $(filter-out $(OBJ_DIR)-x64/main.o,$(OBJS_X64))
 G02_DEFS := -DI686RT_NO_DBT
 endif
 
-$(BUILD_DIR)/test_g02: tests/unit/test_g02.c $(G02_RUNTIME) $(HDRS)
+X87_TEST_SRCS := tests/unit/test_l5c.c tests/unit/test_l5c_cases.c
+$(BUILD_DIR)/test_x87: $(X87_TEST_SRCS) tests/unit/test_l5c_internal.h $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $(X87_TEST_SRCS) $(G02_RUNTIME) -pthread -lm -o $@
+
+test-x87: $(BUILD_DIR)/test_x87 ## Exercise both x87 modes with the production interpreter
+	timeout --kill-after=30s 30s ./$<
+
+test-x87-cli: $(X87_RUNNER) $(BUILD_DIR)/hello ## Check x87 CLI precedence with the hello fixture
+	@set -eu; export I686RT_X87=invalid I686RT_HOST=none; \
+	for mode in --x87-64 --x87-80; do \
+	  out=$$(timeout --kill-after=30s 10s "$<" "$$mode" -- "$(BUILD_DIR)/hello"); \
+	  test "$$out" = hello; \
+	done; \
+	rc=0; timeout --kill-after=30s 10s "$<" -- "$(BUILD_DIR)/hello" 2>/dev/null || rc=$$?; \
+	test "$$rc" = 2; \
+	rc=0; timeout --kill-after=30s 10s "$<" --x87-64 -- 2>/dev/null || rc=$$?; \
+	test "$$rc" = 2; echo "X87-CLI OK"
+
+$(BUILD_DIR)/test_g02: tests/unit/test_g02.c $(wildcard tests/unit/g02_*.h) $(G02_RUNTIME) $(HDRS)
 	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(G02_RUNTIME) -pthread -lm -o $@
 
 test-g02: $(BUILD_DIR)/test_g02 ## Run the standalone G02-x86 mock and thunk differential
-	timeout --kill-after=10s 90s ./$< --difftest
+	timeout --kill-after=30s 90s ./$< --difftest
 
 # Portable host check: layout pins, AOT round-trip, Provider A promotion,
 # regime selection, and the dual-backend smoke set. Uses the host
@@ -304,14 +319,14 @@ U3_TEST_SRCS := tests/unit/test_u3_sites.c src/dbt/aot/aot.c \
 test-u3: ## Build and run the Wave U3 host check (must print U3-I686 OK)
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) $(CFLAGS) -Werror $(HOST_DEFS) -DI686RT_NO_DBT $(U3_TEST_SRCS) -o $(BUILD_DIR)/test_u3_sites -pthread
-	timeout --kill-after=10s 30s ./$(BUILD_DIR)/test_u3_sites
+	timeout --kill-after=30s 30s ./$(BUILD_DIR)/test_u3_sites
 
 DBT_ACTIVE_TEST_SRCS := tests/unit/test_dbt_active.c src/dbt/engine_tcache.c
 
 test-dbt-active: ## Build and run the DBT active-slot host check (must print DBT-ACTIVE OK)
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_CC) $(CFLAGS) -Werror $(HOST_DEFS) $(DBT_ACTIVE_TEST_SRCS) -o $(BUILD_DIR)/test_dbt_active -pthread
-	timeout --kill-after=10s 30s ./$(BUILD_DIR)/test_dbt_active
+	timeout --kill-after=30s 30s ./$(BUILD_DIR)/test_dbt_active
 
 .PHONY: check-line-limits build-darwin test-u3 test-dbt-active
 

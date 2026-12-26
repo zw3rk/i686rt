@@ -77,14 +77,14 @@ static void mem_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val
  * gives base 0; a nonzero FS/GS selector resolves through the emulated
  * GDT TLS slots (entries 6..8 -> selectors 0x33/0x3b/0x43, installed by
  * set_thread_area); every other selector keeps base 0 for now.
- * TODO Phase 7: full GDT/LDT descriptor walk (modify_ldt, Wine %fs).
+ * The full interpreter replaces these fixture handlers with h_seg.c.
  */
 static uint32_t tls_base_for_sel(const i686_ctx_t *ctx, uint16_t sel)
 {
     uint32_t idx = (uint32_t)sel >> 3;
 
     if ((sel & 0x4U) != 0U) {
-        return 0U; /* TI=1: LDT selectors resolve in Phase 7. */
+        return 0U; /* LDT resolution belongs to h_seg.c. */
     }
     if (idx >= 6U && idx <= 8U) {
         return ctx->gdt_tls_slots[idx - 6U];
@@ -200,15 +200,12 @@ static int h_mov_eviz(i686_ctx_t *ctx, const x86_insn_t *insn)
     return interp_done(ctx, insn);
 }
 
-/* MOV r/m16, Sreg (8C /r) and MOV Sreg, r/m16 (8E /r): the operand size
- * is fixed 16-bit regardless of the 66 prefix.  reg field 6/7 have no
- * segment encoding: architecturally invalid forms change no state (D2:
- * never assert). */
+/* 8C stores a word to memory but zero-extends a 32-bit register result. */
 static int h_mov_ewsw(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    if (insn->modrm_reg < I686_SEG_COUNT) {
-        x86_rm_write(ctx, insn, 16U, ctx->seg_sel[insn->modrm_reg]);
-    }
+    if (insn->modrm_reg >= I686_SEG_COUNT) return I686_EXIT_UNDEF;
+    unsigned bits = insn->modrm_mod == 3 ? opsz(insn) : 16U;
+    x86_rm_write(ctx, insn, bits, ctx->seg_sel[insn->modrm_reg]);
     return interp_done(ctx, insn);
 }
 
@@ -628,13 +625,15 @@ static int h_leave(i686_ctx_t *ctx, const x86_insn_t *insn)
     return interp_done(ctx, insn);
 }
 
-/* 06/0E/0F A0/A8: push the 16-bit selector, zero-extended to the
+/* 06/0E/16/1E/0F A0/A8: push the 16-bit selector, zero-extended to the
  * operand-size push width (4 bytes plain, 2 under 66). */
 static int h_push_sreg(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t seg;
 
     switch (insn->op) {
+    case I686_OP_PUSH_CS: seg = I686_SEG_CS; break;
+    case I686_OP_PUSH_SS: seg = I686_SEG_SS; break;
     case I686_OP_PUSH_ES: seg = I686_SEG_ES; break;
     case I686_OP_PUSH_DS: seg = I686_SEG_DS; break;
     case I686_OP_PUSH_FS: seg = I686_SEG_FS; break;
@@ -715,6 +714,8 @@ void i686_interp_mov_init(void)
     i686_interp_register(I686_OP_POPA, h_popa);
     i686_interp_register(I686_OP_ENTER, h_enter);
     i686_interp_register(I686_OP_LEAVE, h_leave);
+    i686_interp_register(I686_OP_PUSH_CS, h_push_sreg);
+    i686_interp_register(I686_OP_PUSH_SS, h_push_sreg);
     i686_interp_register(I686_OP_PUSH_ES, h_push_sreg);
     i686_interp_register(I686_OP_POP_ES, h_pop_sreg);
     i686_interp_register(I686_OP_PUSH_DS, h_push_sreg);

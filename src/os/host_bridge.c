@@ -249,6 +249,7 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
     ctx->lazy_op = I686_FOP_NONE;
     i686_x87_reset(ctx);
     ctx->mxcsr = 0x1f80;
+    ctx->mxcsr_mask = 0xffff;
     i686_interp_init_all();
     i686_host_faults_install();
     return 0;

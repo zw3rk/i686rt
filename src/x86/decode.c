@@ -677,15 +677,6 @@ int x86_decode(i686_ctx_t *ctx, uint32_t eip, x86_insn_t *out)
     uint8_t b2;
     unsigned n;
 
-    {
-        /* Phase 7 lazy registration (src/interp/h_seg.c; idempotent,
-         * one static-guard branch after the first call).  The frozen
-         * interp.c init list is closed; the coordinator may move this
-         * into i686_interp_init_all at S7. */
-        extern void i686_interp_seg_init(void);
-        i686_interp_seg_init();
-    }
-
     memset(out, 0, sizeof(*out));
     out->pfx_seg = SEG_NONE;
 
@@ -762,10 +753,19 @@ prefixes_done:;
             return 0;
         }
         g = group_lookup(b1 == 0x0fU, b1 == 0x0fU ? b2 : b1);
-        if (g == NULL || g->reg[out->modrm_reg] == I686_OP_INVALID) {
-            return -1;
-        }
+        if (!g) return -1;
         out->op = g->reg[out->modrm_reg];
+        /* The memory and register halves of these x87 groups have
+         * independent meanings. Resolve them before rejecting holes. */
+        if (out->modrm_mod != 3) {
+            if (b1 == 0xda) out->op = I686_OP_FI32;
+            if (b1 == 0xde) out->op = I686_OP_FI16;
+            if (b1 == 0xdf && out->modrm_reg == 4) out->op = I686_OP_FBLD;
+            if (b1 == 0xdf && out->modrm_reg == 6) out->op = I686_OP_FBSTP;
+        } else if (b1 == 0xdb && out->modrm_reg < 4) {
+            out->op = I686_OP_FCMOVN_STi;
+        }
+        if (out->op == I686_OP_INVALID) return -1;
         out->opnd[0] = g->opnd[out->modrm_reg][0];
         out->opnd[1] = g->opnd[out->modrm_reg][1];
         out->opnd[2] = g->opnd[out->modrm_reg][2];

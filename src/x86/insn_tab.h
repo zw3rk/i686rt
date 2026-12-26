@@ -40,18 +40,8 @@
  *    is a typo); this table follows the hardware.
  *  - I686_OP_LEA_GvM is not named in the phase-1 identifier list, but 8D
  *    is required for flat-mode code; added for coordinator ratification.
- *  - Left INVALID per the contract (decode -> I686_EXIT_UNDEF, D2):
- *    x87's declined forms (FBLD/FBSTP BCD, the FIADD-class m16/
- *    m32 integer arithmetic and FICOM, and the DA/DE C8-FF undefined
- *    second bytes -- decoded-but-declined modrm forms return UNDEF from
- *    their handlers instead; FISTTP joined via RC7b T4b, FNSAVE/FRSTOR
- *    via RC7b T4b), SSE3+ and the SSE/SSE2 leftovers not in
- *    the Phase 5 or RC7b T1 rows (MIN/MAX 5D/5F, SQRT family 51-53,
- *    0F 2D, SHUFPS 0F C6, ...), BCD (27 2F 37 3F D4-D6),
- *    I/O (E4-E7 EC-EF 6C-6F), far transfers (9A EA CA CB),
- *    LES/LDS (C4 C5), BOUND/ARPL (62 63), PUSH/POP CS/SS (0E 16 17).
- *    69/6B are not in that list: the rows map them to
- *    I686_OP_IMUL_GvEvIz and I686_OP_IMUL_GvEvIb.
+ *  - decode.c resolves the register and memory halves of DA, DB, DE
+ *    and DF separately. Undefined forms exit through D2.
  *  - Phase 5 (docs/lanes/phase-5.md shared spec): SSE2 integer + SSE
  *    scalar FP families ride ONE id per 0F opcode byte -- the mandatory
  *    prefixes (66 in pfx_opsize, F2/F3 in pfx_rep) select the family
@@ -220,10 +210,14 @@ typedef enum {
     I686_OP_FILD_m64, I686_OP_FCOMIP, I686_OP_FISTP_m64, I686_OP_FXSAVE,
     I686_OP_FXRSTOR, I686_OP_SFENCE, I686_OP_FISTTP_m32, I686_OP_FISTTP_m64,
     I686_OP_FISTTP_m16, I686_OP_FNSAVE, I686_OP_FCOM_STi, I686_OP_FUCOM_STi,
-    I686_OP_FCOMP_STi, I686_OP_FCMOV_STi, I686_OP_MOVNTPS,
+    I686_OP_FCOMP_STi, I686_OP_FCMOV_STi, I686_OP_MOVNTPS, I686_OP_PUSH_CS,
+    I686_OP_PUSH_SS, I686_OP_FI16, I686_OP_FI32, I686_OP_FBLD,
+    I686_OP_FBSTP, I686_OP_FCMOVN_STi, I686_OP_DAA, I686_OP_DAS,
+    I686_OP_AAA, I686_OP_AAS, I686_OP_AAM, I686_OP_AAD,
+    I686_OP_SALC, I686_OP_BOUND, I686_OP_ARPL, I686_OP_INT1,
 } i686_op_t;
 
-#define I686_OP_COUNT 369u /* including I686_OP_INVALID */
+#define I686_OP_COUNT 386u /* including I686_OP_INVALID */
 
 /* Per-opcode descriptor (frozen in docs/lanes/phase-1.md). */
 typedef struct {
@@ -249,7 +243,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x0B */ { I686_OP_OR_GvEv, { 3u, 6u, 0u }, 1u, 0u, 0u },
     /* 0x0C */ { I686_OP_OR_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x0D */ { I686_OP_OR_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
-    /* 0x0E */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* PUSH CS: not in v1 contract */
+    /* 0x0E */ { I686_OP_PUSH_CS, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x0F */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* 0F escape: see i686_insn_tab_0f */
     /* 0x10 */ { I686_OP_ADC_EbGb, { 4u, 1u, 0u }, 1u, 0u, 1u },
     /* 0x11 */ { I686_OP_ADC_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u },
@@ -257,7 +251,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x13 */ { I686_OP_ADC_GvEv, { 3u, 6u, 0u }, 1u, 0u, 0u },
     /* 0x14 */ { I686_OP_ADC_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x15 */ { I686_OP_ADC_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
-    /* 0x16 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* PUSH SS: not in v1 contract */
+    /* 0x16 */ { I686_OP_PUSH_SS, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x17 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* POP SS: not in v1 contract */
     /* 0x18 */ { I686_OP_SBB_EbGb, { 4u, 1u, 0u }, 1u, 0u, 1u },
     /* 0x19 */ { I686_OP_SBB_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u },
@@ -274,7 +268,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x24 */ { I686_OP_AND_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x25 */ { I686_OP_AND_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x26 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
-    /* 0x27 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* DAA: BCD excluded */
+    /* 0x27 */ { I686_OP_DAA, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x28 */ { I686_OP_SUB_EbGb, { 4u, 1u, 0u }, 1u, 0u, 1u },
     /* 0x29 */ { I686_OP_SUB_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u },
     /* 0x2A */ { I686_OP_SUB_GbEb, { 1u, 4u, 0u }, 1u, 0u, 0u },
@@ -282,7 +276,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x2C */ { I686_OP_SUB_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x2D */ { I686_OP_SUB_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x2E */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
-    /* 0x2F */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* DAS: BCD excluded */
+    /* 0x2F */ { I686_OP_DAS, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x30 */ { I686_OP_XOR_EbGb, { 4u, 1u, 0u }, 1u, 0u, 1u },
     /* 0x31 */ { I686_OP_XOR_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u },
     /* 0x32 */ { I686_OP_XOR_GbEb, { 1u, 4u, 0u }, 1u, 0u, 0u },
@@ -290,7 +284,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x34 */ { I686_OP_XOR_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x35 */ { I686_OP_XOR_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x36 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
-    /* 0x37 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* AAA: BCD excluded */
+    /* 0x37 */ { I686_OP_AAA, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x38 */ { I686_OP_CMP_EbGb, { 4u, 1u, 0u }, 1u, 0u, 0u },
     /* 0x39 */ { I686_OP_CMP_EvGv, { 6u, 3u, 0u }, 1u, 0u, 0u },
     /* 0x3A */ { I686_OP_CMP_GbEb, { 1u, 4u, 0u }, 1u, 0u, 0u },
@@ -298,7 +292,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x3C */ { I686_OP_CMP_ALIb, { 1u, 7u, 0u }, 0u, 0u, 0u }, /* AL is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x3D */ { I686_OP_CMP_eAXIz, { 3u, 10u, 0u }, 0u, 0u, 0u }, /* eAX is opnd[0]; decoder sets modrm_reg=0 */
     /* 0x3E */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
-    /* 0x3F */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* AAS: BCD excluded */
+    /* 0x3F */ { I686_OP_AAS, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x40 */ { I686_OP_INC_Ev, { 6u, 0u, 0u }, 0u, 0u, 0u }, /* decoder synthesizes mod=3, rm=opcode&7 */
     /* 0x41 */ { I686_OP_INC_Ev, { 6u, 0u, 0u }, 0u, 0u, 0u }, /* decoder synthesizes mod=3, rm=opcode&7 */
     /* 0x42 */ { I686_OP_INC_Ev, { 6u, 0u, 0u }, 0u, 0u, 0u }, /* decoder synthesizes mod=3, rm=opcode&7 */
@@ -333,8 +327,8 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0x5F */ { I686_OP_POP_Gv, { 3u, 0u, 0u }, 0u, 0u, 0u }, /* rm=opcode&7 */
     /* 0x60 */ { I686_OP_PUSHA, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0x61 */ { I686_OP_POPA, { 0u, 0u, 0u }, 0u, 0u, 0u },
-    /* 0x62 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* BOUND: excluded */
-    /* 0x63 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* ARPL: excluded */
+    /* 0x62 */ { I686_OP_BOUND, { 3u, 6u, 0u }, 1u, 0u, 0u },
+    /* 0x63 */ { I686_OP_ARPL, { 5u, 2u, 0u }, 1u, 0u, 0u },
     /* 0x64 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
     /* 0x65 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
     /* 0x66 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* prefix (handled by the decoder) */
@@ -447,13 +441,13 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0xD1 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* G2 shift Ev,1 (see i686_group_tab) */
     /* 0xD2 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* G2 shift Eb,CL (see i686_group_tab) */
     /* 0xD3 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* G2 shift Ev,CL (see i686_group_tab) */
-    /* 0xD4 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* AAM: BCD excluded */
-    /* 0xD5 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* AAD: BCD excluded */
-    /* 0xD6 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* SALC: excluded */
+    /* 0xD4 */ { I686_OP_AAM, { 7u, 0u, 0u }, 0u, 0u, 0u },
+    /* 0xD5 */ { I686_OP_AAD, { 7u, 0u, 0u }, 0u, 0u, 0u },
+    /* 0xD6 */ { I686_OP_SALC, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0xD7 */ { I686_OP_XLAT, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0xD8 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 D8: m32/ST(i) arith+com (see i686_group_tab) */
     /* 0xD9 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 D9: env/fixed forms (see i686_group_tab) */
-    /* 0xDA */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 DA: FUCOMPP only (see i686_group_tab) */
+    /* 0xDA */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 DA: FCMOVcc, FUCOMPP, FI32 (see i686_group_tab) */
     /* 0xDB */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 DB: FILD/FIST/FLD m80/COMI (see i686_group_tab) */
     /* 0xDC */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 DC: m64/ST(i),ST(0) arith (see i686_group_tab) */
     /* 0xDD */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* x87 DD: FLD/FST m64, FUCOM*, FNSTSW (see i686_group_tab) */
@@ -476,7 +470,7 @@ static const i686_insn_desc_t i686_insn_tab_1b[256] = {
     /* 0xEE */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* OUT: I/O excluded */
     /* 0xEF */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* OUT: I/O excluded */
     /* 0xF0 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* LOCK prefix (decoder) */
-    /* 0xF1 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* unassigned */
+    /* 0xF1 */ { I686_OP_INT1, { 0u, 0u, 0u }, 0u, 0u, 0u },
     /* 0xF2 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* REPNE prefix (decoder) */
     /* 0xF3 */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* REP/REPE prefix (decoder) */
     /* 0xF4 */ { I686_OP_HLT, { 0u, 0u, 0u }, 0u, 0u, 0u },

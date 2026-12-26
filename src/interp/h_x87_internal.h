@@ -140,6 +140,7 @@ static inline int x87_es_fault(i686_ctx_t *ctx)
 /* R7-30: FP-op marking for the interpreter's pending-#MF check
  * (owned by interp.c).  The x87 init functions register through
  * fp_reg so every FP/WAIT opcode carries the mark. */
+void i686_interp_x87_init_integer(void);
 void i686_interp_mark_fp(uint16_t op);
 
 /* N3: no-wait control/save forms (defined in h_x87.c) that execute

@@ -49,6 +49,21 @@ void test_compare(int mode80)
     CHECK(runb(c, 0xDA, 0xE9, -1) == 0);
     CHECK(x87_top(c) == 0U);
 
+    /* Ordered double pop versus quiet NaN with invalid unmasked. */
+    reset_fpu(c);
+    push_d(c, 2);
+    push_d(c, NAN);
+    c->fctrl &= ~1u;
+    c->fstat |= 0x0100U;
+    CHECK(runb(c, 0xde, 0xd9, -1) == I686_EXIT_FAULT);
+    CHECK((c->fstat & 0x7d81U) == 0x3181U && x87_top(c) == 6);
+    CHECK(c->eip == CODE_VA);
+    reset_fpu(c);
+    push_d(c, 2);
+    c->eflags = 2;
+    CHECK(runb(c, 0xdb, 0xc1, -1) == 0); /* FCMOVNB from empty ST(1) */
+    CHECK((c->fstat & 0x0241) == 0x41 && isnan(x87_get_f64(c, 0)));
+
     /* ftst */
     reset_fpu(c);
     x87_set_f64(c, 0, 0.0);
@@ -295,7 +310,7 @@ void test_env(int mode80)
         CHECK((gm_rd32(c, FX_VA + 0) & 0xffffU) == 0x037fU);
         CHECK((gm_rd32(c, FX_VA + 2) & 0xffffU) == (uint32_t)(c->fstat & 0xffffU));
         CHECK(gm_rd32(c, FX_VA + 24) == 0x1f80U);
-        CHECK(img[4] == 0x3fU); /* abridged tag: slots 6,7 non-empty */
+        CHECK(img[4] == 0xc0U); /* abridged tag: slots 6,7 non-empty */
         CHECK(gm_rd64(c, FX_VA + 32) == 0xa000000000000000ULL); /* 2.5 */
         CHECK(img[40] == 0x00U && img[41] == 0x40U); /* se 0x4000 */
         CHECK(gm_rd64(c, FX_VA + 48) == 0x8000000000000000ULL); /* 1.0 */
@@ -371,18 +386,18 @@ void test_declined(int mode80)
     uint32_t eip_before;
 
     c->gpr[I686_REG_EAX] = DATA_VA;
-    /* FIADD m32 (DA /0): INVALID group slot -> decode fails */
-    CHECK(runb(c, 0xDA, 0x00, -1) == -2);
-    /* FISTTP m32 (DB /1): declined slot -> decode fails */
-    CHECK(runb(c, 0xDB, 0x08, -1) == -2);
-    /* FBLD m80 (DF /4 memory): FNSTSW_AX id, memory form refused */
-    CHECK(runb(c, 0xDF, 0x20, -1) == I686_EXIT_UNDEF);
-    eip_before = c->eip;
-    CHECK(runb(c, 0xDF, 0x20, -1) == I686_EXIT_UNDEF);
-    CHECK(c->eip == eip_before); /* UNDEF never advances EIP */
-    /* FIADD m16 (DE /0 memory): FADDP id, memory refused at runtime */
-    CHECK(runb(c, 0xDE, 0x00, -1) == I686_EXIT_UNDEF);
-    /* D9 D1: undefined fixed second byte */
+    wr32m(c, 3);
+    x87_set_int(c, 2);
+    CHECK(runb(c, 0xDA, 0x00, -1) == 0 && x87_get_f64(c, 0) == 5);
+    CHECK(runb(c, 0xDE, 0x00, -1) == 0 && x87_get_f64(c, 0) == 8);
+    CHECK(runb(c, 0xDB, 0x08, -1) == 0 && gm_rd32(c, DATA_VA) == 8);
+    CHECK(x87_top(c) == 0);
+    memset(i686_guest_ptr(c, DATA_VA), 0, 10);
+    wr32m(c, 0x42);
+    CHECK(runb(c, 0xDF, 0x20, -1) == 0 && x87_get_f64(c, 0) == 42);
+    eip_before = CODE_VA;
+    CHECK(runb(c, 0xDE, 0xD8, -1) == I686_EXIT_UNDEF);
+    CHECK(c->eip == eip_before && x87_top(c) == 7);
     CHECK(runb(c, 0xD9, 0xD1, -1) == I686_EXIT_UNDEF);
     /* D9 /1 memory (FXCH slot): invalid memory form */
     CHECK(runb(c, 0xD9, 0x08, -1) == I686_EXIT_UNDEF);

@@ -5,7 +5,7 @@ gen_insn_tab.py -- generate src/x86/insn_tab.h for i686rt (Phase 1, lane L1a).
 Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
 SPDX-License-Identifier: Apache-2.0
 
-Emits the frozen opcode-id contract of docs/lanes/phase-1.md:
+Writes the adjacent insn_tab_groups.h as well. Emits the frozen opcode-id contract of docs/lanes/phase-1.md:
   - i686_op_t enum (I686_OP_INVALID = 0, then every contract identifier),
   - i686_insn_desc_t { op, opnd[3], modrm, group_op, lockable },
   - static const i686_insn_tab_1b[256] / i686_insn_tab_0f[256],
@@ -109,7 +109,7 @@ def contract_ids():
         "MOVZX_GvEb", "MOVZX_GvEw", "MOVSX_GvEb", "MOVSX_GvEw",
         "LEA_GvM",  # not named in the phase-1 list; 8D required (see header notes)
     ]))
-    sections.append(("branches (JCC/SETcc/CMOVcc carry the condition in modrm_reg)", [
+    sections.append(("JCC/SETcc carry the condition in modrm_reg; CMOVcc parks it in imm", [
         "JMP_Jb", "JMP_Jz", "CALL_Jz", "RET", "RET_Iw",
         # JMP_Ev and CALL_Ev are listed here and in G5; one id each (see G5)
         "JCC_Jb", "JCC_Jz", "SETcc_Eb", "CMOVcc_Gv",
@@ -175,7 +175,7 @@ def contract_ids():
         # DC: m64 arithmetic/compare (+ ST(i),ST(0) reversed forms)
         "FADD_m64", "FMUL_m64", "FCOM_m64", "FCOMP_m64",
         "FSUB_m64", "FSUBR_m64", "FDIV_m64", "FDIVR_m64",
-        # DE: pop forms ST(i),ST(0) (memory FIADD-class declined)
+        # DE: pop forms ST(i),ST(0) (memory forms use FI16)
         "FADDP", "FMULP", "FSUBRP", "FSUBP", "FDIVRP", "FDIVP",
         # D9 env/slots (fixed forms via sub-dispatch)
         "FLD_m32", "FXCH", "FST_m32", "FSTP_m32",
@@ -203,9 +203,10 @@ def contract_ids():
         # (DD /4 memory form) rides the FUCOM slot handler like the
         # other L5c fixed-form sub-dispatches.
         "FNSAVE",
-        # RC7b triage T4b: DA mod=3 register compare forms (glibc/i386
-        # float code): DA C0+i FCOM, D0+i FUCOM, D8+i FCOMP.
+        # Retain the prior compare IDs for stable numbering.
         "FCOM_STi", "FUCOM_STi", "FCOMP_STi", "FCMOV_STi", "MOVNTPS",
+        "PUSH_CS", "PUSH_SS", "FI16", "FI32", "FBLD", "FBSTP", "FCMOVN_STi",
+        "DAA", "DAS", "AAA", "AAS", "AAM", "AAD", "SALC", "BOUND", "ARPL", "INT1",
     ]))
     return sections
 
@@ -238,22 +239,12 @@ def group_desc(note):
 # Reasons for notable INVALID bytes (default rows say just "unassigned").
 ONEB_INVALID = {
     0x0F: "0F escape: see i686_insn_tab_0f",
-    0x0E: "PUSH CS: not in v1 contract",
-    0x16: "PUSH SS: not in v1 contract",
     0x17: "POP SS: not in v1 contract",
-    0x27: "DAA: BCD excluded",
-    0x2F: "DAS: BCD excluded",
-    0x37: "AAA: BCD excluded",
-    0x3F: "AAS: BCD excluded",
-    0x62: "BOUND: excluded",
-    0x63: "ARPL: excluded",
     0x6C: "INS: I/O excluded", 0x6D: "INS: I/O excluded",
     0x6E: "OUTS: I/O excluded", 0x6F: "OUTS: I/O excluded",
     0x9A: "CALLF: far transfer excluded",
     0xC4: "LES: excluded", 0xC5: "LDS: excluded",
     0xCA: "RETF: far transfer excluded", 0xCB: "RETF: far transfer excluded",
-    0xD4: "DAA: BCD excluded", 0xD5: "AAA: BCD excluded",
-    0xD6: "SALC: excluded",
     0xEA: "JMPF: far transfer excluded",
     0xE4: "IN: I/O excluded", 0xE5: "IN: I/O excluded",
     0xE6: "OUT: I/O excluded", 0xE7: "OUT: I/O excluded",
@@ -320,6 +311,15 @@ def build_oneb():
                         note="AL is opnd[0]; decoder sets modrm_reg=0")
         t[b + 5] = Desc(f + "_eAXIz", ("R32", "I32"), modrm=0,
                         note="eAX is opnd[0]; decoder sets modrm_reg=0")
+    for b, op in [(0x27, "DAA"), (0x2F, "DAS"), (0x37, "AAA"), (0x3F, "AAS"),
+                  (0xD6, "SALC"), (0xF1, "INT1")]:
+        t[b] = Desc(op, modrm=0)
+    t[0xD4] = Desc("AAM", ("I8",), modrm=0)
+    t[0xD5] = Desc("AAD", ("I8",), modrm=0)
+    t[0x62] = Desc("BOUND", ("R32", "RM32"))
+    t[0x63] = Desc("ARPL", ("RM16", "R16"))
+    t[0x0E] = Desc("PUSH_CS", modrm=0)
+    t[0x16] = Desc("PUSH_SS", modrm=0)
     t[0x06] = Desc("PUSH_ES", modrm=0)
     t[0x07] = Desc("POP_ES", modrm=0)
     t[0x1E] = Desc("PUSH_DS", modrm=0)
@@ -364,7 +364,7 @@ def build_oneb():
                     # field; the mod bit picks mem vs ST(i) in handlers.
                     (0xD8, "x87 D8: m32/ST(i) arith+com (see i686_group_tab)"),
                     (0xD9, "x87 D9: env/fixed forms (see i686_group_tab)"),
-                    (0xDA, "x87 DA: FUCOMPP only (see i686_group_tab)"),
+                    (0xDA, "x87 DA: FCMOVcc, FUCOMPP, FI32 (see i686_group_tab)"),
                     (0xDB, "x87 DB: FILD/FIST/FLD m80/COMI (see i686_group_tab)"),
                     (0xDC, "x87 DC: m64/ST(i),ST(0) arith (see i686_group_tab)"),
                     (0xDD, "x87 DD: FLD/FST m64, FUCOM*, FNSTSW (see i686_group_tab)"),
@@ -387,7 +387,7 @@ def build_oneb():
                    note="not named in the phase-1 list; 8D is required for flat code")
     t[0x8E] = Desc("MOV_SwEw", ("SREG", "RM16"))
     t[0x8F] = Desc("POP_Ev", ("RM32",), note="8F /0")
-    t[0x98] = Desc("CWDE", modrm=0, note="66 98 = CBW (decoder swaps the id)")
+    t[0x98] = Desc("CWDE", modrm=0, note="66 sets pfx_opsize; id stays CWDE")
     t[0x99] = Desc("CDQ", modrm=0)
     t[0x9B] = Desc("WAIT", modrm=0)
     t[0x9C] = Desc("PUSHF", modrm=0)
@@ -443,7 +443,7 @@ def build_twob():
     t[0x31] = Desc("RDTSC", modrm=0)
     for r in range(16):
         t[0x40 + r] = Desc("CMOVcc_Gv", ("R32", "RM32"),
-                           note="cond=opcode&0xF carried in modrm_reg")
+                           note="cond=opcode&0xF carried in imm")
         t[0x80 + r] = Desc("JCC_Jz", ("REL32",), modrm=0,
                            note="cond=opcode&0xF carried in modrm_reg")
         t[0x90 + r] = Desc("SETcc_Eb", ("RM8",),
@@ -702,11 +702,10 @@ def build_groups():
                    [rm32, non, rm32, rm32, rm32, rm16, rm32, rm16], 0,
                    "x87 D9: loads/stores, env, fixed forms via mod=3 rm"))
     g.append(Group(0, 0xDA,
-                   ["FCOM_STi", "FUCOM_STi", "FCOMP_STi", "INVALID",
+                   ["FCMOV_STi", "FCMOV_STi", "FCMOV_STi", "FCMOV_STi",
                     "INVALID", "FUCOMPP", "INVALID", "INVALID"],
                    [non, non, non, non, non, non, non, non], 0,
-                   "x87 DA: mod=3 FCOM/FUCOM/FCOMP ST(i) (RC7b T4b); "
-                   "DA E9 FUCOMPP; FIADD-class m32 declined"))
+                   "x87 DA: FCMOVcc and DA E9 FUCOMPP; memory forms use FI32"))
     g.append(Group(0, 0xDB,
                    ["FILD_m32", "FISTTP_m32", "FIST_m32", "FISTP_m32",
                     "FNINIT", "FLD_m80", "FCOMI", "FSTP_m80"],
@@ -726,15 +725,15 @@ def build_groups():
                    "FRSTOR rides FUCOM /4 memory form; FFREE rides "
                    "FLD_m64 mod=3; FUCOM* mod=3 only"))
     g.append(Group(0, 0xDE,
-                   ["FADDP", "FMULP", "INVALID", "INVALID",
+                   ["FADDP", "FMULP", "FCOMP_STi", "FCOMP_STi",
                     "FSUBRP", "FSUBP", "FDIVRP", "FDIVP"],
                    [non, non, non, non, non, non, non, non], 0,
-                   "x87 DE: ST(i),ST(0) then pop; memory FIADD-class declined"))
+                   "x87 DE: arithmetic pop, FCOMP and DE D9 FCOMPP; memory forms use FI16"))
     g.append(Group(0, 0xDF,
                    ["FILD_m16", "FISTTP_m16", "FIST_m16", "FISTP_m16",
                     "FNSTSW_AX", "FILD_m64", "FCOMIP", "FISTP_m64"],
                    [rm16, rm16, rm16, rm16, non, rm32, non, rm32], 0,
-                   "x87 DF: FISTTP /1 (RC7b T4b), FBLD/FBSTP declined; "
+                   "x87 DF: FISTTP /1 (RC7b T4b), FBLD/FBSTP via memory forms; "
                    "FUCOMIP rides FILD_m64 mod=3"))
     g.append(Group(1, 0xAE,
                    ["FXSAVE", "FXRSTOR", "LDMXCSR", "STMXCSR"]
@@ -825,10 +824,10 @@ HEADER_NOTES = """\
  *    TU, keeping -Wall quiet for TUs that only need the types.
  *  - 66/67 prefixes select operand/address width at RUNTIME; the table
  *    always carries the 32-bit kind: RM32 == RMv, I32 == Iz, REL32 == Jz.
- *  - I686_OP_NOP and I686_OP_CBW have no direct opcode byte: 0x90 maps to
- *    XCHG_eAXGv (rm==0, i.e. eAX<->eAX, is reported as NOP by the decoder)
- *    and CBW is `66 98` (the decoder swaps CWDE->CBW when pfx_opsize is
- *    set; `66 99` keeps CDQ, no CWD id exists in v1).
+ *  - I686_OP_NOP has no direct opcode byte: 0x90 maps to XCHG_eAXGv
+ *    (rm==0, i.e. eAX<->eAX, is reported as NOP by the decoder).
+ *    0x98 stays I686_OP_CWDE. A 66 prefix sets pfx_opsize and does not
+ *    rewrite the id to I686_OP_CBW. `66 99` keeps CDQ; no CWD id exists.
  *  - 0x40-0x4F (INC/DEC r32) reuse INC_Ev/DEC_Ev -- the contract defines
  *    no dedicated ids; the decoder synthesizes mod=3, rm=opcode&7.
  *  - Hardware aliases kept: 82 == 80 (Eb,Ib), G2 /6 == SHL (/4, SAL),
@@ -837,17 +836,8 @@ HEADER_NOTES = """\
  *    is a typo); this table follows the hardware.
  *  - I686_OP_LEA_GvM is not named in the phase-1 identifier list, but 8D
  *    is required for flat-mode code; added for coordinator ratification.
- *  - Left INVALID per the contract (decode -> I686_EXIT_UNDEF, D2):
- *    x87's declined forms (FBLD/FBSTP BCD, the FIADD-class m16/
- *    m32 integer arithmetic and FICOM, and the DA/DE C8-FF undefined
- *    second bytes -- decoded-but-declined modrm forms return UNDEF from
- *    their handlers instead; FISTTP joined via RC7b T4b, FNSAVE/FRSTOR
- *    via RC7b T4b), SSE3+ and the SSE/SSE2 leftovers not in
- *    the Phase 5 or RC7b T1 rows (MIN/MAX 5D/5F, SQRT family 51-53,
- *    0F 2D, SHUFPS 0F C6, ...), BCD (27 2F 37 3F D4-D6),
- *    I/O (E4-E7 EC-EF 6C-6F), far transfers (9A EA CA CB),
- *    LES/LDS (C4 C5), BOUND/ARPL (62 63), PUSH/POP CS/SS (0E 16 17), and
- *    69/6B (IMUL Gv,Ev,Iz/Ib has no v1 contract id).
+ *  - decode.c resolves the register and memory halves of DA, DB, DE
+ *    and DF separately. Undefined forms exit through D2.
  *  - Phase 5 (docs/lanes/phase-5.md shared spec): SSE2 integer + SSE
  *    scalar FP families ride ONE id per 0F opcode byte -- the mandatory
  *    prefixes (66 in pfx_opsize, F2/F3 in pfx_rep) select the family
@@ -890,12 +880,8 @@ def generate():
     if dups:
         raise SystemExit("duplicate contract ids: %r" % dups)
     ids = sorted(set(ids))
-    if len(ids) != 366:
-        raise SystemExit("expected 366 contract ids (+S1 IMUL +S4 RDTSC "
-                         "+S5 x87 54 +S5 SSE 42 +RC7b T1 SSE2 movement 13 "
-                         "+RC7b T4 CMPXCHG8B +RC7b T4b FISTTP 3 +FNSAVE "
-                         "+DA mod3 FCOM/FUCOM/FCOMP 3), "
-                         "got %d" % len(ids))
+    if len(ids) != 385:
+        raise SystemExit("expected 385 contract ids, got %d" % len(ids))
 
     oneb = build_oneb()
     twob = build_twob()
@@ -922,7 +908,8 @@ def generate():
             used.add(i)
     # Ids intentionally not bound to any opcode byte or group slot.
     unused = idset - used
-    if unused != {"NOP", "CBW"}:
+    if unused != {"NOP", "CBW", "FCOM_STi", "FUCOM_STi", "FI16", "FI32",
+                  "FBLD", "FBSTP", "FCMOVN_STi"}:
         raise SystemExit("unexpected enum-only ids: %r" % sorted(unused))
     for byte in PREFIX_BYTES:
         oneb.setdefault(byte, invalid("prefix (handled by the decoder)"))
@@ -1008,21 +995,29 @@ def generate():
     out.append("_Static_assert(sizeof(i686_insn_tab_0f) / sizeof(i686_insn_tab_0f[0]) == 256u,")
     out.append("               \"i686_insn_tab_0f must have 256 rows\");")
     out.append("")
+    out.append('#include "x86/insn_tab_groups.h"')
+    out.append("")
+    out.append("#endif /* %s */" % GUARD)
+    primary = "\n".join(out) + "\n"
+    out = ["/* Generated by tools/gen_insn_tab.py. Included by insn_tab.h. */",
+           "#ifndef I686RT_X86_INSN_TAB_GROUPS_H",
+           "#define I686RT_X86_INSN_TAB_GROUPS_H", ""]
     out += emit_groups(groups, kinds)
     out.append("")
     out.append("_Static_assert(sizeof(i686_group_tab) / sizeof(i686_group_tab[0]) == %du," % len(groups))
     out.append("               \"i686_group_tab row count changed\");")
     out.append("")
-    out.append("#endif /* %s */" % GUARD)
-    return "\n".join(out) + "\n"
+    out.append("#endif /* I686RT_X86_INSN_TAB_GROUPS_H */")
+    return primary, "\n".join(out) + "\n"
 
 
 def main(argv):
     out_path = Path(argv[1]) if len(argv) > 1 else DEFAULT_OUT
-    text = generate()
+    primary, groups = generate()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(text, encoding="utf-8")
-    print("wrote %s (%d bytes)" % (out_path, len(text.encode("utf-8"))))
+    for path, text in [(out_path, primary), (out_path.with_name("insn_tab_groups.h"), groups)]:
+        path.write_text(text, encoding="utf-8")
+        print("wrote %s (%d bytes)" % (path, len(text.encode("utf-8"))))
     return 0
 
 

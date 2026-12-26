@@ -93,6 +93,7 @@ void     x86_reg_write(i686_ctx_t *ctx, uint8_t reg, unsigned width, uint32_t va
 uint32_t x86_rm_read(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width);
 void     x86_rm_write(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width, uint32_t val);
 /* EA (post segment-base addition, still a 32-bit wrapping guest VA). */
+uint8_t x86_ea_seg(const x86_insn_t *insn);
 uint32_t x86_ea_compute(i686_ctx_t *ctx, const x86_insn_t *insn);
 
 /* Phase-7 synthetic opcode ids (shared across decode.c, h_seg.c, and

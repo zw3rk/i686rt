@@ -97,7 +97,7 @@ static int arith_d8dc(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind,
 static int arith_de(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind)
 {
     if (insn->modrm_mod != 3U) {
-        return undef_form(ctx, insn); /* FIADD/FIMUL/FISUB/FIDIV declined */
+        return undef_form(ctx, insn);
     }
     /* R7-31: stack sources validated before any read. */
     if (x87_src(ctx, insn->modrm_rm) || x87_src(ctx, 0)) {
@@ -133,9 +133,9 @@ static int arith_de(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind)
 }
 
 static int do_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mbytes,
-                   int pop)
+                   unsigned pops)
 {
-    int un;
+    bool unordered = insn->op == I686_OP_FUCOMPP;
 
     /* R7-31: stack sources validated before any read. */
     if (x87_src(ctx, 0) ||
@@ -153,11 +153,10 @@ static int do_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mbytes,
             uint32_t va = x87_ea_checked(ctx, insn, mbytes, 0u);
             b = (mbytes == 4) ? (double)ld_f32(ctx, va) : ld_f64(ctx, va);
         }
-        un = cc_of_cmp(a, b, ctx);
-        /* R7-30: an unmasked raise inhibits the pop below. */
-        if (exc_ie_cmp(ctx, a, b, un, false) != I686_INTERP_CONTINUE) {
+        /* An unmasked invalid comparison preserves condition codes and TOP. */
+        if (exc_ie_cmp(ctx, a, b, isnan(a) || isnan(b), unordered))
             return I686_EXIT_FAULT;
-        }
+        cc_of_cmp(a, b, ctx);
     } else {
         uint8_t sa[10];
         uint8_t sb[10];
@@ -176,16 +175,17 @@ static int do_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mbytes,
                 x87_80_from_f64(sb, ld_f64(ctx, va));
             }
         }
-        x87_80_fcom(sa, sb, false, &c3, &c2, &c0);
-        set_cc(ctx, c0, 0, c2, c3);
-        if (c0 && c2 && c3) {
+        x87_80_fcom(sa, sb, unordered, &c3, &c2, &c0);
+        if (c0 && c2 && c3 &&
+            (!unordered || x87_80_is_snan(sa) || x87_80_is_snan(sb))) {
             /* R7-30: an unmasked raise inhibits the pop below. */
             if (x87_exc_raise(ctx, SW_IE) != I686_INTERP_CONTINUE) {
                 return I686_EXIT_FAULT;
             }
         }
+        set_cc(ctx, c0, 0, c2, c3);
     }
-    if (pop) {
+    for (unsigned i = 0; i < pops; ++i) {
         x87_pop(ctx);
     }
     return done(ctx, insn);
@@ -309,54 +309,14 @@ static int h_fdivp(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* DA / DB / DF slot handlers                                          */
 /* ------------------------------------------------------------------ */
 
-static int do_da_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, int pop)
+/* DE D9 alone is FCOMPP. DE D0+i is the single-pop FCOMP alias. */
+static int h_de_compare(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    int un;
-
-    if (insn->modrm_mod != 3U) {
+    if (insn->modrm_reg == 3 && insn->modrm_rm != 1)
         return undef_form(ctx, insn);
-    }
-    /* R7-31: stack sources validated before any read. */
-    if (x87_src(ctx, 0) || x87_src(ctx, insn->modrm_rm)) {
-        return I686_EXIT_FAULT;
-    }
-    if (!ctx->x87_80) {
-        double a = x87_get_f64(ctx, 0);
-        double b = x87_get_f64(ctx, insn->modrm_rm);
-
-        un = cc_of_cmp(a, b, ctx);
-        /* R7-30: an unmasked raise inhibits the pop below. */
-        if (exc_ie_cmp(ctx, a, b, un, true) != I686_INTERP_CONTINUE) {
-            return I686_EXIT_FAULT;
-        }
-    } else {
-        uint8_t sa[10];
-        uint8_t sb[10];
-        unsigned c0 = 0;
-        unsigned c2 = 0;
-        unsigned c3 = 0;
-
-        x87_get_ext80(ctx, 0, sa);
-        x87_get_ext80(ctx, insn->modrm_rm, sb);
-        x87_80_fcom(sa, sb, true, &c3, &c2, &c0);
-        set_cc(ctx, c0, 0, c2, c3);
-        if ((c0 && c2 && c3) &&
-            (x87_80_is_snan(sa) || x87_80_is_snan(sb))) {
-            /* R7-30: an unmasked raise inhibits the pop below. */
-            if (x87_exc_raise(ctx, SW_IE) != I686_INTERP_CONTINUE) {
-                return I686_EXIT_FAULT;
-            }
-        }
-    }
-    if (pop != 0) {
-        x87_pop(ctx);
-    }
-    return done(ctx, insn);
+    return do_fcom(ctx, insn, 0, insn->modrm_reg == 3 ? 2 : 1);
 }
 
-/* R7-27: DA /0-/3 mod=3 are FCMOVcc ST(0),ST(i) (B/E/BE/U from
- * the /field: CF/ZF/CF|ZF/PF), not compares — no comparison, no
- * stack pop.  Memory forms stay the declined FIADD class (#UD). */
 static int h_fcmov_sti(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint32_t fl;
@@ -376,21 +336,22 @@ static int h_fcmov_sti(i686_ctx_t *ctx, const x86_insn_t *insn)
     case 3U: take = (fl & I686_EF_PF) != 0U; break; /* U */
     default: return undef_form(ctx, insn);
     }
+    if (insn->op == I686_OP_FCMOVN_STi) take = !take;
     if (!take) {
         return done(ctx, insn);
     }
     p0 = (unsigned)x87_top(ctx);
     p1 = (p0 + insn->modrm_rm) & 7U;
     stag = ((unsigned)ctx->ftag >> (p1 * 2U)) & 3U;
-    if (stag == 3U) {
-        /* Stack-fault response: an empty source is invalid but
-         * moves nothing (R7-30: faults when IE is unmasked). */
-        if (x87_exc_raise(ctx, SW_IE) != I686_INTERP_CONTINUE) {
-            return I686_EXIT_FAULT;
-        }
+    int state = x87_val_src(ctx, 0);
+    if (state == I686_INTERP_CONTINUE) state = x87_val_src(ctx, insn->modrm_rm);
+    if (state == I686_EXIT_FAULT) return state;
+    if (state == X87_SRC_EMPTY) {
+        x87_set_f64(ctx, 0, -NAN);
         return done(ctx, insn);
     }
-    memcpy(&ctx->x87_st[p0][0], &ctx->x87_st[p1][0], 16);
+    ctx->fstat &= ~SW_C1;
+    if (p0 != p1) memcpy(ctx->x87_st[p0], ctx->x87_st[p1], 16);
     ctx->ftag = (uint16_t)((ctx->ftag & ~(3U << (p0 * 2U))) |
                            (stag << (p0 * 2U)));
     return done(ctx, insn);
@@ -398,17 +359,9 @@ static int h_fcmov_sti(i686_ctx_t *ctx, const x86_insn_t *insn)
 
 static int h_fucompp(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    int r;
-
-    if (insn->modrm_mod != 3U || insn->modrm_rm != 1U) {
+    if (insn->modrm_mod != 3U || insn->modrm_rm != 1U)
         return undef_form(ctx, insn);
-    }
-    r = do_da_fcom(ctx, insn, 0);
-    if (r == I686_INTERP_CONTINUE) {
-        x87_pop(ctx);
-        x87_pop(ctx);
-    }
-    return r;
+    return do_fcom(ctx, insn, 0, 2);
 }
 
 static int h_fild_m32(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -574,7 +527,10 @@ static int h_fild_m16(i686_ctx_t *ctx, const x86_insn_t *insn)
     uint32_t v;
 
     if (insn->modrm_mod == 3U) {
-        return undef_form(ctx, insn);
+        /* DF C0+i: FFREEP ST(i) frees the selected slot and pops ST(0). */
+        x87_mark_empty(ctx, insn->modrm_rm);
+        x87_pop(ctx);
+        return done(ctx, insn);
     }
     v = (uint32_t)mem_rd(ctx, x87_ea_checked(ctx, insn, 2u, 0u), 2);
     push_int(ctx, (int64_t)(int16_t)v);
@@ -768,6 +724,9 @@ void i686_interp_x87_init_arith(void)
     /* DA */
     fp_reg(I686_OP_FUCOMPP, h_fucompp);
     fp_reg(I686_OP_FCMOV_STi, h_fcmov_sti);
+    fp_reg(I686_OP_FCMOVN_STi, h_fcmov_sti);
+    fp_reg(I686_OP_FCOMP_STi, h_de_compare);
+    i686_interp_x87_init_integer();
     /* DF */
     fp_reg(I686_OP_FILD_m16, h_fild_m16);
     fp_reg(I686_OP_FIST_m16, h_fist_m16);

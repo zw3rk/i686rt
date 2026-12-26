@@ -324,15 +324,19 @@ static int h_int(i686_ctx_t *ctx, const x86_insn_t *insn)
 static int h_int3(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     ctx->eip = next_eip_of(ctx, insn); /* trap reported past the 1-byte int3 */
-    ctx->exit_arg = 3U;
+    ctx->exit_arg = insn->op == I686_OP_INT1 ? 1U : 3U;
     return I686_EXIT_TRAP;
 }
 
 static int h_into(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    (void)insn;
-    ctx->exit_arg = 4U; /* its vector, diagnostics only */
-    return I686_EXIT_UNDEF; /* v1: INTO not implemented, never executes */
+    ctx->eip = next_eip_of(ctx, insn);
+    if (!(i686_flags_read(ctx) & I686_EF_OF)) return I686_INTERP_CONTINUE;
+    extern void i686_fault_sig_record(int sig);
+    i686_fault_sig_record(11);
+    ctx->exit_arg = 4;
+    ctx->exit_dest = ctx->fault_addr = 0;
+    return I686_EXIT_FAULT;
 }
 
 static int h_iret(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -405,6 +409,7 @@ void i686_interp_branch_init(void)
     i686_interp_register(I686_OP_SETcc_Eb, h_setcc);
     i686_interp_register(I686_OP_CMOVcc_Gv, h_cmovcc);
     i686_interp_register(I686_OP_INT_Ib, h_int);
+    i686_interp_register(I686_OP_INT1, h_int3);
     i686_interp_register(I686_OP_INT3, h_int3);
     i686_interp_register(I686_OP_INTO, h_into);
     i686_interp_register(I686_OP_IRET, h_iret);
