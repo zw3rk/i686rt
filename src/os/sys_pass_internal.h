@@ -365,8 +365,6 @@ static inline long host_ret_int(long n)
     return (n < 0) ? i686_host_error(errno) : n;
 }
 
-int setgroups(int, const gid_t *);
-
 /* Pure marshalling helpers */
 long i686_open_flags_to_host(uint32_t guest_flags);
 /* Sysroot-confined join (sys_pass_fs.c): resolve path under sysroot,

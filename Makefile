@@ -428,3 +428,11 @@ $(BUILD_DIR)/test_l3%: tests/unit/test_l3%.c tests/unit/test_l3_jit.h $(G02_RUNT
 $(DBT_SUITES): test-%: $(BUILD_DIR)/test_%
 	timeout --kill-after=5s 30s ./$<
 endif
+
+.PHONY: test-l2c
+check-full: test-l2c
+$(BUILD_DIR)/test_l2c: tests/unit/test_l2c.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-l2c: $(BUILD_DIR)/test_l2c ## Check i386 IPC layouts and dispatch guards
+	timeout --kill-after=5s 15s ./$<

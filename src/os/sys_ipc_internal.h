@@ -20,19 +20,7 @@
 #include "os/syscalls_i386.h"
 #include "rt32/rt32.h"
 
-/*
- * struct ipc_perm key/seq field names: Linux libcs expose `key`/`seq`
- * (musl maps its reserved __key/__seq under _GNU_SOURCE, glibc under
- * __USE_MISC); Darwin's SDK reserves them as `_key`/`_seq`.  The three
- * hosts all carry the same values; only the spelling differs.
- */
-#ifdef __APPLE__
-#define I686_HPERM_KEY(p) ((p)->_key)
-#define I686_HPERM_SEQ(p) ((p)->_seq)
-#else
-#define I686_HPERM_KEY(p) ((p)->key)
-#define I686_HPERM_SEQ(p) ((p)->seq)
-#endif
+#include "os/ipc_perm.h"
 
 /* ---- pinned guest-side ABI constants (kernel uapi values) -------------- */
 

@@ -30,7 +30,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ipc.h>
+#include "os/ipc_perm.h"
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
@@ -78,71 +78,6 @@ static uint16_t le16(const uint8_t *p)
 {
     return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
-
-/* ------------------------------------------------------------------ */
-/* TEST-ONLY shims (module link requirements)                          */
-/* ------------------------------------------------------------------ */
-
-/* rt32 vm entry points used by the (never driven here) shmat/shmdt
- * paths; the stubs just record the call. */
-static int    g_vm_mmap_calls;
-static int    g_vm_munmap_calls;
-static uint32_t g_vm_last_mmap_addr, g_vm_last_mmap_len;
-
-uint32_t rt32_vm_mmap2(i686_ctx_t *c, uint32_t addr, uint32_t len, uint32_t prot,
-                       uint32_t flags, int fd, uint32_t pgoff)
-{
-    (void)c;
-    (void)prot;
-    (void)flags;
-    (void)fd;
-    (void)pgoff;
-    g_vm_mmap_calls++;
-    g_vm_last_mmap_addr = addr;
-    g_vm_last_mmap_len  = len;
-    return 0x40000000U; /* pretend the allocator chose 1 GiB */
-}
-
-int rt32_vm_munmap(i686_ctx_t *c, uint32_t addr, uint32_t len)
-{
-    (void)c;
-    g_vm_munmap_calls++;
-    (void)addr;
-    (void)len;
-    return 0;
-}
-
-int rt32_vm_record_region(i686_ctx_t *c, uint32_t start, uint64_t end,
-                          uint32_t prot, uint32_t flags, const char *name)
-{
-    (void)c;
-    (void)end;
-    (void)prot;
-    (void)flags;
-    if (c->region_count < I686_MAX_REGIONS) {
-        i686_region_t *r = &c->regions[c->region_count++];
-        r->start = start;
-        r->end   = end;
-        r->prot  = prot;
-        snprintf(r->name, sizeof r->name, "%s", name);
-    }
-    return 0;
-}
-
-/* macOS has no semtimedop(2); host-syscall paths are compile-checked
- * only, so a recording stub is enough for the link. */
-#if defined(__APPLE__) && !defined(__linux__)
-int semtimedop(int semid, struct sembuf *sops, size_t nsops,
-               const struct timespec *timeout)
-{
-    (void)semid;
-    (void)sops;
-    (void)nsops;
-    (void)timeout;
-    errno = ENOSYS;
-    return -1;
-}
-#endif
 
 /* ------------------------------------------------------------------ */
 /* Mirrors of the module-private guest ipc64 layouts + extern decls    */
@@ -236,13 +171,8 @@ static void t_perm(void)
 {
     struct ipc_perm h;
     memset(&h, 0, sizeof h);
-#ifdef __APPLE__
-    h._key = 0x51AB2C3D;
-    h._seq = 0xBEEF;
-#else
-    h.key = 0x51AB2C3D;
-    h.seq = 0xBEEF;
-#endif
+    I686_HPERM_KEY(&h) = 0x51AB2C3D;
+    I686_HPERM_SEQ(&h) = 0xBEEF;
     h.uid = 1000;
     h.gid = 2000;
     h.cuid = 3000;
@@ -268,11 +198,7 @@ static void t_perm(void)
     struct ipc_perm h2;
     memset(&h2, 0xAA, sizeof h2);
     i686_ipc_perm_to_host(&g, &h2);
-#ifdef __APPLE__
-    CHECK(h2._key == 0x51AB2C3D && h2._seq == 0xBEEF);
-#else
-    CHECK(h2.key == 0x51AB2C3D && h2.seq == 0xBEEF);
-#endif
+    CHECK(I686_HPERM_KEY(&h2) == 0x51AB2C3D && I686_HPERM_SEQ(&h2) == 0xBEEF);
     CHECK(h2.uid == 1000 && h2.gid == 2000 && h2.cuid == 3000 && h2.cgid == 4000);
     CHECK((h2.mode & 0777) == 0644);
 }
@@ -285,13 +211,8 @@ static void t_semid(void)
 {
     struct semid_ds h;
     memset(&h, 0, sizeof h);
-#ifdef __APPLE__
-    h.sem_perm._key = 7;
-    h.sem_perm._seq = 3;
-#else
-    h.sem_perm.key = 7;
-    h.sem_perm.seq = 3;
-#endif
+    I686_HPERM_KEY(&h.sem_perm) = 7;
+    I686_HPERM_SEQ(&h.sem_perm) = 3;
     h.sem_perm.uid = 12;
     h.sem_perm.mode = 0600;
     h.sem_otime = (time_t)0x0000000200000001LL; /* > 32 bits */
@@ -315,11 +236,7 @@ static void t_semid(void)
     memset(&h2, 0, sizeof h2);
     i686_ipc_semid_to_host(&g, &h2);
     CHECK(h2.sem_nsems == 4);
-#ifdef __APPLE__
-    CHECK(h2.sem_perm._key == 7);
-#else
-    CHECK(h2.sem_perm.key == 7);
-#endif
+    CHECK(I686_HPERM_KEY(&h2.sem_perm) == 7);
 }
 
 /* ------------------------------------------------------------------ */
@@ -330,13 +247,8 @@ static void t_shmid(void)
 {
     struct shmid_ds h;
     memset(&h, 0, sizeof h);
-#ifdef __APPLE__
-    h.shm_perm._key = 99;
-    h.shm_perm._seq = 55;
-#else
-    h.shm_perm.key = 99;
-    h.shm_perm.seq = 55;
-#endif
+    I686_HPERM_KEY(&h.shm_perm) = 99;
+    I686_HPERM_SEQ(&h.shm_perm) = 55;
     h.shm_perm.mode = 0666;
     h.shm_segsz = 0x10000;
     h.shm_atime = (time_t)0x0000000300000007LL;
@@ -368,11 +280,7 @@ static void t_shmid(void)
     memset(&h2, 0, sizeof h2);
     i686_ipc_shmid_to_host(&g, &h2);
     CHECK(h2.shm_segsz == 0x10000); /* IPC_SET only carries perm+segsz */
-#ifdef __APPLE__
-    CHECK(h2.shm_perm._key == 99 && h2.shm_perm._seq == 55);
-#else
-    CHECK(h2.shm_perm.key == 99 && h2.shm_perm.seq == 55);
-#endif
+    CHECK(I686_HPERM_KEY(&h2.shm_perm) == 99 && I686_HPERM_SEQ(&h2.shm_perm) == 55);
 }
 
 /* ------------------------------------------------------------------ */
@@ -383,13 +291,8 @@ static void t_msqid(void)
 {
     struct msqid_ds h;
     memset(&h, 0, sizeof h);
-#ifdef __APPLE__
-    h.msg_perm._key = 0xC0FFEE;
-    h.msg_perm._seq = 9;
-#else
-    h.msg_perm.key = 0xC0FFEE;
-    h.msg_perm.seq = 9;
-#endif
+    I686_HPERM_KEY(&h.msg_perm) = 0xC0FFEE;
+    I686_HPERM_SEQ(&h.msg_perm) = 9;
     h.msg_perm.mode = 0660;
     h.msg_stime = (time_t)0x0000000400000009LL;
     h.msg_rtime = 0;
@@ -422,11 +325,7 @@ static void t_msqid(void)
     memset(&h2, 0, sizeof h2);
     i686_ipc_msqid_to_host(&g, &h2);
     CHECK(h2.msg_qbytes == 16384); /* IPC_SET only carries perm+qbytes */
-#ifdef __APPLE__
-    CHECK(h2.msg_perm._key == 0xC0FFEE);
-#else
-    CHECK(h2.msg_perm.key == 0xC0FFEE);
-#endif
+    CHECK(I686_HPERM_KEY(&h2.msg_perm) == 0xC0FFEE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,7 +464,7 @@ static void t_dispatch(void)
     reset();
     ctx.gpr[I686_REG_EBX] = 0x0099U; /* call 0x99, version 0 */
     r = i686_sys_dispatch(&ctx, (long)T_NR_IPC);
-    CHECK(r == -ENOSYS);
+    CHECK(r == -38); /* Linux ENOSYS */
 
     /* SEMOP with nsops above the SEMOPM ceiling -> -E2BIG pre-host */
     reset();

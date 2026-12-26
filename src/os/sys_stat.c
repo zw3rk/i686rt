@@ -200,12 +200,12 @@ void i686_stat64_from_host(i686_stat64_t *dst, const struct stat *src)
     dst->st_size       = (int64_t)src->st_size;
     dst->st_blksize    = (uint32_t)src->st_blksize;
     dst->st_blocks     = (uint64_t)src->st_blocks;
-    dst->st_atime      = (uint32_t)sec[0];
-    dst->st_atime_nsec = (uint32_t)nsec[0];
-    dst->st_mtime      = (uint32_t)sec[1];
-    dst->st_mtime_nsec = (uint32_t)nsec[1];
-    dst->st_ctime      = (uint32_t)sec[2];
-    dst->st_ctime_nsec = (uint32_t)nsec[2];
+    dst->g_st_atime      = (uint32_t)sec[0];
+    dst->g_st_atime_nsec = (uint32_t)nsec[0];
+    dst->g_st_mtime      = (uint32_t)sec[1];
+    dst->g_st_mtime_nsec = (uint32_t)nsec[1];
+    dst->g_st_ctime      = (uint32_t)sec[2];
+    dst->g_st_ctime_nsec = (uint32_t)nsec[2];
     dst->st_ino        = (uint64_t)src->st_ino;
 }
 

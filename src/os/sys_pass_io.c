@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/* dup3(3)/pipe2(3) are GNU extensions: glibc and musl hide their
+ * declarations under strict -std=c11 -D_POSIX_C_SOURCE=200809L, so
+ * expose the GNU declarations before any libc header. */
+#define _GNU_SOURCE
 #include "os/host_errno.h"
 #include "sys_pass_internal.h"
 

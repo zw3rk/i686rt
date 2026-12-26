@@ -43,12 +43,15 @@ typedef struct __attribute__((packed)) {
     uint64_t st_size;       /* 44 */
     uint32_t st_blksize;    /* 52 */
     uint64_t st_blocks;     /* 56 */
-    uint32_t st_atime;      /* 64 */
-    uint32_t st_atime_nsec; /* 68 */
-    uint32_t st_mtime;      /* 72 */
-    uint32_t st_mtime_nsec; /* 76 */
-    uint32_t st_ctime;      /* 80 */
-    uint32_t st_ctime_nsec; /* 84 */
+    /* g_ prefix: host <sys/stat.h> defines st_atime/st_mtime/st_ctime
+     * as accessor macros (glibc/Darwin under _POSIX_C_SOURCE >= 200809),
+     * so the guest field names must not collide with them. */
+    uint32_t g_st_atime;      /* 64 */
+    uint32_t g_st_atime_nsec; /* 68 */
+    uint32_t g_st_mtime;      /* 72 */
+    uint32_t g_st_mtime_nsec; /* 76 */
+    uint32_t g_st_ctime;      /* 80 */
+    uint32_t g_st_ctime_nsec; /* 84 */
     uint64_t st_ino;        /* 88 */
 } i686_stat64_t;
 

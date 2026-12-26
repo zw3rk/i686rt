@@ -181,12 +181,12 @@ static void t_stat64_layout(void)
     CHECK(offsetof(i686_stat64_t, st_size) == 44U);
     CHECK(offsetof(i686_stat64_t, st_blksize) == 52U);
     CHECK(offsetof(i686_stat64_t, st_blocks) == 56U);
-    CHECK(offsetof(i686_stat64_t, st_atime) == 64U);
-    CHECK(offsetof(i686_stat64_t, st_atime_nsec) == 68U);
-    CHECK(offsetof(i686_stat64_t, st_mtime) == 72U);
-    CHECK(offsetof(i686_stat64_t, st_mtime_nsec) == 76U);
-    CHECK(offsetof(i686_stat64_t, st_ctime) == 80U);
-    CHECK(offsetof(i686_stat64_t, st_ctime_nsec) == 84U);
+    CHECK(offsetof(i686_stat64_t, g_st_atime) == 64U);
+    CHECK(offsetof(i686_stat64_t, g_st_atime_nsec) == 68U);
+    CHECK(offsetof(i686_stat64_t, g_st_mtime) == 72U);
+    CHECK(offsetof(i686_stat64_t, g_st_mtime_nsec) == 76U);
+    CHECK(offsetof(i686_stat64_t, g_st_ctime) == 80U);
+    CHECK(offsetof(i686_stat64_t, g_st_ctime_nsec) == 84U);
     CHECK(offsetof(i686_stat64_t, st_ino) == 88U);
     CHECK(sizeof(i686_stat64_t) == 96U);
 
@@ -220,12 +220,12 @@ static void t_stat64_layout(void)
         .st_size       = (int64_t)0x7FFFFFFFFFFFLL,
         .st_blksize    = 4096U,
         .st_blocks     = 40U,
-        .st_atime      = 1700000100U,
-        .st_atime_nsec = 111111111U,
-        .st_mtime      = 1700000200U,
-        .st_mtime_nsec = 222222222U,
-        .st_ctime      = 1700000300U,
-        .st_ctime_nsec = 333333333U,
+        .g_st_atime      = 1700000100U,
+        .g_st_atime_nsec = 111111111U,
+        .g_st_mtime      = 1700000200U,
+        .g_st_mtime_nsec = 222222222U,
+        .g_st_ctime      = 1700000300U,
+        .g_st_ctime_nsec = 333333333U,
         .st_ino        = 0x1122334455667788ULL,
     };
 
