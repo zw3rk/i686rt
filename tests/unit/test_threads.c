@@ -282,6 +282,61 @@ static void check_delivery(void)
     REQUIRE(entry == 0x2040U);
 }
 
+#ifdef __linux__
+#include <sys/epoll.h>
+
+/* Inject an actual guest signal after the pending check, precisely at the
+ * libc boundary. A non-atomic epoll_wait loses the wake and times out. */
+static int interrupt_pwait;
+
+static void *interrupt_leader(void *unused)
+{
+    (void)unused;
+    REQUIRE(i686_thread_signal((uint32_t)getpid(), SIGNAL_NR) == 0);
+    return NULL;
+}
+
+int epoll_pwait(int fd, struct epoll_event *events, int count, int ms,
+                const sigset_t *mask)
+{
+    if (interrupt_pwait) {
+        pthread_t sender;
+        interrupt_pwait = 0;
+        REQUIRE(pthread_create(&sender, NULL, interrupt_leader, NULL) == 0);
+        REQUIRE(pthread_join(sender, NULL) == 0);
+    }
+    return (int)syscall(SYS_epoll_pwait, fd, events, count, ms, mask, 8);
+}
+
+int epoll_wait(int fd, struct epoll_event *events, int count, int ms)
+{
+    return epoll_pwait(fd, events, count, ms, NULL);
+}
+
+static void check_pwait_race(uint32_t fd)
+{
+    sigset_t mask;
+    REQUIRE(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR2) == 0);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &mask, NULL) == 0);
+    leader.sig_mask = SIGNAL_BIT;
+    leader.pending_signals = 0;
+    window[0x1100 / 4] = 2U;
+    interrupt_pwait = 1;
+    REQUIRE(invoke(&leader, I686__NR_epoll_pwait, fd, 0x1200, 1, 100) == -EINTR);
+    REQUIRE(!interrupt_pwait && leader.pending_signals == SIGNAL_BIT);
+    REQUIRE(leader.sig_mask == 2U && leader.sig_pselect_oldmask_valid);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    REQUIRE(!sigismember(&mask, SIGUSR1) && sigismember(&mask, SIGUSR2) == 1);
+    REQUIRE(i686_deliver_pending(&leader) == 0);
+    restore(0);
+    REQUIRE(leader.sig_mask == SIGNAL_BIT && !leader.sig_pselect_oldmask_valid);
+    leader.gpr[I686_REG_EBP] = 4;
+    REQUIRE(invoke(&leader, I686__NR_epoll_pwait, fd, 0x1200, 1, 0) == -EINVAL);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    REQUIRE(!sigismember(&mask, SIGUSR1) && sigismember(&mask, SIGUSR2) == 1);
+}
+#endif
+
 static void check_pwait(void)
 {
     long fd = invoke(&leader, I686__NR_epoll_create, 1, 0, 0, 0);
@@ -313,6 +368,9 @@ static void check_pwait(void)
     REQUIRE(rc == (fd < 0 ? -38 : 0));
     REQUIRE(leader.sig_mask == 0 && !leader.sig_pselect_oldmask_valid);
     REQUIRE(leader.pending_signals == SIGNAL_BIT);
+#ifdef __linux__
+    check_pwait_race((uint32_t)fd);
+#endif
     if (fd >= 0) REQUIRE(close((int)fd) == 0);
 }
 
