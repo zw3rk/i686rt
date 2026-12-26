@@ -440,13 +440,15 @@ static int64_t ipc_msgctl(i686_ctx_t *ctx, uint32_t qid, uint32_t cmd_raw,
         if (buf_va < 0x1000U) {
             return -EFAULT;
         }
-        i686_msginfo_t mi; /* packed; uapi struct msginfo is not */
-        memset(&mi, 0, sizeof mi);
-        long r = msgctl((int)qid, (int)cmd, (struct msqid_ds *)(void *)&mi);
+        /* msgctl writes the naturally aligned host struct msginfo, including
+         * tail padding. Only its 30-byte payload belongs in the guest. */
+        struct msqid_ds mi = {0};
+        _Static_assert(sizeof mi >= 32, "host msginfo buffer");
+        long r = msgctl((int)qid, (int)cmd, &mi);
         if (r < 0) {
             return i686_host_error(errno);
         }
-        int rc = i686_copy_to_guest(ctx, buf_va, &mi, sizeof mi);
+        int rc = i686_copy_to_guest(ctx, buf_va, &mi, sizeof(i686_msginfo_t));
         if (rc != 0) {
             return rc;
         }
