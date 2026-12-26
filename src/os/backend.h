@@ -180,6 +180,8 @@ int64_t rt_host_epoll_create1(int linux_flags);
 #ifdef __APPLE__
 /* Guest descriptors pin opaque kqueue sets until the last caller leaves. */
 int i686_epoll_open(int flags);
+int64_t i686_darwin_epoll_wait(int64_t epfd, void *out, int max, int ms,
+                                const sigset_t *mask);
 int64_t i686_epoll_acquire(int fd);
 void i686_epoll_release(int64_t handle);
 int i686_fd_close(int fd);

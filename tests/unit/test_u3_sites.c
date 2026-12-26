@@ -514,6 +514,8 @@ static void t_backend_epoll(void)
     } else CHECK(0, "socket pair");
 #ifdef __linux__
     (void)close((int)epfd);
+#else
+    i686_epoll_release(epfd);
 #endif
 }
 

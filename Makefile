@@ -340,7 +340,7 @@ U3_TEST_SRCS := tests/unit/test_u3_sites.c src/dbt/aot/aot.c \
         src/vm/vm32.c src/vm/vm_file.c src/rt32/rt32_vm.c src/rt32/rt32_vm_mmap.c \
         src/os/backend_linux.c src/os/backend_linux_sys.c \
         src/os/backend_darwin.c src/os/backend_darwin_io.c \
-        src/os/backend_darwin_net.c
+        src/os/backend_darwin_net.c src/os/backend_darwin_epoll.c
 
 test-u3: ## Build and run the Wave U3 host check (must print U3-I686 OK)
 	@mkdir -p $(BUILD_DIR)
@@ -456,3 +456,13 @@ test-launch: $(BUILD_DIR)/test_launch $(BUILD_DIR)/hello
 	@printf '#!%s\n' "$(BUILD_DIR)/hello" >$(BUILD_DIR)/launch-script
 	@chmod +x $(BUILD_DIR)/launch-script
 	@I686RT_HOST=none timeout -k 5 15 ./$< $(BUILD_DIR)/launch-script
+
+ifeq ($(shell uname),Darwin)
+.PHONY: test-darwin-epoll
+check-full: test-darwin-epoll
+$(BUILD_DIR)/test_darwin_epoll: tests/unit/test_darwin_epoll.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-darwin-epoll: $(BUILD_DIR)/test_darwin_epoll
+	timeout -k 5 10 ./$<
+endif

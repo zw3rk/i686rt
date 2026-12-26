@@ -447,13 +447,12 @@ static int64_t epoll_wait_masked(i686_ctx_t *ctx, int epfd,
                                  i686_host_epoll_event_t *events, int count,
                                  int timeout_ms, uint32_t mask_va, uint32_t size)
 {
-#ifdef __linux__
     sigset_t wake, saved;
-    if (sigemptyset(&wake) || sigaddset(&wake, I686RT_HOST_WAKE_SIG))
+    if (sigemptyset(&wake) || sigaddset(&wake, I686RT_HOST_WAKE_SIG) ||
+        sigaddset(&wake, SIGALRM))
         return i686_host_error(errno);
     int rc = pthread_sigmask(SIG_BLOCK, &wake, &saved);
     if (rc) return i686_host_error(rc);
-#endif
     uint64_t old = 0;
     int64_t r = wait_mask_begin(ctx, mask_va, size, &old);
     if (r == 0) {
@@ -468,16 +467,14 @@ static int64_t epoll_wait_masked(i686_ctx_t *ctx, int epfd,
         if (handle < 0) r = handle;
         else {
             r = i686_wait_interrupted(ctx) ? -EINTR :
-                rt_host_epoll_pwait(handle, events, count, timeout_ms, NULL, NULL, 0);
+                i686_darwin_epoll_wait(handle, events, count, timeout_ms, &saved);
             i686_epoll_release(handle);
         }
 #endif
         if (mask_va) wait_mask_end(ctx, old, r);
     }
-#ifdef __linux__
     rc = pthread_sigmask(SIG_SETMASK, &saved, NULL);
     if (rc) return i686_host_error(rc);
-#endif
     return r;
 }
 
