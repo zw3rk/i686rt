@@ -165,6 +165,7 @@ static void run(i686_ctx_t *c, mock_t *m, uint32_t ip, uint32_t reason)
 
 #include "g02_cpu.h"
 #include "g02_sse.h"
+#include "g02_precision.h"
 
 static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t sel,
                   bool ok, uint32_t result)
@@ -376,7 +377,7 @@ static void transfer_faults(i686_ctx_t *c, mock_t *m)
     PUT(c, SP, 0x40,0,0,0);
     PUT(c, CODE16 + 0x40, 0xcc);
     run(c, m, CODE, A32H_DEXIT_BKPT);
-    CHECK(!c->cs_d && c->eip == 0x41 && c->gpr[4] == SP + 12 && c->eflags == 0x402);
+    CHECK(!c->cs_d && c->eip == 0x41 && c->gpr[4] == SP + 12 && c->eflags == 0x602); /* CPL3 retains IF. */
     CHECK(!i686_seg_load(c, I686_SEG_CS, 0x23));
     c->eflags = 0x203;
     c->gpr[4] = SP;
@@ -481,6 +482,15 @@ static void thunk(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m)
 #ifndef I686RT_NO_DBT
     peer->engine = I686_ENGINE_DBT;
     CHECK(i686_seg_dbt_eligible(peer));
+    /* Observe this block directly before allowing interpreter fallback. */
+    peer->eip = CODE;
+    uint64_t before = peer->blocks_executed;
+    CHECK(i686_dbt_run(peer) == I686_EXIT_UNDEF);
+    CHECK(peer->blocks_executed == before + 1 && peer->eip == CODE + 1 &&
+          peer->gpr[0] == 1 && peer->gpr[4] == SP);
+    peer->gpr[0] = 0;
+    peer->eflags = c->eflags;
+    peer->lazy_op = I686_FOP_NONE;
 #endif
     for (unsigned i = 1; i <= 100000; i++) {
         run(c, m, CODE, A32H_DEXIT_SVC_TRAP);
@@ -491,8 +501,6 @@ static void thunk(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m)
         CHECK(!memcmp(peer->gpr, c->gpr, sizeof(c->gpr)));
     }
 #ifndef I686RT_NO_DBT
-    /* The DBT executes the flat INC prefix and exits through D2 for CALL. */
-    CHECK(g_dbt_nactive > 0);
     puts("100000 thunk round-trips, ESP drift 0, DIFFTEST: EQUAL");
 #else
     puts("100000 interpreter thunk round-trips, ESP drift 0");
@@ -692,6 +700,7 @@ int main(int argc, char **argv)
     CHECK(argc == 2 && !strcmp(argv[1], "--difftest"));
     CHECK(!i686_vm32_init(&cpu, UINT64_MAX));
     CHECK(!mprotect(i686_guest_ptr(&cpu, CODE), 0x70000, PROT_READ | PROT_WRITE));
+    linux_precision(&cpu);
     i686_seg_init(&peer);
     CHECK(peer.ldt && ((i686_segstate_t *)peer.ldt)->ldt_bm[0] == UINT32_MAX);
     free(peer.ldt);
@@ -709,6 +718,7 @@ int main(int argc, char **argv)
         CHECK(cpu.ldt == peer.ldt);
         aot(&cpu, saved);
         if (!i) {
+            low_ldt_cycle(&cpu, false);
             descriptors(&cpu, &m);
             gates(&cpu, &m);
             repeated_faults(&cpu, &m);
@@ -719,6 +729,7 @@ int main(int argc, char **argv)
             g02_x87(&cpu, &m);
             g02_sse(&cpu, &m);
 #ifndef I686RT_NO_DBT
+            dbt_precision(&peer, &m);
             g02_dbt_cpu(&peer, &m);
 #endif
             thunk(&cpu, &peer, &m);

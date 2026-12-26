@@ -70,6 +70,7 @@ typedef struct x86_insn {
      * cannot hold (R7-3).  far_off/far_sel carry the full target. */
     uint32_t far_off;
     uint16_t far_sel;
+    uint8_t  x87_escape;   /* primary opcode D8..DF for x87 FOP */
 } x86_insn_t;
 
 /* R7-7: LOCK legality (SDM Vol 2A): the F0 prefix is legal only on the

@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "interp/interp.h"
+#include "interp/seg.h"
 
 /* Defined in src/interp/h_string.c. */
 void i686_interp_string_register(void);
@@ -72,37 +73,6 @@ static void mem_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val
     }
 }
 
-/*
- * Segment load (MOV_SwEw, POP sreg).  Flat model v1 (D8): selector 0
- * gives base 0; a nonzero FS/GS selector resolves through the emulated
- * GDT TLS slots (entries 6..8 -> selectors 0x33/0x3b/0x43, installed by
- * set_thread_area); every other selector keeps base 0 for now.
- * The full interpreter replaces these fixture handlers with h_seg.c.
- */
-static uint32_t tls_base_for_sel(const i686_ctx_t *ctx, uint16_t sel)
-{
-    uint32_t idx = (uint32_t)sel >> 3;
-
-    if ((sel & 0x4U) != 0U) {
-        return 0U; /* LDT resolution belongs to h_seg.c. */
-    }
-    if (idx >= 6U && idx <= 8U) {
-        return ctx->gdt_tls_slots[idx - 6U];
-    }
-    return 0U;
-}
-
-static void seg_load(i686_ctx_t *ctx, uint8_t seg, uint16_t sel)
-{
-    uint32_t base = 0U;
-
-    if (sel != 0U && (seg == I686_SEG_FS || seg == I686_SEG_GS)) {
-        base = tls_base_for_sel(ctx, sel);
-    }
-    ctx->seg_sel[seg] = sel;
-    ctx->seg_base[seg] = base;
-}
-
 /* ------------------------------------------------------------------ */
 /* MOV, register/memory forms                                          */
 /* ------------------------------------------------------------------ */
@@ -141,7 +111,6 @@ static int h_mov_gvev(i686_ctx_t *ctx, const x86_insn_t *insn)
  */
 static uint32_t moffs_va(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned n, unsigned store)
 {
-    extern void i686_seg_check_data(i686_ctx_t *, uint8_t, uint32_t, unsigned, unsigned);
     uint8_t seg = seg_used(insn, I686_SEG_DS);
     uint32_t va = insn->ea_disp + ctx->seg_base[seg];
     i686_seg_check_data(ctx, seg, va, n, store);
@@ -206,14 +175,6 @@ static int h_mov_ewsw(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (insn->modrm_reg >= I686_SEG_COUNT) return I686_EXIT_UNDEF;
     unsigned bits = insn->modrm_mod == 3 ? opsz(insn) : 16U;
     x86_rm_write(ctx, insn, bits, ctx->seg_sel[insn->modrm_reg]);
-    return interp_done(ctx, insn);
-}
-
-static int h_mov_swew(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    if (insn->modrm_reg < I686_SEG_COUNT) {
-        seg_load(ctx, insn->modrm_reg, (uint16_t)x86_rm_read(ctx, insn, 16U));
-    }
     return interp_done(ctx, insn);
 }
 
@@ -340,9 +301,10 @@ static int h_xlat(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (insn->pfx_addrsize != 0U) {
         off &= 0xffffU;
     }
-    x86_reg_write(ctx, I686_REG_EAX, 8U,
-                  mem_read(ctx, off +
-                                   ctx->seg_base[seg_used(insn, I686_SEG_DS)], 1U));
+    uint8_t seg = seg_used(insn, I686_SEG_DS);
+    uint32_t linear = ctx->seg_base[seg] + off;
+    i686_seg_check_data(ctx, seg, linear, 1, 0);
+    x86_reg_write(ctx, I686_REG_EAX, 8U, mem_read(ctx, linear, 1));
     return interp_done(ctx, insn);
 }
 
@@ -359,10 +321,6 @@ static int h_xlat(i686_ctx_t *ctx, const x86_insn_t *insn)
  * RC-U3: the faultable memory access runs BEFORE ESP commits (like
  * stack_push in h_branch.c), so a faulting PUSH/POP leaves ESP
  * untouched; the run-loop catch restores ESP/EBP as a backstop. */
-/* width in BITS (8/16/32), consistent with the frozen accessors. */
-extern void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
-                                unsigned bytes, unsigned write);
-
 static uint32_t stack_get_sp(i686_ctx_t *ctx)
 {
     uint32_t esp = ctx->gpr[I686_REG_ESP];
@@ -477,7 +435,7 @@ static int h_pop_ev(i686_ctx_t *ctx, const x86_insn_t *insn)
         stack_set_sp(ctx, next);
         ea = x86_ea_compute(ctx, insn);
         ctx->gpr[I686_REG_ESP] = orig_esp;
-        i686_seg_check_data(ctx, seg_used(insn, I686_SEG_DS), ea, bytes, 1u);
+        i686_seg_check_data(ctx, x86_ea_seg(insn), ea, bytes, 1u);
         mem_write(ctx, ea, bytes, v);
         stack_set_sp(ctx, next);
     }
@@ -508,14 +466,23 @@ static int h_popa(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     unsigned w = opsz(insn);
 
-    x86_reg_write(ctx, I686_REG_EDI, w, pop_val(ctx, w));
-    x86_reg_write(ctx, I686_REG_ESI, w, pop_val(ctx, w));
-    x86_reg_write(ctx, I686_REG_EBP, w, pop_val(ctx, w));
-    (void)pop_val(ctx, w); /* SP slot: discarded */
-    x86_reg_write(ctx, I686_REG_EBX, w, pop_val(ctx, w));
-    x86_reg_write(ctx, I686_REG_EDX, w, pop_val(ctx, w));
-    x86_reg_write(ctx, I686_REG_ECX, w, pop_val(ctx, w));
-    x86_reg_write(ctx, I686_REG_EAX, w, pop_val(ctx, w));
+    unsigned bytes = w / 8U;
+    uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
+    uint32_t sp = stack_get_sp(ctx);
+    uint32_t values[8];
+
+    /* A fault even on the last slot must leave every register intact.
+     * The saved SP slot advances the address without a memory access. */
+    for (unsigned reg = 8; reg-- > 0; sp = (sp + bytes) & mask) {
+        if (reg == I686_REG_ESP) continue;
+        uint32_t va = ctx->seg_base[I686_SEG_SS] + sp;
+        i686_seg_check_data(ctx, I686_SEG_SS, va, bytes, 0);
+        values[reg] = mem_read(ctx, va, bytes);
+    }
+    for (unsigned reg = 0; reg < 8; reg++) {
+        if (reg != I686_REG_ESP) x86_reg_write(ctx, (uint8_t)reg, w, values[reg]);
+    }
+    stack_set_sp(ctx, sp);
     return interp_done(ctx, insn);
 }
 
@@ -643,22 +610,6 @@ static int h_push_sreg(i686_ctx_t *ctx, const x86_insn_t *insn)
     return interp_done(ctx, insn);
 }
 
-/* 07/17/0F A1/A9: pop the selector (low 16 bits of the popped slot) and
- * reload the segment base with the same rules as MOV_SwEw. */
-static int h_pop_sreg(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    uint8_t seg;
-
-    switch (insn->op) {
-    case I686_OP_POP_ES: seg = I686_SEG_ES; break;
-    case I686_OP_POP_DS: seg = I686_SEG_DS; break;
-    case I686_OP_POP_FS: seg = I686_SEG_FS; break;
-    default:             seg = I686_SEG_GS; break;
-    }
-    seg_load(ctx, seg, (uint16_t)pop_val(ctx, opsz(insn)));
-    return interp_done(ctx, insn);
-}
-
 /* ------------------------------------------------------------------ */
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
@@ -692,7 +643,6 @@ void i686_interp_mov_init(void)
     i686_interp_register(I686_OP_MOV_EbIb, h_mov_ebib);
     i686_interp_register(I686_OP_MOV_EvIz, h_mov_eviz);
     i686_interp_register(I686_OP_MOV_EwSw, h_mov_ewsw);
-    i686_interp_register(I686_OP_MOV_SwEw, h_mov_swew);
 
     i686_interp_register(I686_OP_LEA_GvM, h_lea_gvm);
     i686_interp_register(I686_OP_MOVZX_GvEb, h_movzx_gveb);
@@ -717,13 +667,9 @@ void i686_interp_mov_init(void)
     i686_interp_register(I686_OP_PUSH_CS, h_push_sreg);
     i686_interp_register(I686_OP_PUSH_SS, h_push_sreg);
     i686_interp_register(I686_OP_PUSH_ES, h_push_sreg);
-    i686_interp_register(I686_OP_POP_ES, h_pop_sreg);
     i686_interp_register(I686_OP_PUSH_DS, h_push_sreg);
-    i686_interp_register(I686_OP_POP_DS, h_pop_sreg);
     i686_interp_register(I686_OP_PUSH_FS, h_push_sreg);
-    i686_interp_register(I686_OP_POP_FS, h_pop_sreg);
     i686_interp_register(I686_OP_PUSH_GS, h_push_sreg);
-    i686_interp_register(I686_OP_POP_GS, h_pop_sreg);
 
     /* String ops (src/interp/h_string.c) ride this module's init. */
     i686_interp_string_register();

@@ -15,13 +15,6 @@
  *     path, and
  *   - the sigcontext segment round-trip helpers.
  *
- * Flat-process compatibility (Phase 1-6 behaviour is unchanged): GDT
- * selectors behave exactly as the v1 stubs did — CS/SS/DS/ES flat with
- * base 0, FS/GS resolving GDT TLS entries 6..8 from ctx->gdt_tls_slots
- * (written by set_thread_area/CLONE_SETTLS), everything else base 0 —
- * and limit enforcement applies ONLY to LDT (TI=1) selectors, so DBT-
- * eligible flat code never takes a descriptor walk on its data path.
- *
  * Faults use the sync fault channel: handlers (and the decode.c limit
  * check) set ctx->exit_arg = trapno (13 #GP / 11 #NP / 12 #SS) and
  * return I686_EXIT_FAULT; the interpreter loop's i686_deliver_sync maps
@@ -345,12 +338,8 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
         if ((sel & 0x4u) != 0u) {
             return false; /* LDT-limited: interpreter enforces limits */
         }
-        /* N1: a null FS/GS is the normal Linux i386 state (FS == 0
-         * until set_thread_area installs TLS); its uses fault in the
-         * interpreter and emitted FS/GS uses carry the same checks,
-         * so null FS/GS stay DBT-eligible.  Any other null selector
-         * (R7-8) or invalid selector fails the next use in the
-         * interpreter, which emitted code does not check. */
+        /* Null FS/GS are normal at startup. The translator stops before
+         * TLS overrides, so the interpreter validates every such use. */
         if (is_null_sel(sel)) {
             if (regs[i] == I686_SEG_FS || regs[i] == I686_SEG_GS) {
                 continue;
@@ -358,7 +347,7 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
             return false;
         }
         if (i686_seg_lookup(ctx, sel, &d) != SEG_F_OK ||
-            (ctx->bridge && (d.limit != UINT32_MAX || (d.type & 0x1Eu) != 0x12u))) {
+            d.limit != UINT32_MAX || (d.type & 0x1Eu) != 0x12u) {
             return false;
         }
     }
@@ -420,40 +409,15 @@ static void check_segment(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
         raise_seg_fault(ctx, linear, seg == I686_SEG_SS ? 12u : 13u); /* R7-8: null use is #GP(0) */
         return;
     }
-    if ((sel & 0x4u) == 0u) {
-        uint32_t idx = (uint32_t)sel >> 3;
-        /* R7-9: the flat GDT aliases (idx 4/5 and any other nonzero
-         * non-TLS index) stay unchecked for v1 compatibility (D8),
-         * but a TLS slot (GDT 6/7/8) with an installed set_thread_area
-         * descriptor enforces that descriptor's type and limits. */
-        if (idx < (uint32_t)I686_GDT_TLS_FIRST ||
-            idx >= (uint32_t)(I686_GDT_TLS_FIRST + I686_GDT_TLS_SLOTS)) {
-            return;
-        }
-        {
-            uint32_t slot = idx - (uint32_t)I686_GDT_TLS_FIRST;
-            const i686_desc_t *ts =
-                (const i686_desc_t *)(const void *)ctx->tls_desc[slot];
-
-            if ((ts->flags & I686_DESC_PRESENT) == 0u) {
-                return; /* bare-base fallback: flat, nothing to enforce */
-            }
-            d = *ts;
-            goto checked;
-        }
+    /* The flat data alias needs no descriptor walk. Blind sigcontext
+     * reloads and deleted TLS descriptors still need validation on use. */
+    if ((sel & 0xfffcu) == 0x28u) return;
+    int f = i686_seg_lookup(ctx, sel, &d);
+    if (f != SEG_F_OK || !(d.type & 0x10u) || d.dpl != 3 ||
+        ((d.type & 0x08u) && !(d.type & 0x02u))) {
+        raise_seg_fault(ctx, linear, (sel & 4u) && f == SEG_F_NP ? 11u : 13u);
+        return;
     }
-    {
-        int f = i686_seg_lookup(ctx, sel, &d);
-        if (f != SEG_F_OK) {
-            /* Load-time validation normally covers this, but the blind
-             * sigcontext reload can install an invalid selector, which
-             * faults on its next use (R7-8) — #NP for not-present LDT
-             * entries, #GP otherwise. */
-            raise_seg_fault(ctx, linear, (f == SEG_F_NP) ? 11u : 13u);
-            return;
-        }
-    }
-checked:
     /* R7-9: writes need a writable data segment; code segments (even
      * readable ones loaded into data regs) never accept writes. */
     if (write != 0u) {

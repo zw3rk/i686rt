@@ -53,7 +53,9 @@ static uint32_t sext_rel(const x86_insn_t *insn)
 /* A 16-bit operand-size control transfer truncates EIP to 16 bits (IP). */
 static void set_eip(i686_ctx_t *ctx, uint32_t target, unsigned width)
 {
-    ctx->eip = (width == 16U) ? (target & 0xFFFFU) : target;
+    if (width == 16U) target &= 0xffffu;
+    i686_seg_check_code(ctx, target, 1);
+    ctx->eip = target;
 }
 
 /* Little-endian guest-window accesses; byte-wise so unaligned guest
@@ -216,19 +218,10 @@ static int do_loop(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind)
     /* The count register follows the ADDRESS size (67): CX under a 16-bit
      * address size (upper ECX preserved), ECX otherwise. */
     unsigned addr_w = (insn->pfx_addrsize != 0U) ? 16U : 32U;
-    uint32_t count;
+    uint32_t count = (x86_reg_read(ctx, I686_REG_ECX, addr_w) - 1u) &
+                     (addr_w == 16U ? 0xffffu : UINT32_MAX);
     bool taken;
     uint32_t next = next_eip_of(ctx, insn);
-
-    if (addr_w == 16U) {
-        ctx->gpr[I686_REG_ECX] =
-            (ctx->gpr[I686_REG_ECX] & 0xFFFF0000U) |
-            ((ctx->gpr[I686_REG_ECX] - 1U) & 0xFFFFU);
-        count = ctx->gpr[I686_REG_ECX] & 0xFFFFU;
-    } else {
-        ctx->gpr[I686_REG_ECX] -= 1U;
-        count = ctx->gpr[I686_REG_ECX];
-    }
 
     taken = count != 0U;
     if (kind != (unsigned)LOOP_PLAIN) {
@@ -237,8 +230,10 @@ static int do_loop(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind)
         taken = taken && (kind == (unsigned)LOOP_Z ? zf : !zf);
     }
 
-    /* rel8 branch: taken or fall through to next_eip (full 32-bit EIP). */
-    ctx->eip = taken ? (next + sext_rel(insn)) : next;
+    /* Validate a taken target before publishing the new count. */
+    if (taken) set_eip(ctx, next + sext_rel(insn), opnd_width(insn));
+    else ctx->eip = next;
+    x86_reg_write(ctx, I686_REG_ECX, addr_w, count);
     return I686_INTERP_CONTINUE;
 }
 
@@ -265,7 +260,8 @@ static int h_jcxz(i686_ctx_t *ctx, const x86_insn_t *insn)
                                     : ctx->gpr[I686_REG_ECX];
     uint32_t next = next_eip_of(ctx, insn);
 
-    ctx->eip = (count == 0U) ? (next + sext_rel(insn)) : next;
+    if (!count) set_eip(ctx, next + sext_rel(insn), opnd_width(insn));
+    else ctx->eip = next;
     return I686_INTERP_CONTINUE;
 }
 
@@ -308,19 +304,6 @@ static int h_cmovcc(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* INT / trap / halt / misc                                            */
 /* ------------------------------------------------------------------ */
 
-static int h_int(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    uint8_t vector = (uint8_t)insn->imm;
-
-    if (vector == 0x80U) {
-        ctx->eip = next_eip_of(ctx, insn); /* resume past the int 0x80 */
-        ctx->exit_arg = 0x80U;
-        return I686_EXIT_SYSCALL; /* D12 */
-    }
-    ctx->exit_arg = vector; /* not executed: EIP stays at the int */
-    return I686_EXIT_UNDEF;
-}
-
 static int h_int3(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     ctx->eip = next_eip_of(ctx, insn); /* trap reported past the 1-byte int3 */
@@ -337,19 +320,6 @@ static int h_into(i686_ctx_t *ctx, const x86_insn_t *insn)
     ctx->exit_arg = 4;
     ctx->exit_dest = ctx->fault_addr = 0;
     return I686_EXIT_FAULT;
-}
-
-static int h_iret(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    (void)ctx;
-    (void)insn;
-    return I686_EXIT_UNDEF; /* Phase 4 lands signal-frame iret */
-}
-
-static int h_hlt(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    ctx->eip = next_eip_of(ctx, insn);
-    return I686_EXIT_HLT; /* diagnostic stop */
 }
 
 static int h_wait(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -408,12 +378,9 @@ void i686_interp_branch_init(void)
     i686_interp_register(I686_OP_JCXZ_Jb, h_jcxz);
     i686_interp_register(I686_OP_SETcc_Eb, h_setcc);
     i686_interp_register(I686_OP_CMOVcc_Gv, h_cmovcc);
-    i686_interp_register(I686_OP_INT_Ib, h_int);
     i686_interp_register(I686_OP_INT1, h_int3);
     i686_interp_register(I686_OP_INT3, h_int3);
     i686_interp_register(I686_OP_INTO, h_into);
-    i686_interp_register(I686_OP_IRET, h_iret);
-    i686_interp_register(I686_OP_HLT, h_hlt);
     i686_interp_register(I686_OP_WAIT, h_wait);
     {
         /* R7-30: WAIT joins the FP ops for the pending-#MF check. */

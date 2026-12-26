@@ -24,13 +24,7 @@
  * the faulting instruction, so every fault here is resumable by a guest
  * handler that advances uc_mcontext.eip (the test_p4 pattern).
  *
- * Flat-process compatibility: for a flat CS the overrides reproduce the
- * v1 behaviour exactly (int 0x80 syscall exit, flat int NN UNDEF,
- * cli/sti/hlt as before); iret (previously UNDEF everywhere) and the far
- * transfers (previously undecodable everywhere) now execute per SDM —
- * the Phase 7 delta.
- *
- * i686_interp_init_all registers these overrides after the base handlers.
+ * This module is the sole owner of the segment and far-transfer handlers.
  */
 
 #include <stdint.h>
@@ -231,10 +225,12 @@ static int h_seg_pop_gs(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* ------------------------------------------------------------------ */
 
 static int check_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d,
-                             uint32_t off, int lookup)
+                             uint32_t off, int lookup, bool returning)
 {
-    if ((d->type & 0x18u) != 0x18u ||
-        (!(d->type & 4) && (d->dpl != 3 || (sel & 3) != 3)))
+    /* Direct CALL/JMP permit RPL <= CPL. Returns must remain at CPL 3,
+     * even through a conforming descriptor. */
+    if ((d->type & 0x18u) != 0x18u || (returning && (sel & 3) != 3) ||
+        (!(d->type & 4) && d->dpl != 3))
         return seg_fault(ctx, SEG_F_GP, sel);
     /* Gate targets must be eligible code before #NP, then in bounds. */
     if (lookup != SEG_F_OK) return seg_fault(ctx, lookup, sel);
@@ -244,7 +240,7 @@ static int check_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d
 
 static void commit_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d, uint32_t off)
 {
-    ctx->seg_sel[I686_SEG_CS] = sel;
+    ctx->seg_sel[I686_SEG_CS] = sel | 3u;
     ctx->seg_base[I686_SEG_CS] = d->base;
     ctx->cs_d = d->d_bit;
     ctx->eip = off;
@@ -273,7 +269,7 @@ static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
         off = width == 16 ? d.limit & 0xffffu : d.limit;
         f = i686_seg_lookup(ctx, sel, &d);
     }
-    int r = check_code_target(ctx, sel, &d, off, f);
+    int r = check_code_target(ctx, sel, &d, off, f, false);
     if (r != I686_INTERP_CONTINUE) return r;
 
     if (call) {
@@ -342,14 +338,17 @@ static int return_frame(i686_ctx_t *ctx, unsigned width, unsigned discard, bool 
     }
     int f = i686_seg_lookup(ctx, sel, &d);
     if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
-    int r = check_code_target(ctx, sel, &d, off, f);
+    int r = check_code_target(ctx, sel, &d, off, f, true);
     if (r != I686_INTERP_CONTINUE) return r;
 
     commit_code_target(ctx, sel, &d, off);
     stack_set_sp(ctx, next + discard);
     if (iret) {
-        ctx->eflags = (flags & 0x00fdffffu) | 2u;
-        if (ctx->bridge) ctx->eflags &= ~I686_EF_IOPL;
+        uint32_t entry = i686_flags_read(ctx);
+        uint32_t writable = I686_EF_ARITH_MASK | I686_EF_TF | I686_EF_DF | I686_EF_NT;
+        if (width == 32) writable |= I686_EF_RF | I686_EF_AC | I686_EF_ID;
+        if ((entry & I686_EF_IOPL) == I686_EF_IOPL) writable |= I686_EF_IF;
+        ctx->eflags = (entry & ~writable) | (flags & writable) | 2u;
         ctx->lazy_op = I686_FOP_NONE;
     }
     return I686_INTERP_CONTINUE;

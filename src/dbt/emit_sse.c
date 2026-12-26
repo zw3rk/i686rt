@@ -83,13 +83,13 @@ static int sse_emit_movx(i686_emit_ctx_t *e, const x86_insn_t *insn,
             } else {
                 sse_guest_addr(e, insn);
                 if (insn->pfx_rep == 1U) {
-                    sse_ldr_s(b, 1U, SSE_ADDR, 0U);
+                    sse_guest_mem(e, insn, SSE_LDR_S, 1U, 0U);
                     if (e->tso) {
                         a64_emit(b, 0xD50339BFU); /* dmb ishld */
                     }
                     sse_zero_s_str(e, insn->modrm_reg & 7U, 1U);
                 } else {
-                    sse_ldr_d(b, 1U, SSE_ADDR, 0U);
+                    sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
                     if (e->tso) {
                         a64_emit(b, 0xD50339BFU); /* dmb ishld */
                     }
@@ -110,9 +110,9 @@ static int sse_emit_movx(i686_emit_ctx_t *e, const x86_insn_t *insn,
             } else {
                 sse_guest_addr(e, insn);
                 if (insn->pfx_rep == 1U) {
-                    sse_str_s(b, 1U, SSE_ADDR, 0U);
+                    sse_guest_mem(e, insn, SSE_STR_S, 1U, 0U);
                 } else {
-                    sse_str_d(b, 1U, SSE_ADDR, 0U);
+                    sse_guest_mem(e, insn, SSE_STR_D, 1U, 0U);
                 }
                 if (e->tso) {
                     a64_emit(b, 0xD5033BBFU); /* dmb ish */
@@ -129,7 +129,7 @@ static int sse_emit_movx(i686_emit_ctx_t *e, const x86_insn_t *insn,
             sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
             if (e->tso) {
                 a64_emit(b, 0xD50339BFU); /* dmb ishld */
             }
@@ -141,7 +141,7 @@ static int sse_emit_movx(i686_emit_ctx_t *e, const x86_insn_t *insn,
             sse_q_str(e, insn->modrm_rm & 7U, 0U);
         } else {
             sse_guest_addr(e, insn);
-            sse_str_q(b, 0U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_STR_Q, 0U, 0U);
             if (e->tso) {
                 a64_emit(b, 0xD5033BBFU); /* dmb ish */
             }
@@ -181,7 +181,7 @@ static int sse_emit_movlp_hp(i686_emit_ctx_t *e, const x86_insn_t *insn,
     if (load) {
         sse_q_ldr(e, 0U, insn->modrm_reg & 7U);
         sse_guest_addr(e, insn);
-        sse_ldr_d(b, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
         sse_ins_d_elt(b, 0U, hi != 0U ? 1U : 0U, 1U, 0U);
         sse_q_str(e, insn->modrm_reg & 7U, 0U);
     } else {
@@ -189,10 +189,10 @@ static int sse_emit_movlp_hp(i686_emit_ctx_t *e, const x86_insn_t *insn,
         if (hi != 0U) {
             sse_ins_d_elt(b, 2U, 0U, 0U, 1U); /* v2.d0 = v0.d1 */
             sse_guest_addr(e, insn);
-            sse_str_d(b, 2U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_STR_D, 2U, 0U);
         } else {
             sse_guest_addr(e, insn);
-            sse_str_d(b, 0U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_STR_D, 0U, 0U);
         }
     }
     return 0;
@@ -217,7 +217,7 @@ static int sse_emit_movd(i686_emit_ctx_t *e, const x86_insn_t *insn)
             a64_emit_mov_w(b, SSE_W8, i686_w(insn->modrm_rm));
         } else {
             sse_guest_addr(e, insn);
-            a64_emit_ldr_imm_w(b, SSE_W8, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_W, SSE_W8, 0U);
         }
         sse_fmov_d_from_x(b, 0U, SSE_W8); /* zext 32 -> 128 */
         sse_q_str(e, insn->modrm_reg & 7U, 0U);
@@ -230,7 +230,7 @@ static int sse_emit_movd(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_d(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
         }
         sse_zero_d_str(e, insn->modrm_reg & 7U, 1U);
         return 0;
@@ -246,7 +246,7 @@ static int sse_emit_movd(i686_emit_ctx_t *e, const x86_insn_t *insn)
         a64_emit_mov_w(b, i686_w(insn->modrm_rm), SSE_W8);
     } else {
         sse_guest_addr(e, insn);
-        sse_str_s(b, 0U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_STR_S, 0U, 0U);
     }
     return 0;
 }
@@ -268,7 +268,7 @@ static int sse_emit_punpck(i686_emit_ctx_t *e, const x86_insn_t *insn,
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
     } else {
         sse_guest_addr(e, insn);
-        sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
     }
     switch (kind) {
     case 0U: /* PUNPCKLBW: interleave low 8 bytes */
@@ -328,7 +328,7 @@ static int sse_emit_pshuf(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
         }
     } else if (insn->pfx_rep == 0U) {
         /* PSHUFW (MMX): 8 index bytes, TBL.8B, MMX dest + tags. */
@@ -388,7 +388,7 @@ static int sse_emit_pshuf(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
         }
     }
 
@@ -415,7 +415,7 @@ static int sse_emit_pint(i686_emit_ctx_t *e, const x86_insn_t *insn,
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
     } else {
         sse_guest_addr(e, insn);
-        sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
     }
     switch (kind) {
     case 0U: sse_add_4s(b, 0U, 0U, 1U); break; /* PADDD  */
@@ -441,7 +441,7 @@ static int sse_emit_pmuludq(i686_emit_ctx_t *e, const x86_insn_t *insn)
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
     } else {
         sse_guest_addr(e, insn);
-        sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
     }
     sse_uzp1_4s(b, 2U, 0U, 0U); /* v2.2s = {d0, d2} */
     sse_uzp1_4s(b, 3U, 1U, 1U); /* v3.2s = {s0, s2} */
@@ -468,7 +468,7 @@ static int sse_emit_plogic(i686_emit_ctx_t *e, const x86_insn_t *insn,
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
     } else {
         sse_guest_addr(e, insn);
-        sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
     }
     switch (kind) {
     case 0U: sse_eor_16b(b, 0U, 0U, 1U); break;
@@ -530,11 +530,11 @@ static int sse_emit_fparith(i686_emit_ctx_t *e, const x86_insn_t *insn,
     } else {
         sse_guest_addr(e, insn);
         if (vec != 0U) {
-            sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
         } else if (dbl != 0U) {
-            sse_ldr_d(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
         } else {
-            sse_ldr_s(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_S, 1U, 0U);
         }
     }
 
@@ -685,21 +685,21 @@ static int sse_emit_cmpp(i686_emit_ctx_t *e, const x86_insn_t *insn)
             sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_q(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_Q, 1U, 0U);
         }
     } else if (dbl != 0U) {
         if (insn->modrm_mod == 3U) {
             sse_d_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_d(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
         }
     } else {
         if (insn->modrm_mod == 3U) {
             sse_s_ldr(e, 1U, insn->modrm_rm & 7U);
         } else {
             sse_guest_addr(e, insn);
-            sse_ldr_s(b, 1U, SSE_ADDR, 0U);
+            sse_guest_mem(e, insn, SSE_LDR_S, 1U, 0U);
         }
     }
 

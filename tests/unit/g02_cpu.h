@@ -14,6 +14,9 @@ static void g02_legacy(i686_ctx_t *c, mock_t *m)
     run(c, m, pc, A32H_DEXIT_BKPT);
     CHECK(c->gpr[0] == 0x23 && c->gpr[1] == 0x2b && c->gpr[2] == 0x23 &&
           c->gpr[4] == SP);
+    PUT(c, pc, 0x8d,0xc0,0xcc); /* LEA requires a memory operand. */
+    run(c, m, pc, A32H_DEXIT_ILLEGAL);
+    CHECK(m->cpu.eip == pc && m->trap.x86_trapno == 6 && c->gpr[0] == 0x23);
     /* Invalid MOV to CS takes #UD before fetching the absent operand. */
     PUT(c, pc, 0x8e,0x0d,0,0,9,0);
     run(c, m, pc, A32H_DEXIT_ILLEGAL);

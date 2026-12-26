@@ -32,8 +32,7 @@
  * tls_array semantics) AND the v1 bare-base ctx->gdt_tls_slots (the
  * Phase 4 lookup fallback keeps working); the entry number is written
  * back through the same guest field.  A seg_not_present write frees the
- * slot.  Segment registers are never touched — the kernel leaves GS/FS
- * alone, guests issue the mov themselves (RC7b T4b).
+ * slot. Cached bases follow changes to selected slots only.
  *
  * CLONE_SETTLS is served by i686_ldt_clone_settls below (kernel
  * copy_thread semantics: the desc's entry_number names the entry 6..8,
@@ -262,7 +261,10 @@ long i686_sys_modify_ldt(i686_ctx_t *ctx, int func, uint32_t ua, uint32_t bc)
             d.flags &= (uint8_t)~I686_DESC_USEABLE; /* old ABI: no AVL */
         }
         st->ldt[entry] = d;
-        if ((d.flags & I686_DESC_PRESENT) != 0u) {
+        /* ldt_bm tracks unavailable slots. A Linux reservation survives
+         * an explicit descriptor removal. Tiled personalities opt out. */
+        bool reserved = entry < 32 && !(st->features & A32H_X86_FEAT_UNRESERVE_LDT_LOW32);
+        if (reserved || (d.flags & I686_DESC_PRESENT)) {
             st->ldt_bm[entry >> 5] |= 1u << (entry & 31u);
         } else {
             st->ldt_bm[entry >> 5] &= ~(1u << (entry & 31u)); /* free */
@@ -293,12 +295,30 @@ long i686_sys_modify_ldt(i686_ctx_t *ctx, int func, uint32_t ua, uint32_t bc)
 /* set_thread_area(243) / get_thread_area(244)                         */
 /* ------------------------------------------------------------------ */
 
+/* Refresh only registers naming this GDT index, even when the inherited
+ * GS selector names a different slot than the child's new TLS. */
+static void install_tls(i686_ctx_t *ctx, unsigned slot, const i686_desc_t *d)
+{
+    unsigned entry = I686_GDT_TLS_FIRST + slot;
+    memcpy(ctx->tls_desc[slot], d, sizeof(*d));
+    ctx->gdt_tls_slots[slot] = (d->flags & I686_DESC_PRESENT) ? d->base : 0;
+    for (unsigned reg = 0; reg < I686_SEG_COUNT; reg++) {
+        uint16_t sel = ctx->seg_sel[reg];
+        if ((sel & 0xfffcu) != (entry << 3)) continue;
+        if (i686_seg_load(ctx, reg, sel) != I686_SEG_F_OK) {
+            ctx->seg_base[reg] = 0;
+            if (reg != I686_SEG_CS && reg != I686_SEG_SS) ctx->seg_sel[reg] = 0;
+        }
+    }
+    i686_segstate_t *st = ldt_state(ctx);
+    if (st) st->gen++;
+}
+
 long i686_sys_set_thread_area(i686_ctx_t *ctx, uint32_t ua)
 {
     uint8_t ud[16];
     uint32_t entry;
     uint32_t slot;
-    i686_segstate_t *st;
     i686_desc_t d;
     uint8_t back[4];
 
@@ -328,29 +348,13 @@ long i686_sys_set_thread_area(i686_ctx_t *ctx, uint32_t ua)
     }
 
     desc_from_user_desc(ud, &d);
-    {
-        i686_desc_t *ts = (i686_desc_t *)(void *)ctx->tls_desc[slot];
-
-        *ts = d; /* per-thread; kernel tls_array */
-    }
-    st = ldt_state(ctx);
-    if (st != NULL) {
-        st->gen++;
-    }
-    ctx->gdt_tls_slots[slot] =
-        (d.flags & I686_DESC_PRESENT) != 0u ? d.base : 0u;
-
     entry = (uint32_t)I686_GDT_TLS_FIRST + slot;
     store_le32(back, entry);
     if (i686_copy_to_guest(ctx, ua, back, sizeof(back)) != 0) {
         return -EFAULT;
     }
 
-    /* RC7b T4b: kernel-faithful — set_thread_area installs the
-     * descriptor only and never touches segment registers.  The
-     * previous v1-compat GS auto-load broke wine, whose start_thread
-     * installs its TEB descriptor (entry 6) for %FS; loading it into
-     * %GS clobbered the glibc TCB and faulted __errno_location. */
+    install_tls(ctx, slot, &d);
     {
         /* Thread-forensics (RC7b T4b). */
         extern int i686_sigtrace_on(void);
@@ -378,7 +382,6 @@ long i686_ldt_clone_settls(i686_ctx_t *ctx, uint32_t ua)
     uint8_t ud[16];
     uint32_t entry;
     uint32_t slot;
-    i686_segstate_t *st;
     i686_desc_t d;
 
     if (i686_copy_from_guest(ctx, ud, ua, sizeof(ud)) != 0) {
@@ -412,22 +415,7 @@ long i686_ldt_clone_settls(i686_ctx_t *ctx, uint32_t ua)
     slot = entry - (uint32_t)I686_GDT_TLS_FIRST;
 
     desc_from_user_desc(ud, &d);
-    {
-        i686_desc_t *ts = (i686_desc_t *)(void *)ctx->tls_desc[slot];
-
-        *ts = d; /* per-thread; kernel tls_array */
-    }
-    st = ldt_state(ctx);
-    if (st != NULL) {
-        st->gen++;
-    }
-    ctx->gdt_tls_slots[slot] =
-        (d.flags & I686_DESC_PRESENT) != 0u ? d.base : 0u;
-    /* The child's GS carries the inherited parent selector value, which
-     * names this same entry; refresh the segstate cache so %gs accesses
-     * resolve through the child's new descriptor, not the parent's. */
-    ctx->seg_base[I686_SEG_GS] = d.base;
-    ctx->seg_sel[I686_SEG_GS] = (uint32_t)((entry << 3) | 3u);
+    install_tls(ctx, slot, &d);
     {
         /* Thread-forensics (RC7b T4b/T4c). */
         extern int i686_sigtrace_on(void);

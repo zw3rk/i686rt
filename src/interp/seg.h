@@ -78,7 +78,8 @@ typedef struct i686_desc {
  * ran; the Phase-0 placeholder comment in i686rt.h is superseded by
  * this header). */
 typedef struct i686_segstate {
-    /* LDT shadow; entry i valid iff bitmap bit set. */
+    /* Unavailable slots = reservations plus explicit occupancy. Descriptor
+     * presence lives in ldt[i].flags, independent of the low-slot policy. */
     uint32_t ldt_bm[I686_LDT_BM_WORDS]; /* word 0 pre-set (0..31) */
     i686_desc_t ldt[I686_LDT_ENTRIES];
     /* GDT TLS slots (set_thread_area); slot j -> entry 6+j. */

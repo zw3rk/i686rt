@@ -22,9 +22,7 @@
  *     effective width in both flat and D=0 code without handler edits.
  *   - 16-bit effective addresses wrap mod 64K before the segment base is
  *     added; linear32 = (uint32_t)(seg_base[seg] + offset) after.
- *   - LDT (TI=1) data accesses enforce the descriptor byte limit along
- *     x86_rm_read/x86_rm_write (interp/seg.c i686_seg_check_data); flat
- *     and GDT accesses are never limit-checked (v1 behaviour).
+ *   - Descriptor checks cover CS fetches and data operands (LDT and TLS).
  *   - Bytes whose generated table rows are INVALID but which Phase 7
  *     must execute (pops/far transfers/les-family/privileged ops)
  *     decode here into synthetic registry ids (460..469) handled by
@@ -36,6 +34,7 @@
 
 #include "x86/decode.h"
 #include "os/host_bridge.h"
+#include "interp/seg.h"
 
 #define SEG_NONE 0xffU
 #define REG_NONE I686_REG_NONE
@@ -55,6 +54,7 @@ static uint8_t eff_default16(const i686_ctx_t *ctx)
 static uint8_t fetch8(i686_ctx_t *ctx, uint32_t va)
 {
     if (ctx->bridge) i686_bridge_access(ctx, va, 1, A32H_DFAULT_EXEC);
+    else i686_seg_check_code(ctx, va - ctx->seg_base[I686_SEG_CS], 1);
     return *(const volatile uint8_t *)i686_guest_ptr(ctx, va);
 }
 
@@ -149,13 +149,10 @@ uint32_t x86_ea_compute(i686_ctx_t *ctx, const x86_insn_t *insn)
 }
 
 /* LDT data-limit enforcement on the EA path (interp/seg.c); flat and
- * GDT selectors are never checked (i686_seg_check_data filters). */
+ * GDT TLS descriptors are checked as well. */
 static void seg_limit_check(i686_ctx_t *ctx, const x86_insn_t *insn,
                             uint32_t ea, unsigned bytes, unsigned write)
 {
-    extern void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg,
-                                    uint32_t linear, unsigned bytes,
-                                    unsigned write);
     if (bytes != 0U) {
         i686_seg_check_data(ctx, x86_ea_seg(insn), ea, bytes, write);
     }
@@ -185,6 +182,7 @@ static uint32_t mem_load(i686_ctx_t *ctx, uint32_t va, unsigned width)
 static uint32_t fetch_n(i686_ctx_t *ctx, uint32_t va, unsigned n)
 {
     if (ctx->bridge) i686_bridge_access(ctx, va, n, A32H_DFAULT_EXEC);
+    else i686_seg_check_code(ctx, va - ctx->seg_base[I686_SEG_CS], n);
     return mem_load(ctx, va, n);
 }
 
@@ -563,6 +561,7 @@ static int far_op_decode(i686_ctx_t *ctx, uint8_t b1, uint8_t b2,
             if (!code_ok(*pc, eip, 1u)) {
                 return -1;
             }
+            out->imm = fetch8(ctx, cs_base + *pc);
             (*pc)++; /* imm8 forms */
         }
         break;
@@ -728,6 +727,7 @@ prefixes_done:;
         return -1;
     }
     b1 = fetch8(ctx, cs_base + pc);
+    if (b1 >= 0xd8 && b1 <= 0xdf) out->x87_escape = b1;
     pc++;
     if (b1 == 0x0fU) {
         if (!code_ok(pc, eip, 1u)) {
@@ -792,9 +792,8 @@ prefixes_done:;
             out->modrm_rm = r;
             out->ea_has = 0;
         } else if (desc->modrm) {
-            if (decode_modrm(ctx, &pc, out, cs_base, eip) != 0) {
-                return -1;
-            }
+            if (decode_modrm(ctx, &pc, out, cs_base, eip) != 0) return -1;
+            if (out->op == I686_OP_LEA_GvM && out->modrm_mod == 3) return -1;
         }
     }
 

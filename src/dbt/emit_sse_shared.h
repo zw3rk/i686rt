@@ -48,6 +48,7 @@
 #include <stdint.h>
 
 #include "dbt/emit.h"
+#include "dbt/aot/aot.h"
 
 /* ---- ctx access bases (recomputed per insn; 0x108 is 8 mod 16) ---- */
 
@@ -677,6 +678,41 @@ static inline void sse_guest_addr(i686_emit_ctx_t *e, const x86_insn_t *insn)
     a64_emit_add_uxtw_x(&e->buf, SSE_ADDR, A64_XG, 21U);
 }
 
+/* Only accesses via x23 touch guest memory. Emit one fault site per
+ * actual host load/store, even for multi-load conversion sequences. */
+enum sse_access {
+    SSE_LDR_W, SSE_LDR_S, SSE_LDR_D, SSE_LDR_Q,
+    SSE_STR_W, SSE_STR_S, SSE_STR_D, SSE_STR_Q
+};
+
+static inline void sse_guest_mem(i686_emit_ctx_t *e, const x86_insn_t *insn,
+                                 enum sse_access kind, unsigned reg, unsigned disp)
+{
+    a64_buf_t *b = &e->buf;
+    uint16_t pc = (uint16_t)(4u * b->count);
+    dbt_mem_site_t site = {
+        .seq_start_offset = pc,
+        .host_insn_offset = pc,
+        .cont_insn_offset = (uint16_t)(pc + 4u),
+        .guest_pc_delta = (uint16_t)(e->insn_pc - e->guest_eip),
+        .insn_word = insn->op,
+        .flags = kind >= SSE_STR_W ? I686_SITE_STORE : 0,
+        .val_or_dst_reg = (uint8_t)reg,
+        .addr_base_reg = insn->ea_base
+    };
+    switch (kind) {
+    case SSE_LDR_W: site.width = 4; a64_emit_ldr_imm_w(b, reg, SSE_ADDR, disp); break;
+    case SSE_STR_W: site.width = 4; a64_emit_str_imm_w(b, reg, SSE_ADDR, disp); break;
+    case SSE_LDR_S: site.width = 4; sse_ldr_s(b, reg, SSE_ADDR, 0); break;
+    case SSE_STR_S: site.width = 4; sse_str_s(b, reg, SSE_ADDR, 0); break;
+    case SSE_LDR_D: site.width = 8; sse_ldr_d(b, reg, SSE_ADDR, 0); break;
+    case SSE_STR_D: site.width = 8; sse_str_d(b, reg, SSE_ADDR, 0); break;
+    case SSE_LDR_Q: site.width = 16; sse_ldr_q(b, reg, SSE_ADDR, 0); break;
+    case SSE_STR_Q: site.width = 16; sse_str_q(b, reg, SSE_ADDR, 0); break;
+    }
+    (void)i686_aot_note_stack_site(&site);
+}
+
 /* 64-bit source into v1 (MMX reg or m64); upper 64 of v1 irrelevant. */
 static inline void sse_src_d_mmx(i686_emit_ctx_t *e, const x86_insn_t *insn)
 {
@@ -684,7 +720,7 @@ static inline void sse_src_d_mmx(i686_emit_ctx_t *e, const x86_insn_t *insn)
         sse_ldr_d(&e->buf, 1U, SSE_MMX_BASE, 2U * (insn->modrm_rm & 7U));
     } else {
         sse_guest_addr(e, insn);
-        sse_ldr_d(&e->buf, 1U, SSE_ADDR, 0U);
+        sse_guest_mem(e, insn, SSE_LDR_D, 1U, 0U);
     }
 }
 
