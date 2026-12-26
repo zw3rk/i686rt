@@ -81,10 +81,11 @@ static void g02_x87(i686_ctx_t *c, mock_t *m)
         PUT(c, pc, 0xde,0xda);
         run(c, m, pc, A32H_DEXIT_ILLEGAL);
         CHECK(c->eip == pc && x87_top(c) == 7);
-        PUT(c, pc, 0xde,0xd9);
+        PUT(c, pc, 0xde,0xd9,0x9b); /* FCOMPP raises IE, FWAIT delivers #MF */
         c->fctrl &= ~1u;
         run(c, m, pc, A32H_DEXIT_FAULT);
-        CHECK(m->trap.x86_trapno == 16 && c->eip == pc && x87_top(c) == 7);
+        CHECK(m->trap.x86_trapno == 16 && c->eip == pc + 2 && x87_top(c) == 7);
+        CHECK(c->fpu_ip == pc && (c->fstat & 0x80c1u) == 0x80c1u);
         i686_x87_reset(c);
         PUT(c, pc, 0xd9,0xe8,0xd9,0xee,0xf8,0xdb,0xc1,0xda,0xe9,0xcc);
         run(c, m, pc, A32H_DEXIT_BKPT);

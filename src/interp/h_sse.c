@@ -704,7 +704,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
             } else {
                 sse_ld(ctx, insn, &s, 4);
             }
-            r = sse_cvtt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s)));
+            r = sse_cvtt_f2i(ctx, (double)f32_from(cvti_f32_src(ctx, s)));
         } else {
             uint64_t s;
             if (insn->modrm_mod == 3U) {
@@ -714,7 +714,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
             } else {
                 sse_ld(ctx, insn, &s, 8);
             }
-            r = sse_cvtt_f2i(ctx, f64_from(sse_f64_src(ctx, s)));
+            r = sse_cvtt_f2i(ctx, f64_from(cvti_f64_src(ctx, s)));
         }
         /* N6: fault on newly raised unmasked bits before the dest commit. */
         if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
@@ -728,8 +728,8 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
         if (insn->pfx_66 != 0U) {
             uint8_t src[16];
             src128(ctx, insn, src);
-            out = (uint64_t)sse_cvtt_f2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 0)))) |
-                  ((uint64_t)sse_cvtt_f2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 1)))) << 32);
+            out = (uint64_t)sse_cvtt_f2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 0)))) |
+                  ((uint64_t)sse_cvtt_f2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 1)))) << 32);
         } else {
             uint8_t src[8];
             uint32_t s0, s1;
@@ -742,8 +742,8 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
             }
             memcpy(&s0, src, 4);
             memcpy(&s1, src + 4, 4);
-            out = (uint64_t)sse_cvtt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s0))) |
-                  ((uint64_t)sse_cvtt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s1))) << 32);
+            out = (uint64_t)sse_cvtt_f2i(ctx, (double)f32_from(cvti_f32_src(ctx, s0))) |
+                  ((uint64_t)sse_cvtt_f2i(ctx, (double)f32_from(cvti_f32_src(ctx, s1))) << 32);
         }
         /* N6: fault on newly raised unmasked bits before the dest commit. */
         if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
@@ -839,12 +839,12 @@ static int h_cvtdq2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (insn->pfx_66 != 0U) {
         for (i = 0U; i < 4U; i++) {
             uint32_t s = lane32(src, i);
-            set_lane32(dst, i, sse_cvt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s))));
+            set_lane32(dst, i, sse_cvt_f2i(ctx, (double)f32_from(cvti_f32_src(ctx, s))));
         }
     } else if (insn->pfx_rep == 1U) {
         for (i = 0U; i < 4U; i++) {
             uint32_t s = lane32(src, i);
-            set_lane32(dst, i, sse_cvtt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s))));
+            set_lane32(dst, i, sse_cvtt_f2i(ctx, (double)f32_from(cvti_f32_src(ctx, s))));
         }
     } else {
         for (i = 0U; i < 4U; i++) {

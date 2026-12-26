@@ -491,6 +491,10 @@ static int h_seg_int(i686_ctx_t *ctx, const x86_insn_t *insn)
             ctx->exit_dest = ctx->eip + insn->len;
             return I686_EXIT_SVC;
         }
+    } else if (vec == 3U && !ctx->v86) {
+        ctx->eip += insn->len;
+        ctx->exit_arg = 3U;
+        return I686_EXIT_TRAP;
     } else if (vec == 0x80U) {
         ctx->eip += (uint32_t)insn->len;
         ctx->exit_arg = 0x80U;

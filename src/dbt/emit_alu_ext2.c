@@ -16,7 +16,7 @@
 /* ---- SHL/SHR/SAR by CL (D2/D3 /4,/5,/7; eager) ------------------------ */
 
 /* Runtime-count twin of emit_shift_imm: cnt = CL & 31; a zero masked
- * count skips everything (no write, no flags).  Otherwise the flag
+ * count skips writeback and flags.  Otherwise the flag
  * rules are exactly h_shift.c's (logiczx + CF + OF-when-1, AF
  * cleared). */
 int xalu_shift_cl(i686_emit_ctx_t *e, const x86_insn_t *insn,
@@ -37,12 +37,12 @@ int xalu_shift_cl(i686_emit_ctx_t *e, const x86_insn_t *insn,
         return -1; /* LOCKed memory: the interpreter's atomic path */
     }
     xalu_sync_eflags(e);
-    /* wT2 = CL & 31; skip everything on a zero masked count. */
+    xalu_load_rm(e, insn, XALU_A, width);
+    /* wT2 = CL & 31; zero skips writeback and flags. */
     a64_emit_ubfm_w(b, XALU_T2, 1U, 0U, 7U);  /* CL */
     a64_emit_ubfm_w(b, XALU_T2, XALU_T2, 0U, 4U); /* & 31 */
     to_done = xalu_cbz_x_placeholder(b, 0, XALU_T2);
 
-    xalu_load_rm(e, insn, XALU_A, width);
     if (kind == XSHK_SHL) {
         a64_emit_shift_reg_w(b, XALU_RES, XALU_A, XALU_T2, A64_SHIFT_LSL);
         if (width != 32U) {

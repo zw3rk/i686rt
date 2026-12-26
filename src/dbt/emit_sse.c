@@ -348,9 +348,7 @@ static int sse_emit_pshuf(i686_emit_ctx_t *e, const x86_insn_t *insn)
         sse_ins_s_gpr(b, 2U, 0U, SSE_W8);
         sse_ins_s_gpr(b, 2U, 1U, SSE_W9);
         sse_tbl_8b(b, 0U, 1U, 2U);
-        sse_mmx_file(e);
-        sse_str_d(b, 0U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
-        sse_mmx_tags_valid(e);
+        sse_mmx_write(e, insn->modrm_reg & 7U, 0U);
         return 0;
     } else {
         /* PSHUFHW (F3): high half shuffled over source words 4..7;
@@ -880,7 +878,13 @@ int i686_emit_sse(i686_emit_ctx_t *e, const x86_insn_t *insn)
         a64_emit(&e->buf, insn->modrm_reg == 7U ? 0xD5033ABFU : 0xD5033BBFU);
         return 0;
     case I686_OP_EMMS: {
-        /* ftag = 0xFFFF (all empty); TOP untouched. */
+        /* A pending #MF takes priority over clearing the tags. */
+        a64_emit_ldrh_imm_w(&e->buf, SSE_W8, A64_XCTX, 0x18aU);
+        a64_emit_ubfm_w(&e->buf, SSE_W8, SSE_W8, 7U, 7U);
+        size_t ok = a64_emit_cbz_w_placeholder(&e->buf, false, SSE_W8);
+        i686_emit_exit(e, I686_EXIT_UNDEF, insn->len, e->insn_pc);
+        a64_patch_cbz_w(&e->buf, ok, e->buf.count);
+        e->block_open = true;
         a64_emit_movz_w(&e->buf, SSE_W8, 0xFFFFU, 0U);
         a64_emit_strh_imm_w(&e->buf, SSE_W8, A64_XCTX, 0x18CU);
         return 0;

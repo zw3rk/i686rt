@@ -147,7 +147,7 @@ static void em_atomic_site(i686_emit_ctx_t *e, const x86_insn_t *insn,
                      ((uint32_t)insn->pfx_lock << 16);
     site.sp_rollback_delta = 0;
     site.npc_mode = (uint8_t)I686_NPC_SEQUENTIAL;
-    site.width = (uint8_t)width;
+    site.width = (uint8_t)(width / 8U);
     site.flags = (uint8_t)I686_SITE_STORE;
     site.val_or_dst_reg = (uint8_t)SCR_SRC;
     site.addr_base_reg = (uint8_t)(insn->ea_base != AT_NONE

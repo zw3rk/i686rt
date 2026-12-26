@@ -415,7 +415,7 @@ test-vm-rollback: $(BUILD_DIR)/test_vm_rollback ## Check protection and data rol
 
 UNIT_FLAGS = $(CFLAGS) $(REQUIRED_CFLAGS) $(HOST_DEFS) $(G02_DEFS)
 .PHONY: test-r2-fp test-l1d
-$(BUILD_DIR)/test_r2_fp: tests/unit/test_r2_fp.c $(G02_RUNTIME) $(HDRS)
+$(BUILD_DIR)/test_r2_fp: tests/unit/test_r2_fp.c tests/unit/test_r5_isa.h $(G02_RUNTIME) $(HDRS)
 	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
 
 test-r2-fp: $(BUILD_DIR)/test_r2_fp ## Check x87 restore faults and SIMD results and exceptions

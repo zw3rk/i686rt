@@ -593,8 +593,8 @@ static int emit_shift_imm(i686_emit_ctx_t *e, const x86_insn_t *insn,
     }
     cnt &= 31U;                  /* i386 5-bit count mask */
     if (cnt == 0U) {
-        e->insn_count++;         /* full no-op: no write, no flags
-                                  * (previous flags_src proof stands) */
+        if (is_mem) emit_load_rm(e, insn, SCR_A, width);
+        e->insn_count++;         /* no write, no flag update */
         return 0;
     }
 

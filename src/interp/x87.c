@@ -7,7 +7,7 @@
  * Implements every function of the frozen src/interp/x87.h for BOTH
  * storage modes (fixed per process via ctx->x87_80):
  *  - default: ST(i) keeps an IEEE binary64 in the low 8 bytes of the
- *    physical slot; the upper bytes stay zero.
+ *    physical slot. MMX writes use raw extended storage (exponent ffff).
  *  - --x87-80: ST(i) keeps the exact 10-byte x87 extended encoding
  *    (8-byte mantissa with explicit integer bit, then sign+biased
  *    exponent, little-endian).
@@ -93,14 +93,11 @@ void x87_push(i686_ctx_t *ctx)
     x87_update_fstat(ctx);
 }
 
-/* R7-31: checked push (declared for handler TU's in
- * interp/h_x87_internal.h so frozen x87.h is untouched).  The
- * destination tag is validated before TOP moves: overflow sets
- * IE + SF with C1=1; unmasked records #MF and faults with state
- * unchanged; masked proceeds (circular stack). */
+/* Return zero only when the caller should supply the pushed value.
+ * Masked overflow pushes indefinite here. Unmasked overflow leaves TOP
+ * unchanged and sets ES for delivery at the next waiting instruction. */
 int x87_push_checked(i686_ctx_t *ctx)
 {
-    extern void i686_fault_sig_record(int sig);
     unsigned dest = (ctx->x87_top + 7U) & 7U;
 
     if (((ctx->ftag >> (dest * 2U)) & 3U) != 3U) {
@@ -108,11 +105,11 @@ int x87_push_checked(i686_ctx_t *ctx)
                                X87_SW_C1);
         if ((X87_SW_IE & ~(unsigned)ctx->fctrl & 0x3fU) != 0U) {
             ctx->fstat = (uint16_t)(ctx->fstat | X87_SW_ES | X87_SW_B);
-            ctx->exit_arg = 16U; /* #MF trapno */
-            i686_fault_sig_record(8); /* SIGFPE */
             return (int)I686_EXIT_FAULT;
         }
-        /* Masked: proceed (circular stack overwrites). */
+        x87_push(ctx);
+        x87_set_f64(ctx, 0, -NAN);
+        return -1; /* indefinite already installed */
     }
     ctx->x87_top = dest;
     x87_update_fstat(ctx);
@@ -150,11 +147,19 @@ static void set_tag(i686_ctx_t *ctx, unsigned phys, unsigned val)
     ctx->ftag = (uint16_t)((ctx->ftag & ~(3U << shift)) | (val << shift));
 }
 
+/* A raw MMX payload and negative extended NaN/Inf have the same
+ * exponent. Keep both in extended form until an x87 write replaces the
+ * slot. Binary64 stores clear the upper bytes, including this marker. */
+static bool raw_slot(const i686_ctx_t *ctx, unsigned p)
+{
+    return ctx->x87_80 || rd16(ctx->x87_st[p] + 8) == 0xffffU;
+}
+
 /* Pure value classification of a stored slot (0 valid, 1 zero, 2 special);
  * emptiness lives only in the tag word. */
 static unsigned classify(const i686_ctx_t *ctx, unsigned phys)
 {
-    if (ctx->x87_80) {
+    if (raw_slot(ctx, phys)) {
         uint16_t se = rd16(&ctx->x87_st[phys][8]);
         unsigned e = se & 0x7fffU;
         uint64_t m = rd64(&ctx->x87_st[phys][0]);
@@ -332,7 +337,7 @@ double x87_get_f64(const i686_ctx_t *ctx, unsigned i)
 {
     unsigned p = phys_of(ctx, i);
 
-    if (!ctx->x87_80) {
+    if (!raw_slot(ctx, p)) {
         uint64_t bits = rd64(&ctx->x87_st[p][0]);
         double d;
 
@@ -365,7 +370,7 @@ void x87_get_ext80(const i686_ctx_t *ctx, unsigned i, uint8_t out[10])
 {
     unsigned p = phys_of(ctx, i);
 
-    if (ctx->x87_80) {
+    if (raw_slot(ctx, p)) {
         memcpy(out, &ctx->x87_st[p][0], 10);
     } else {
         uint64_t bits = rd64(&ctx->x87_st[p][0]);
@@ -380,7 +385,7 @@ void x87_set_ext80(i686_ctx_t *ctx, unsigned i, const uint8_t in[10])
 {
     unsigned p = phys_of(ctx, i);
 
-    if (ctx->x87_80) {
+    if (ctx->x87_80 || rd16(in + 8) == 0xffffU) {
         memcpy(&ctx->x87_st[p][0], in, 10);
     } else {
         uint64_t bits;
@@ -403,6 +408,7 @@ uint64_t mmx_get(const i686_ctx_t *ctx, unsigned reg)
 void mmx_set(i686_ctx_t *ctx, unsigned reg, uint64_t v)
 {
     wr64(&ctx->x87_st[reg & 7U][0], v);
+    wr16(&ctx->x87_st[reg & 7U][8], 0xffffU);
 }
 
 /* --- integer push/pop --------------------------------------------------- */
@@ -603,7 +609,7 @@ int64_t x87_get_int_exc(const i686_ctx_t *ctx, unsigned i, unsigned rc,
 {
     unsigned p = phys_of(ctx, i);
 
-    if (ctx->x87_80) {
+    if (raw_slot(ctx, p)) {
         return ext80_to_i64(&ctx->x87_st[p][0], rc, exc);
     }
     {

@@ -349,7 +349,8 @@ int xalu_rolror(i686_emit_ctx_t *e, const x86_insn_t *insn, int is_ror,
     int have_done = 0;
 
     if (count_is_reg == 0 && (count & 31U) == 0U) {
-        e->insn_count++; /* full no-op: no write, no flags */
+        if (is_mem) xalu_load_rm(e, insn, XALU_A, width);
+        e->insn_count++; /* no write, no flags */
         return 0;
     }
     if (is_mem != 0 && insn->pfx_lock != 0U) {
@@ -360,15 +361,15 @@ int xalu_rolror(i686_emit_ctx_t *e, const x86_insn_t *insn, int is_ror,
     if (e->skip_lazy == 0U) {
         xalu_sync_eflags(e);
     }
+    xalu_load_rm(e, insn, XALU_A, width);
     if (count_is_reg != 0) {
-        /* wT2 = CL & 31; a zero masked count skips everything. */
+        /* A zero masked count skips the write and flags only. */
         a64_emit_ubfm_w(b, XALU_T2, 1U, 0U, 7U); /* CL */
         a64_emit_ubfm_w(b, XALU_T2, XALU_T2, 0U, 4U); /* & 31 */
         /* The masked count is < 32, so the X-form cbz tests it exactly. */
         to_done = xalu_cbz_x_placeholder(b, 0, XALU_T2);
         have_done = 1;
     }
-    xalu_load_rm(e, insn, XALU_A, width);
     if (width == 32U) {
         if (count_is_reg != 0) {
             /* ROL by n = ROR by (32-n) & 31. */

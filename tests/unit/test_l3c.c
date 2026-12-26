@@ -220,6 +220,8 @@ static void t_run_case(const t_case_t *c)
                 a.exit_reason, b.exit_reason);
     }
     CHECK(a.eip == b.eip);
+    if (c->blen >= 2 && c->bytes[0] == 0xcd && c->bytes[1] == 3)
+        CHECK(a.exit_reason == I686_EXIT_TRAP && a.exit_arg == 3 && a.eip == c->slot + 2);
     if (c->setup == t_setup_cmps_eq) {
         /* JZ takes the trap path. INT3 reports EIP past the breakpoint. */
         CHECK(a.eip == c->slot + 5U && a.exit_reason == I686_EXIT_TRAP);
@@ -346,6 +348,7 @@ int main(void)
     static const uint8_t b_int80[] = {0xCD, 0x80, 0xF4};
     static const uint8_t b_sysenter[] = {0x0F, 0x34, 0xF4};
     static const uint8_t b_int3[] = {0xCC, 0xF4};
+    static const uint8_t b_int_03[] = {0xCD, 0x03, 0xF4};
     static const uint8_t b_int_other[] = {0xCD, 0x21, 0xF4};
     static const uint8_t b_ud2[] = {0x0F, 0x0B, 0xF4};
     static const uint8_t b_hlt[] = {0xF4};
@@ -438,6 +441,8 @@ int main(void)
             {"sysenter_getpid", 0U, b_sysenter, sizeof(b_sysenter), 2U,
              {20U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 0},
             {"int3", 0U, b_int3, sizeof(b_int3), 2U,
+             {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 0},
+            {"int_03", 0U, b_int_03, sizeof(b_int_03), 2U,
              {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 0},
             {"int_non80", 0U, b_int_other, sizeof(b_int_other), 2U,
              {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 0},

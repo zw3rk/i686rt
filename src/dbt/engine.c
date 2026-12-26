@@ -361,7 +361,10 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
                 if ((s.flags & I686_SITE_PRE_COMMITTED_SP) != 0U) {
                     esp = (uint32_t)((int64_t)(int32_t)esp +
                                      (int64_t)s.sp_rollback_delta);
-                } else {
+                } else if (s.insn_word == I686_OP_POP_Gv ||
+                           s.insn_word == I686_OP_RET || s.insn_word == I686_OP_RET_Iw) {
+                    /* Only stack pops advance ESP. Other loads, including
+                     * indirect call targets, have a width but no SP effect. */
                     esp += (uint32_t)s.width;
                 }
             }

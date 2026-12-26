@@ -37,8 +37,8 @@
  * conversions before committing the MMX destination. SSE guest memory
  * loads/stores emit dmb ishld / dmb ish barriers in TSO mode.
  * MMX register accesses set the x87 tag word to valid (0x0000) and EMMS
- * sets it empty (0xFFFF); fstat.TOP and the x87_st payload otherwise
- * stay untouched.
+ * sets it empty (0xFFFF) after checking ES. MMX destination writes
+ * also set the physical slot's sign and exponent to 0xFFFF.
  */
 
 #ifndef I686RT_DBT_EMIT_SSE_SHARED_H
@@ -722,6 +722,15 @@ static inline void sse_src_d_mmx(i686_emit_ctx_t *e, const x86_insn_t *insn)
 static inline void sse_mmx_tags_valid(i686_emit_ctx_t *e)
 {
     a64_emit_strh_imm_w(&e->buf, 31U, A64_XCTX, 0x18CU);
+}
+
+static inline void sse_mmx_write(i686_emit_ctx_t *e, unsigned reg, unsigned v)
+{
+    sse_mmx_file(e);
+    sse_str_d(&e->buf, v, SSE_MMX_BASE, 2U * reg);
+    a64_emit_movz_w(&e->buf, SSE_W8, 0xffffU, 0U);
+    a64_emit_strh_imm_w(&e->buf, SSE_W8, SSE_MMX_BASE, 16U * reg + 8U);
+    sse_mmx_tags_valid(e);
 }
 
 /* ---- Lane P13-6 write-through XMM register cache ----------------------

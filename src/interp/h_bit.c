@@ -78,7 +78,7 @@ static int bt_common(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mode,
         }
     } else {
         /* Memory destination: byte-granular RMW at EA + byte offset. */
-        uint32_t ea = x86_ea_compute(ctx, insn);
+        x86_insn_t adjusted = *insn;
         unsigned index;
         uint32_t byte_off;
         uint8_t *p;
@@ -93,16 +93,19 @@ static int bt_common(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mode,
                                   : (int32_t)raw_index;
 
             if (width == 16U) {
-                ea += (uint32_t)((bit_ofs >> 4) * 2);
+                adjusted.ea_disp += (uint32_t)((bit_ofs >> 4) * 2);
                 index = (unsigned)(bit_ofs & 15);
             } else {
-                ea += (uint32_t)((bit_ofs >> 5) * 4);
+                adjusted.ea_disp += (uint32_t)((bit_ofs >> 5) * 4);
                 index = (unsigned)(bit_ofs & 31);
             }
         } else {
             /* Immediate index: modulo the operand width. */
             index = (unsigned)(raw_index & (width - 1U));
         }
+        /* Fold the unit displacement into the EA before address-size
+         * truncation and the addition of the segment base. */
+        uint32_t ea = x86_ea_compute(ctx, &adjusted);
         byte_off = (uint32_t)(index >> 3); /* 0..width/8-1 */
         /* R7-9: bit-test RMW honors segment limits with access kind. */
         i686_seg_check_data(ctx, x86_ea_seg(insn), ea + byte_off, 1u,

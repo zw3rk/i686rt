@@ -468,6 +468,17 @@ static void diag(const char *what, const i686_ctx_t *ctx, uint16_t op)
     }
 }
 
+/* Preserve the architectural distinction between #UD and #GP(0). */
+static int decode_fault(i686_ctx_t *ctx, int rc)
+{
+    bool gp = rc == X86_DECODE_TOO_LONG;
+    ctx->exit_reason = gp ? I686_EXIT_FAULT : I686_EXIT_UNDEF;
+    ctx->exit_arg = gp ? 13u : 0u;
+    ctx->exit_dest = ctx->fault_addr = 0;
+    if (gp) i686_fault_sig_record(11);
+    return (int)ctx->exit_reason;
+}
+
 /* DBT fallback hook: execute exactly ONE guest insn via the interpreter
  * handlers (D2). Returns 0 on success, or the terminal exit reason. */
 static int interp_step(i686_ctx_t *ctx)
@@ -478,13 +489,10 @@ static int interp_step(i686_ctx_t *ctx)
 
     i686_clone_vm_sync(ctx);
     i686_vm32_exec_enter(ctx);
-    if (x86_decode(ctx, ctx->eip, &insn) != 0) {
+    int drc = x86_decode(ctx, ctx->eip, &insn);
+    if (drc != 0) {
         i686_vm32_exec_leave();
-        ctx->exit_reason = I686_EXIT_UNDEF;
-        ctx->exit_arg = 0;
-        if (ctx->bridge) return I686_EXIT_UNDEF;
-        diag("undecodable instruction", ctx, 0);
-        return I686_EXIT_UNDEF;
+        return decode_fault(ctx, drc);
     }
     if (insn.pfx_lock != 0U && !x86_lock_legal(&insn)) {
         i686_vm32_exec_leave();
@@ -669,20 +677,14 @@ run_loop:
         s_saved_lazy_width = ctx->lazy_width;
         i686_clone_vm_sync(ctx);
         i686_vm32_exec_enter(ctx);
-        if (x86_decode(ctx, ctx->eip, &insn) != 0) {
+        int drc = x86_decode(ctx, ctx->eip, &insn);
+        if (drc != 0) {
+            extern int i686_deliver_sync(i686_ctx_t *, int reason);
             i686_vm32_exec_leave();
-            ctx->exit_reason = I686_EXIT_UNDEF;
-            ctx->exit_arg = 0;
-            /* R7-22: undecodable bytes are #UD (a fault: eip still
-             * addresses them) — deliver SIGILL before diagnosing. */
-            {
-                extern int i686_deliver_sync(i686_ctx_t *, int reason);
-                if (i686_deliver_sync(ctx, (int)I686_EXIT_UNDEF) == 0) {
-                    continue;
-                }
-            }
+            int reason = decode_fault(ctx, drc);
+            if (i686_deliver_sync(ctx, reason) == 0) continue;
             diag("undecodable instruction", ctx, 0);
-            return I686_EXIT_UNDEF;
+            return reason;
         }
         if (insn.pfx_lock != 0U && !x86_lock_legal(&insn)) {
             i686_vm32_exec_leave();

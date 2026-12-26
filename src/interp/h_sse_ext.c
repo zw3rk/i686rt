@@ -241,8 +241,8 @@ static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
             sse_ld(ctx, insn, src, insn->pfx_rep == 1U ? 4U : 8U);
         }
         v = (insn->pfx_rep == 1U)
-                ? (double)f32_from(sse_f32_src(ctx, lane32(src, 0)))
-                : f64_from(sse_f64_src(ctx, lane64(src, 0)));
+                ? (double)f32_from(cvti_f32_src(ctx, lane32(src, 0)))
+                : f64_from(cvti_f64_src(ctx, lane64(src, 0)));
         {
             int32_t r = d2i(ctx, v, 0);
 
@@ -266,11 +266,11 @@ static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
             sse_ld(ctx, insn, src, 8U);
         }
         if (insn->pfx_66 != 0U) {
-            r0 = (uint32_t)d2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 0))), 0);
-            r1 = (uint32_t)d2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 1))), 0);
+            r0 = (uint32_t)d2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 0))), 0);
+            r1 = (uint32_t)d2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 1))), 0);
         } else {
-            r0 = (uint32_t)d2i(ctx, (double)f32_from(sse_f32_src(ctx, lane32(src, 0))), 0);
-            r1 = (uint32_t)d2i(ctx, (double)f32_from(sse_f32_src(ctx, lane32(src, 1))), 0);
+            r0 = (uint32_t)d2i(ctx, (double)f32_from(cvti_f32_src(ctx, lane32(src, 0))), 0);
+            r1 = (uint32_t)d2i(ctx, (double)f32_from(cvti_f32_src(ctx, lane32(src, 1))), 0);
         }
         if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
@@ -306,8 +306,8 @@ static int h_cvte6(i686_ctx_t *ctx, const x86_insn_t *insn)
         int trunc = (insn->pfx_rep == 0U);
 
         src128(ctx, insn, src);
-        set_lane32(dst, 0, (uint32_t)d2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 0))), trunc));
-        set_lane32(dst, 1, (uint32_t)d2i(ctx, f64_from(sse_f64_src(ctx, lane64(src, 1))), trunc));
+        set_lane32(dst, 0, (uint32_t)d2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 0))), trunc));
+        set_lane32(dst, 1, (uint32_t)d2i(ctx, f64_from(cvti_f64_src(ctx, lane64(src, 1))), trunc));
     } else {
         return I686_EXIT_UNDEF;
     }

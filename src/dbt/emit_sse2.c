@@ -307,9 +307,7 @@ static int sse_emit_cvttpi(i686_emit_ctx_t *e, const x86_insn_t *insn)
         sse_fcvtzs_2s(b, 2U, 1U);
     }
     finish_conversion(e, insn);
-    sse_mmx_file(e);
-    sse_str_d(b, 2U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
-    sse_mmx_tags_valid(e);
+    sse_mmx_write(e, insn->modrm_reg & 7U, 2U);
     return 0;
 }
 
@@ -501,9 +499,7 @@ static int sse_emit_movq2dq(i686_emit_ctx_t *e, const x86_insn_t *insn)
             return -1; /* memory form is x86 #UD */
         }
         sse_q_ldr(e, 1U, insn->modrm_rm & 7U);
-        sse_mmx_file(e);
-        sse_str_d(b, 1U, SSE_MMX_BASE, 2U * (insn->modrm_reg & 7U));
-        sse_mmx_tags_valid(e);
+        sse_mmx_write(e, insn->modrm_reg & 7U, 1U);
         return 0;
     }
     if (insn->pfx_rep == 1U) { /* F3 MOVQ2DQ xmm, mm */

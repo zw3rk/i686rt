@@ -14,9 +14,12 @@ int i686_x87_exec(i686_ctx_t *ctx, const x86_insn_t *insn, i686_interp_fn fn)
 {
     uint32_t ip = ctx->eip;
     int r = fn(ctx, insn);
-    if (r != I686_INTERP_CONTINUE &&
-        !(r == I686_EXIT_FAULT && ctx->exit_arg == 16U)) return r;
     if (i686_x87_is_nowait(insn)) return r;
+    /* The pending check ran before dispatch. A newly raised ES means
+     * the handler suppressed writeback/pop. Retire it and save its FIP
+     * now, so FNCLEX can clear the exception before the next wait. */
+    if (r == I686_EXIT_FAULT && (ctx->fstat & SW_ES)) r = done(ctx, insn);
+    if (r != I686_INTERP_CONTINUE) return r;
     if (insn->modrm_mod != 3U) {
         if (insn->op == I686_OP_FLDENV || insn->op == I686_OP_FLDCW ||
             insn->op == I686_OP_FUCOM /* DD /4 FRSTOR */) return r;
@@ -59,14 +62,13 @@ static int h_fld_m32(i686_ctx_t *ctx, const x86_insn_t *insn)
                 x87_get_ext80(ctx, insn->modrm_rm, b);
             }
         }
-        if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
-            return I686_EXIT_FAULT;
-        }
+        int push = x87_push_checked(ctx);
+        if (push) return push < 0 ? done(ctx, insn) : push;
         if (!ctx->x87_80) {
-            x87_set_f64(ctx, 0, (vs == X87_SRC_EMPTY) ? (double)NAN : v64);
+            x87_set_f64(ctx, 0, (vs == X87_SRC_EMPTY) ? -(double)NAN : v64);
         } else {
             if (vs == X87_SRC_EMPTY) {
-                x87_80_nan(b, false, false);
+                x87_80_nan(b, false, true);
             }
             x87_set_ext80(ctx, 0, b);
         }
@@ -163,7 +165,7 @@ static int h_fldenv(i686_ctx_t *ctx, const x86_insn_t *insn)
             int fr = i686_x87_op_ftst(ctx);
 
             if (fr != I686_INTERP_CONTINUE) {
-                return fr; /* R7-30: unmasked #MF, EIP stays */
+                return fr; /* writeback suppressed */
             }
             break;
         }
@@ -236,15 +238,6 @@ static int h_fnstenv(i686_ctx_t *ctx, const x86_insn_t *insn)
             x87_update_fstat(ctx);
             break;
         }
-        /* R7-30: a fixed-form op that raised unmasked returns #MF
-         * here (its store/push was inhibited inside the op). */
-        if ((ctx->fstat & 0x80U) != 0U) {
-            extern void i686_fault_sig_record(int sig);
-
-            ctx->exit_arg = 16U; /* #MF trapno */
-            i686_fault_sig_record(8); /* SIGFPE */
-            return I686_EXIT_FAULT;
-        }
         return done(ctx, insn);
     }
     i686_x87_op_fnstenv(ctx, x87_ea_checked(ctx, insn,
@@ -283,15 +276,6 @@ static int h_fnstcw(i686_ctx_t *ctx, const x86_insn_t *insn)
         default:
             i686_x87_op_fsin(ctx, 1);
             break;
-        }
-        /* R7-30: a fixed-form op that raised unmasked returns #MF
-         * here (its store/push was inhibited inside the op). */
-        if ((ctx->fstat & 0x80U) != 0U) {
-            extern void i686_fault_sig_record(int sig);
-
-            ctx->exit_arg = 16U; /* #MF trapno */
-            i686_fault_sig_record(8); /* SIGFPE */
-            return I686_EXIT_FAULT;
         }
         return done(ctx, insn);
     }
@@ -556,7 +540,7 @@ void i686_interp_x87_init(void)
     fp_reg(I686_OP_FNSTSW_m16, h_fnstsw_m16);
     fp_reg(I686_OP_FNSAVE, h_fnsave); /* DD /6; /4 mem = FRSTOR */
     /* 0F map */
-    i686_interp_register(I686_OP_EMMS, h_emms);
+    fp_reg(I686_OP_EMMS, h_emms);
     fp_reg(I686_OP_FXSAVE, h_fxsave);
     fp_reg(I686_OP_FXRSTOR, h_fxrstor);
 }

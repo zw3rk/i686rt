@@ -92,9 +92,9 @@ static void x87_status(i686_ctx_t *c)
         }
         c->fctrl = cw;
         c->fstat = 0x0100;
-        CHECK(STEP(c, 0xdd, pop ? 0xe9 : 0xe1) == I686_EXIT_FAULT &&
-              c->exit_arg == 16 && c->eip == CODE && c->x87_top == 0);
-        CHECK((c->fstat & 0x4701) == 0x0101);
+        CHECK(!STEP(c, 0xdd, pop ? 0xe9 : 0xe1) && c->eip == CODE + 2 && !c->x87_top);
+        CHECK((c->fstat & 0xc781) == 0x8181);
+        CHECK(STEP(c, 0x9b) == I686_EXIT_FAULT && c->exit_arg == 16 && c->eip == CODE);
     }
 }
 
@@ -214,7 +214,8 @@ static void x87_edges(i686_ctx_t *c)
         }
         i686_x87_reset(c);
         c->fctrl &= ~1u;
-        CHECK(STEP(c, 0xd9,0xc8) == I686_EXIT_FAULT && c->exit_arg == 16);
+        CHECK(!STEP(c, 0xd9,0xc8) && c->eip == CODE + 2 && (c->fstat & 0x80c1) == 0x80c1);
+        CHECK(STEP(c, 0x9b) == I686_EXIT_FAULT && c->exit_arg == 16);
         i686_x87_reset(c);
         x87_push(c);
         x87_set_f64(c, 0, 2.5);
@@ -257,8 +258,9 @@ static void memory_denormals(i686_ctx_t *c)
                 if (masked) {
                     CHECK(!rc && c->x87_top == (kind == 0 ? 7u : kind - 1));
                 } else {
-                    CHECK(rc == I686_EXIT_FAULT && c->exit_arg == 16 && c->eip == CODE &&
+                    CHECK(!rc && c->eip == CODE + 2 && (c->fstat & 0x8082) == 0x8082 &&
                           c->x87_top == 0 && x87_get_f64(c, 0) == 1.);
+                    CHECK(STEP(c, 0x9b) == I686_EXIT_FAULT && c->exit_arg == 16 && c->eip == CODE);
                 }
             }
         }
@@ -344,7 +346,7 @@ static void physical_mmx(i686_ctx_t *c)
     for (unsigned native = 0; native < 2; ++native) {
         i686_x87_reset(c);
         x87_set_top(c, 3);
-        mmx_set(c, 0, 0);
+        x87_set_f64(c, 5, 0.); /* clear the physical MM0 exponent */
         mmx_set(c, 1, UINT64_C(0x123456789abcdef0));
         mmx_set(c, 3, 42);
         mmx_set(c, 4, 17);
@@ -361,6 +363,7 @@ static void physical_mmx(i686_ctx_t *c)
 #endif
         }
         CHECK(mmx_get(c, 0) == UINT64_C(0xdef09abc56781234));
+        CHECK(c->x87_st[0][8] == 0xff && c->x87_st[0][9] == 0xff);
         CHECK(mmx_get(c, 3) == 42 && !c->ftag);
     }
     i686_x87_reset(c);
@@ -525,9 +528,12 @@ static void rounding(i686_ctx_t *c)
         c->x87_80 = true;
         static const struct { uint8_t op; uint16_t exp; uint64_t floor; } constants[] = {
             {0xe9, 0x4000, UINT64_C(0xd49a784bcd1b8afe)},
-            {0xec, 0x3ffd, UINT64_C(0x9a209a84fbcff798)}
+            {0xec, 0x3ffd, UINT64_C(0x9a209a84fbcff798)},
+            {0xea, 0x3fff, UINT64_C(0xb8aa3b295c17f0bb)},
+            {0xeb, 0x4000, UINT64_C(0xc90fdaa22168c234)},
+            {0xed, 0x3ffe, UINT64_C(0xb17217f7d1cf79ab)}
         };
-        for (unsigned i = 0; i < 2; i++) {
+        for (unsigned i = 0; i < sizeof constants / sizeof constants[0]; i++) {
             i686_x87_reset(c);
             c->fctrl |= rc << 10;
             CHECK(!STEP(c, 0xd9,constants[i].op));
@@ -620,7 +626,29 @@ static void precise_exits(i686_ctx_t *c)
         c->eip = CODE + 0x2000 - i;
         CHECK(i686_dbt_run(c) == I686_EXIT_UNDEF && c->eip == CODE + 0x2000 - i);
     }
+    static const uint8_t edges[][5] = {
+        {0xc1,0x26,0x00,0xcd,0x63}, {0xd3,0x26,0xcd,0x63}, {0x0f,0x77,0xcd,0x63}
+    };
+    /* Populate all code before DBT applies its write protection. */
+    for (unsigned i = 0; i < 3; ++i)
+        memcpy(i686_guest_ptr(c, CODE + 0x8800 + 64 * i), edges[i], sizeof edges[i]);
     shift_faults(c);
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t pc = CODE + 0x8800 + 64 * i;
+        c->eip = pc;
+        c->gpr[I686_REG_ECX] = 32;
+        c->gpr[I686_REG_ESI] = END;
+        c->fstat = 0x8081;
+        c->ftag = 0;
+        int r = i686_dbt_run(c);
+        if (i == 2) {
+            /* The bridge executes one guest instruction on a D2 exit. */
+            CHECK(r == I686_EXIT_UNDEF && c->eip == pc && !c->ftag);
+            r = i686_interp_step(c);
+            CHECK(c->exit_arg == 16);
+        }
+        CHECK(r == I686_EXIT_FAULT && c->eip == pc && !c->ftag);
+    }
     i686_bridge_close(c);
 }
 
@@ -666,6 +694,8 @@ static void simd_controls(i686_ctx_t *c)
 }
 #endif
 
+#include "test_r5_isa.h"
+
 int main(void)
 {
     static i686_ctx_t c;
@@ -680,11 +710,16 @@ int main(void)
           !i686_seg_load(&c, I686_SEG_ES, 0x2b));
     for (unsigned i = 0; i < 2; i++) {
         c.x87_80 = i != 0;
+        fpu_edges(&c);
         memory_denormals(&c);
         restore(&c);
         x87_status(&c);
         env_pending(&c);
     }
+    isa_edges(&c);
+#ifndef I686RT_NO_DBT
+    site_widths(&c);
+#endif
     segment_faults(&c);
     narrow_boundaries();
     x87_edges(&c);

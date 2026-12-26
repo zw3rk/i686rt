@@ -325,7 +325,12 @@ static int h_punpck(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned esize,
                     int high)
 {
     uint8_t d[16], s[16], out[16];
-    int xmm = int_vec_src(ctx, insn, s, insn->pfx_66 != 0U);
+    int xmm = insn->pfx_66 != 0U;
+    if (!xmm && esize == 8U) return I686_EXIT_UNDEF;
+    if (!xmm && !high && insn->modrm_mod != 3U)
+        sse_ld(ctx, insn, s, 4); /* MMX low unpack reads only m32 */
+    else
+        int_vec_src(ctx, insn, s, xmm);
     unsigned per = xmm ? 16U : 8U;
     unsigned n = per / esize;
     unsigned take = n / 2U;

@@ -58,10 +58,8 @@ static inline int undef_form(i686_ctx_t *ctx, const x86_insn_t *insn)
     return I686_EXIT_UNDEF;
 }
 
-/* R7-31: checked push (x87.c): the destination tag is validated
- * before TOP moves.  Overflow sets IE + SF with C1=1; unmasked
- * records #MF and returns FAULT with state unchanged; masked
- * proceeds (circular stack). */
+/* Checked pushes return zero if the caller should write the result,
+ * negative if masked overflow installed indefinite, or FAULT for ES. */
 int x87_push_checked(i686_ctx_t *ctx);
 
 /* R7-31: stack-operand validation.  Checks ST(i) BEFORE the op
@@ -71,7 +69,6 @@ int x87_push_checked(i686_ctx_t *ctx);
  * indefinite operand (quiet NaN / x87_80_nan image) and runs on. */
 static inline int x87_val_src(i686_ctx_t *ctx, unsigned i)
 {
-    extern void i686_fault_sig_record(int sig);
     unsigned p = ((unsigned)ctx->x87_top + i) & 7U;
 
     if ((((unsigned)ctx->ftag >> (p * 2U)) & 3U) != 3U) {
@@ -80,8 +77,6 @@ static inline int x87_val_src(i686_ctx_t *ctx, unsigned i)
     ctx->fstat = (uint16_t)((ctx->fstat | SW_IE | SW_SF) & ~SW_C1);
     if ((SW_IE & ~(unsigned)ctx->fctrl & 0x3fU) != 0U) {
         ctx->fstat = (uint16_t)(ctx->fstat | SW_ES | SW_B);
-        ctx->exit_arg = 16U; /* #MF trapno */
-        i686_fault_sig_record(8); /* SIGFPE */
         return I686_EXIT_FAULT;
     }
     return X87_SRC_EMPTY;
@@ -97,11 +92,12 @@ static inline void x87_stage_indef(i686_ctx_t *ctx, unsigned i)
     unsigned p = ((unsigned)ctx->x87_top + i) & 7U;
 
     if (!ctx->x87_80) {
-        double q = (double)NAN;
+        double q = -(double)NAN;
 
         memcpy(&ctx->x87_st[p][0], &q, 8);
+        memset(&ctx->x87_st[p][8], 0, 8);
     } else {
-        x87_80_nan(&ctx->x87_st[p][0], false, false);
+        x87_80_nan(&ctx->x87_st[p][0], false, true);
     }
 }
 
@@ -121,20 +117,11 @@ static inline int x87_src(i686_ctx_t *ctx, unsigned i)
     return v;
 }
 
-/* R7-31: post-helper check for void push paths (FILD): entry ES
- * is guaranteed clear by the dispatch checks, so a set ES means
- * the push just raised unmasked overflow (store inhibited
- * inside).  Returns FAULT with EIP at the instruction. */
+/* Internal FAULT stops writeback. i686_x87_exec retires the operation
+ * with ES pending, leaving #MF to the next waiting instruction. */
 static inline int x87_es_fault(i686_ctx_t *ctx)
 {
-    extern void i686_fault_sig_record(int sig);
-
-    if ((ctx->fstat & SW_ES) == 0U) {
-        return I686_INTERP_CONTINUE;
-    }
-    ctx->exit_arg = 16U; /* #MF trapno */
-    i686_fault_sig_record(8); /* SIGFPE */
-    return I686_EXIT_FAULT;
+    return (ctx->fstat & SW_ES) ? I686_EXIT_FAULT : I686_INTERP_CONTINUE;
 }
 
 /* R7-30: FP-op marking for the interpreter's pending-#MF check
@@ -153,25 +140,12 @@ static inline void fp_reg(uint16_t op, i686_interp_fn fn)
     i686_interp_mark_fp(op);
 }
 
-/* R7-30: raise-and-check.  Sets exc, then faults #MF (SIGFPE)
- * when an unmasked exception is pending — which the dispatch checks
- * (interp.c) keep clear at FP entry, so a set ES means this op just
- * raised one.  The caller places this BEFORE its store/pop and
- * returns the fault with EIP at the instruction (stores/pops
- * inhibited); masked status continues to done().  With exc == 0 it
- * is a pure post-computation check for value helpers (d_*) that set
- * status internally. */
+/* Check before every result store or pop. Passing zero also handles
+ * arithmetic helpers which already updated the sticky status. */
 static inline int x87_exc_raise(i686_ctx_t *ctx, unsigned exc)
 {
-    extern void i686_fault_sig_record(int sig);
-
     x87_set_exc(ctx, exc);
-    if ((ctx->fstat & 0x80U) != 0U) {
-        ctx->exit_arg = 16U; /* #MF trapno */
-        i686_fault_sig_record(8); /* SIGFPE */
-        return I686_EXIT_FAULT;
-    }
-    return I686_INTERP_CONTINUE;
+    return x87_es_fault(ctx);
 }
 
 /* ------------------------------------------------------------------ */
@@ -486,11 +460,11 @@ static inline unsigned x80calc(i686_ctx_t *ctx, unsigned kind, uint8_t out[10],
 /* Loads / stores                                                      */
 /* ------------------------------------------------------------------ */
 
-/* R7-31: checked pushes (overflow validated before TOP moves;
- * the caller returns the fault with EIP at the instruction). */
+/* A checked push handles overflow before installing the new value.
+ * Return ES only for unmasked overflow. */
 static inline int push_f64(i686_ctx_t *ctx, double d)
 {
-    if (x87_push_checked(ctx)) return I686_EXIT_FAULT;
+    if (x87_push_checked(ctx)) return x87_es_fault(ctx);
     x87_set_f64(ctx, 0, d);
     return I686_INTERP_CONTINUE;
 }
@@ -503,8 +477,8 @@ static inline int push_real(i686_ctx_t *ctx, uint32_t va, unsigned bytes)
         return push_f64(ctx, d);
     }
     uint8_t b[10];
-    if (load_real(ctx, va, bytes, NULL, b) || x87_push_checked(ctx))
-        return I686_EXIT_FAULT;
+    if (load_real(ctx, va, bytes, NULL, b)) return I686_EXIT_FAULT;
+    if (x87_push_checked(ctx)) return x87_es_fault(ctx);
     x87_set_ext80(ctx, 0, b);
     return I686_INTERP_CONTINUE;
 }

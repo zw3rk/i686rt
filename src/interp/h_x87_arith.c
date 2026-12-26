@@ -478,9 +478,8 @@ static int h_fld_m80(i686_ctx_t *ctx, const x86_insn_t *insn)
             b[i] = (uint8_t)mem_rd(ctx, va + i, 1);
         }
         /* R7-31: overflow faults with TOP unchanged. */
-        if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
-            return I686_EXIT_FAULT;
-        }
+        int push = x87_push_checked(ctx);
+        if (push) return push < 0 ? done(ctx, insn) : push;
         x87_set_ext80(ctx, 0, b);
     }
     return done(ctx, insn);

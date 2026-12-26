@@ -7,12 +7,9 @@
  *
  * CMC/CLC/STC/CLI/STI/CLD/STD/SAHF/LAHF/PUSHF/POPF per docs/lanes/phase-1.md.
  * Every handler first makes ctx->eflags authoritative via i686_flags_read
- * (SPEC D6) and leaves lazy_op = I686_FOP_NONE behind.  Stack accesses are
- * flat-model: guest memory at gpr[ESP] inside the window.  v1 POPF policy:
- * accept the settable architectural bits CF..ID as popped, keep the old
- * IOPL, and ignore VM/RF (signals revisit this in Phase 4); 16-bit POPF
- * only touches the low word.  CLI/STI simply write IF (no IOPL checks in
- * the interpreter's user-mode v1).
+ * (SPEC D6) and leaves lazy_op = I686_FOP_NONE behind.
+ * Protected-mode POPF preserves VIF, VIP and IOPL. At CPL3, IF is
+ * writable only with IOPL=3. 16-bit POPF only touches the low word.
  */
 
 #include <stdbool.h>
@@ -21,12 +18,11 @@
 #include "flags.h"
 #include "interp.h"
 
-/* Bits POPF may set from the popped value: architectural CF..ID minus
- * IOPL (kept from the old flags), RF and VM (ignored in v1). */
+/* Unconditionally writable bits at CPL3, before operand-size masking. */
 #define FLAGOPS_POPF_SETTABLE                                                \
     (I686_EF_CF | I686_EF_PF | I686_EF_AF | I686_EF_ZF | I686_EF_SF |        \
-     I686_EF_TF | I686_EF_IF | I686_EF_DF | I686_EF_OF | I686_EF_NT |        \
-     I686_EF_AC | I686_EF_VIF | I686_EF_VIP | I686_EF_ID)
+     I686_EF_TF | I686_EF_DF | I686_EF_OF | I686_EF_NT |                     \
+     I686_EF_AC | I686_EF_ID)
 
 /* SAHF/LAHF move exactly the 8080 subset; its bit positions coincide with
  * the EFLAGS positions, so masking AH directly is exact. */
@@ -184,6 +180,7 @@ static int h_POPF(i686_ctx_t *ctx, const x86_insn_t *insn)
     uint32_t settable =
         FLAGOPS_POPF_SETTABLE & (width == 16U ? 0xFFFFU : 0xFFFFFFFFU);
     uint32_t old = i686_flags_read(ctx); /* preserved bits come from here */
+    if ((old & I686_EF_IOPL) == I686_EF_IOPL) settable |= I686_EF_IF;
     ctx->eflags = (old & ~settable) | (popped & settable);
     ctx->lazy_op = I686_FOP_NONE; /* eflags is authoritative again */
     return step(ctx, insn);

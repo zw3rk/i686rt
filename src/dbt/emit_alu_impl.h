@@ -227,7 +227,7 @@ static inline void xalu_note_mem_site(i686_emit_ctx_t *e,
                      ((uint32_t)insn->pfx_lock << 16);
     site.sp_rollback_delta = 0;
     site.npc_mode = (uint8_t)I686_NPC_SEQUENTIAL;
-    site.width = (uint8_t)width;
+    site.width = (uint8_t)(width / 8U);
     site.flags = is_store != 0U ? (uint8_t)I686_SITE_STORE : 0u;
     site.val_or_dst_reg = (uint8_t)val_reg;
     /* 0xFF sentinel in the frozen x86_insn_t (ea_base none). */

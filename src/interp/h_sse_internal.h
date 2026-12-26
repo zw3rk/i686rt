@@ -308,6 +308,18 @@ static inline void int_vec_dst(i686_ctx_t *ctx, const x86_insn_t *insn,
 void i686_interp_sse_int_init(void);
 void i686_interp_sse_ext_init(void);
 
+/* Floating-to-integer conversions apply DAZ but never report DE. An
+ * inexact conversion can still raise PE for a nonzero subnormal. */
+static inline uint32_t cvti_f32_src(const i686_ctx_t *ctx, uint32_t b)
+{
+    return sse_daz(ctx) && f32_den(b) ? b & 0x80000000u : b;
+}
+
+static inline uint64_t cvti_f64_src(const i686_ctx_t *ctx, uint64_t b)
+{
+    return sse_daz(ctx) && f64_den(b) ? b & (UINT64_C(1) << 63) : b;
+}
+
 static inline uint32_t sse_f32_src(i686_ctx_t *ctx, uint32_t b)
 {
     if (f32_den(b)) {

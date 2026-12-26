@@ -11,9 +11,9 @@
  *   prefix, 32-bit without (opnd[0] = RM32/RM16 per the descriptor).
  *   opnd[1] = I686_OPND_ONE (shift by 1), I686_OPND_CL (count in CL),
  *   I686_OPND_I8 (count in insn->imm).
- * The count is masked to 5 bits for every width (i686 legacy rule), so a
- * masked count of 0 (explicit 0, or 32/64 wrapping to 0) is a full no-op:
- * no result write and no flag change.
+ * The count is masked to 5 bits for every width. A zero masked count
+ * still reads a memory operand and can fault. Writeback and flags are
+ * unchanged.
  *
  * Flag policy (SPEC D6; these ops set flags EAGERLY, never via the lazy
  * descriptor):
@@ -121,6 +121,12 @@ static void sh_set_of(i686_ctx_t *ctx, unsigned of)
     }
 }
 
+static int sh_done(i686_ctx_t *ctx, const x86_insn_t *insn)
+{
+    ctx->eip += insn->len;
+    return I686_INTERP_CONTINUE;
+}
+
 /* C0-C3 /0 — SHL/SAL. */
 static int h_shl(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
@@ -134,7 +140,8 @@ static int h_shl(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; } /* no write, no flags */
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn); /* no write, no flags */
     }
     val = x86_rm_read(ctx, insn, w);
     res = (uint32_t)(((uint64_t)val << cnt) & sh_mask(w));
@@ -146,7 +153,7 @@ static int h_shl(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, cf ^ ((res >> (w - 1U)) & 1U));
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /5 — SHR. */
@@ -161,7 +168,8 @@ static int h_shr(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     val = x86_rm_read(ctx, insn, w);
     res = (val >> cnt) & sh_mask(w); /* val is zero-extended: logical */
@@ -171,7 +179,7 @@ static int h_shr(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, (val >> (w - 1U)) & 1U); /* OF = MSB(operand) */
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /7 — SAR (sign fill; no implementation-defined right shift of
@@ -206,7 +214,8 @@ static int h_sar(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     val = x86_rm_read(ctx, insn, w);
     res = sh_sar_value(val, w, cnt);
@@ -218,7 +227,7 @@ static int h_sar(i686_ctx_t *ctx, const x86_insn_t *insn)
         sh_set_cf(ctx, (val >> (w - 1U)) & 1U); /* sign bit repeats */
     }
     /* count==1: OF = 0 — already cleared by i686_flags_logiczx. */
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /0 with rotate semantics — ROL. */
@@ -233,7 +242,8 @@ static int h_rol(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     res = (uint32_t)sh_rotl(x86_rm_read(ctx, insn, w), cnt, w);
     x86_rm_write(ctx, insn, w, res);
@@ -244,7 +254,7 @@ static int h_rol(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, ((res >> (w - 1U)) ^ res) & 1U); /* MSB ^ CF */
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /1 — ROR. */
@@ -259,7 +269,8 @@ static int h_ror(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     res = (uint32_t)sh_rotl(x86_rm_read(ctx, insn, w), w - (cnt % w), w);
     x86_rm_write(ctx, insn, w, res);
@@ -268,7 +279,7 @@ static int h_ror(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, ((res >> (w - 1U)) ^ (res >> (w - 2U))) & 1U);
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /2 — RCL: rotate the (CF | operand) entity of w+1 bits. */
@@ -285,7 +296,8 @@ static int h_rcl(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     /* CF in can live in the lazy descriptor: materialize before use. */
     i686_flags_materialize(ctx);
@@ -299,7 +311,7 @@ static int h_rcl(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, ((res >> (w - 1U)) & 1U) ^ cf_out); /* MSB ^ CF */
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* C0-C3 /3 — RCR. */
@@ -316,7 +328,8 @@ static int h_rcr(i686_ctx_t *ctx, const x86_insn_t *insn)
         return lk;
     }
     if (cnt == 0U) {
-        { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+        if (insn->ea_has) (void)x86_rm_read(ctx, insn, w);
+        return sh_done(ctx, insn);
     }
     i686_flags_materialize(ctx);
     cf_in = (ctx->eflags & I686_EF_CF) ? 1U : 0U;
@@ -329,7 +342,7 @@ static int h_rcr(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (cnt == 1U) {
         sh_set_of(ctx, ((res >> (w - 1U)) ^ (res >> (w - 2U))) & 1U);
     }
-    { ctx->eip += insn->len; return I686_INTERP_CONTINUE; }
+    return sh_done(ctx, insn);
 }
 
 /* Registered from i686_interp_muldiv_init() (h_muldiv.c): the whole G2

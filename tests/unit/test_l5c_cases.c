@@ -58,9 +58,10 @@ void test_compare(int mode80)
     push_d(c, NAN);
     c->fctrl &= ~1u;
     c->fstat |= 0x0100U;
-    CHECK(runb(c, 0xde, 0xd9, -1) == I686_EXIT_FAULT);
-    CHECK((c->fstat & 0x7d81U) == 0x3181U && x87_top(c) == 6);
-    CHECK(c->eip == CODE_VA);
+    CHECK(!runb(c, 0xde, 0xd9, -1) && c->eip == CODE_VA + 2);
+    CHECK((c->fstat & 0xfd81U) == 0xb181U && x87_top(c) == 6);
+    CHECK(runb(c, 0x9b, -1) == I686_EXIT_FAULT &&
+          c->exit_arg == 16 && c->eip == CODE_VA);
     reset_fpu(c);
     push_d(c, 2);
     c->eflags = 2;

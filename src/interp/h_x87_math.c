@@ -210,30 +210,27 @@ int i686_x87_op_fld_const(i686_ctx_t *ctx, unsigned rm)
         case 0:
             x87_80_one(b);
             break;
-        case 2:
-            x87_80_log2e(b);
-            break;
-        case 3:
-            x87_80_pi(b);
-            break;
-        case 5:
-            x87_80_ln2(b);
-            break;
         case 6:
             x87_80_zero(b);
             break;
-        default: { /* FLDL2T, FLDLG2: lower significand plus RC increment */
+        default: {
+            /* Positive irrational constants. Store the lower neighbor
+             * and increment for upward or nearest (except FLDL2T). */
+            static const struct { uint64_t floor; int exp; } table[] = {
+                {UINT64_C(0xd49a784bcd1b8afe),  1}, /* log2(10) */
+                {UINT64_C(0xb8aa3b295c17f0bb),  0}, /* log2(e) */
+                {UINT64_C(0xc90fdaa22168c234),  1}, /* pi */
+                {UINT64_C(0x9a209a84fbcff798), -2}, /* log10(2) */
+                {UINT64_C(0xb17217f7d1cf79ab), -1}  /* ln(2) */
+            };
             unsigned rc = x87_round_mode(ctx);
-            uint64_t mant = rm == 1 ? UINT64_C(0xd49a784bcd1b8afe)
-                                    : UINT64_C(0x9a209a84fbcff798);
-            if (rc == 2 || (rc == 0 && rm == 4)) mant++;
-            xf_out_sig(b, false, mant, (rm == 1 ? 1 : -2) - 63);
+            uint64_t mant = table[rm - 1].floor;
+            if (rc == 2 || (rc == 0 && rm != 1)) mant++;
+            xf_out_sig(b, false, mant, table[rm - 1].exp - 63);
             break;
         }
         }
-        if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
-            return I686_EXIT_FAULT;
-        }
+        if (x87_push_checked(ctx)) return x87_es_fault(ctx);
         x87_set_ext80(ctx, 0, b);
     }
     return I686_INTERP_CONTINUE;

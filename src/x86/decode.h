@@ -81,6 +81,8 @@ typedef struct x86_insn {
  * any side effect. */
 int x86_lock_legal(const x86_insn_t *insn);
 
+#define X86_DECODE_TOO_LONG (-2) /* #GP(0), before fetching byte 16 */
+
 /* Decode one instruction at guest EIP (fetch via CS base + window).
  * Returns 0 on success (out filled, out->len >= 1), -1 if the opcode has
  * no table entry (caller treats as I686_EXIT_UNDEF per D2 — never assert).
