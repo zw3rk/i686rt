@@ -57,11 +57,15 @@ int i686_tls_install(i686_ctx_t *ctx, uint32_t ud_va);
 void i686_threads_main_init(i686_ctx_t *ctx);
 i686_ctx_t *i686_current_ctx(void);
 
-/* Fix-campaign C2/C10: kernel-shaped thread-exit teardown (robust-list
- * walk, registry removal, cleartid clear + dual wake), run inside the
- * exit syscall; idempotent.  i686_thread_is_main distinguishes the
- * process's main thread (its SYS_exit stays a process exit). */
-void i686_thread_exit_teardown(i686_ctx_t *ctx);
-int  i686_thread_is_main(i686_ctx_t *ctx);
+/* The exec guard has no side effects. Commit only after installing the
+ * new image, when a surviving worker must take the process leader tid. */
+int i686_thread_exec_begin(i686_ctx_t *ctx);
+void i686_thread_exec_commit(i686_ctx_t *ctx);
+int i686_thread_exit(i686_ctx_t *ctx, int status, bool group);
+i686_ctx_t *i686_thread_registry_main_ctx(void);
+uint32_t i686_thread_registry_self_tid(const i686_ctx_t *ctx);
+int i686_thread_signal(uint32_t tid, int32_t sig);
+void i686_thread_set_robust(i686_ctx_t *ctx, uint32_t head, uint32_t len);
+int i686_thread_get_robust(uint32_t tid, uint32_t *head, uint32_t *len);
 
 #endif /* I686RT_OS_THREADS_H */

@@ -260,20 +260,12 @@ static int64_t r_write(i686_ctx_t *ctx)
 
 static int64_t r_exit(i686_ctx_t *ctx)
 {
-    /* Terminal: the engine loop stops via i686_syscall_is_exit(); the
-     * guest exit status rides back in EAX and our return value.
-     * C2/C10: for a CLONED thread this syscall IS the thread's do_exit
-     * — the kernel-shaped teardown (robust walk, cleartid clear + wake)
-     * completes HERE, inside the dying thread's last syscall.  musl's
-     * exit path wakes the joiner in guest code before SYS_enter, so any
-     * teardown the thread performs after this syscall returns can write
-     * into the stack range the woken joiner already munmapped and
-     * re-mapped (the C2 rt32 stack-overlap defect).  The main thread's
-     * SYS_exit stays a plain process exit. */
-    if (!i686_thread_is_main(ctx)) {
-        i686_thread_exit_teardown(ctx);
-    }
-    return (int64_t)(int32_t)ctx->gpr[I686_REG_EBX];
+    return i686_thread_exit(ctx, (int32_t)ctx->gpr[I686_REG_EBX], false);
+}
+
+static int64_t r_exit_group(i686_ctx_t *ctx)
+{
+    return i686_thread_exit(ctx, (int32_t)ctx->gpr[I686_REG_EBX], true);
 }
 
 static int64_t r_brk(i686_ctx_t *ctx)
@@ -374,6 +366,7 @@ static long sys_wait4(i686_ctx_t *ctx, int32_t pid, uint32_t status_va,
     if (r < 0) {
         return -errno;
     }
+    if (r == 0) return 0; /* WNOHANG: neither output is defined. */
     if (status_va != 0U) {
         if (status_va < 0x1000U) {
             return -EFAULT; /* null-page guard, Phase 1 convention */
@@ -455,7 +448,7 @@ void i686_syscalls_init_once(void)
     i686_sys_register(I686__NR_read, r_read);
     i686_sys_register(I686__NR_write, r_write);
     i686_sys_register(I686__NR_exit, r_exit);
-    i686_sys_register(I686__NR_exit_group, r_exit);
+    i686_sys_register(I686__NR_exit_group, r_exit_group);
     i686_sys_register(I686__NR_brk, r_brk);
     i686_sys_register(I686__NR_mmap2, r_mmap2);
     i686_sys_register(I686__NR_set_thread_area, r_set_thread_area);
