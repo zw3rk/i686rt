@@ -615,20 +615,25 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                                                   copy_bytes));
             i686_vm32_subpage_unlock();
         } else {
-            if ((prot & 0x1U) == 0U) {
-                if (mprotect(i686_guest_ptr(ctx, old_addr),
-                             (size_t)old_aligned, PROT_READ) != 0) {
-                    (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
-                    if (hold_fd >= 0) {
-                        (void)close(hold_fd);
-                    }
-                    rt32_vm_sync_to_ctx(ctx);
-                    rt32_vm_lock_release();
-                    return (uint32_t)(i686_host_error(errno));
-                }
+            void *src = i686_guest_ptr(ctx, old_addr);
+            int original = i686_host_prot(ctx, prot);
+            int readable = original | PROT_READ;
+            int error = 0;
+            if (original != readable && mprotect(src, old_aligned, readable)) {
+                error = errno;
+            } else {
+                memcpy(i686_guest_ptr(ctx, new_va), src, copy_bytes);
+                /* End the read lease before any fallible destination work. */
+                if (original != readable && mprotect(src, old_aligned, original))
+                    error = errno;
             }
-            memcpy(i686_guest_ptr(ctx, new_va), i686_guest_ptr(ctx, old_addr),
-                   copy_bytes);
+            if (error) {
+                (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
+                if (hold_fd >= 0) (void)close(hold_fd);
+                rt32_vm_sync_to_ctx(ctx);
+                rt32_vm_lock_release();
+                return (uint32_t)i686_host_error(error);
+            }
         }
     }
     if (prot != rw_prot) {

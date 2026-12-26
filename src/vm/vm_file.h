@@ -57,12 +57,14 @@ uint8_t i686_vm_file_flags(uint32_t gva);
 
 /* Promote covered PAGE_COW_CLEAN sub-pages to PAGE_COW_DIRTY in place at
  * the exact same HVA (5.1.1). Returns the number of pages promoted. HVA
- * stability is the invariant the unit test pins: callers re-derive
- * i686_vm32_hva() before and after and require equality. */
+ * stability includes continued access to the original bytes. */
 size_t i686_vm_file_promote_cow(uint32_t gva, size_t len);
 
-/* Populate HVA bytes for a MAP_PRIVATE file mapping at mmap time via
- * pread64(fd, HVA, ...) and mark the span PAGE_COW_CLEAN with write_tag
+/* Copy a file span with zero fill at EOF. On read errors dst is unchanged. */
+int i686_vm_file_stage(void *dst, size_t len, int fd, uint64_t file_offset);
+
+/* Populate HVA bytes for a MAP_PRIVATE file mapping at mmap time and
+ * mark the span PAGE_COW_CLEAN with write_tag
  * off (5.1.1, H > 4096 path). Returns 0 on success, -errno on failure. */
 int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
                              int fd, uint64_t file_offset);

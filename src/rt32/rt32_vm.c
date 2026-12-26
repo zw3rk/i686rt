@@ -83,32 +83,6 @@ bool rt32_vm_a2_staged_needed(const i686_ctx_t *ctx, uint32_t va,
     return (flags & RT32_MAP_ANONYMOUS) == 0U &&
            ((file_off & (h - 1u)) != 0u);
 }
-static int vm_stage_shared_copy(i686_ctx_t *ctx, uint32_t va, size_t len,
-                                int fd, uint64_t file_off)
-{
-    uint8_t *dst = (uint8_t *)i686_guest_ptr(ctx, va);
-    size_t got = 0u;
-    while (got < len) {
-        ssize_t n = pread(fd, dst + got, len - got,
-                          (off_t)(file_off + (uint64_t)got));
-        if (n < 0) {
-            int e = errno;
-            if (e == EINTR) {
-                continue;
-            }
-            memset(dst, 0, len);
-            return i686_host_error(e);
-        }
-        if (n == 0) {
-            break;
-        }
-        got += (size_t)n;
-    }
-    if (got < len) {
-        memset(dst + got, 0, len - got);
-    }
-    return 0;
-}
 
 int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
                                    uint32_t len, int fd, uint64_t file_off,
@@ -134,7 +108,7 @@ int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
         rc = i686_vm_file_map_private(ctx->guest_base, target_va, len,
                                       fd, file_off);
     } else {
-        rc = vm_stage_shared_copy(ctx, target_va, len, fd, file_off);
+        rc = i686_vm_file_stage(i686_guest_ptr(ctx, target_va), len, fd, file_off);
         if (rc == 0) {
             i686_vm_file_set_state(target_va, len, 0u);
         }

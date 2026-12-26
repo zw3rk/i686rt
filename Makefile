@@ -382,3 +382,12 @@ $(BUILD_DIR)/test_threads: tests/unit/test_threads.c src/os/clone.c $(THREAD_RUN
 
 test-threads: $(BUILD_DIR)/test_threads ## Exercise clone, exit, wait4 and robust futex ownership
 	timeout --kill-after=5s 30s ./$<
+
+.PHONY: test-vm-rollback
+check-full: test-vm-rollback
+VM_TEST_RUNTIME := $(filter-out %/rt32/rt32_vm_mmap.o,$(G02_RUNTIME))
+$(BUILD_DIR)/test_vm_rollback: tests/unit/test_vm_rollback.c src/rt32/rt32_vm_mmap.c $(VM_TEST_RUNTIME) $(HDRS)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(VM_TEST_RUNTIME) -pthread -lm -o $@
+
+test-vm-rollback: $(BUILD_DIR)/test_vm_rollback ## Check protection and data rollback on failed VM changes
+	timeout --kill-after=5s 15s ./$<

@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -251,34 +252,39 @@ size_t i686_vm_file_promote_cow(uint32_t gva, size_t len)
     return promoted;
 }
 
+int i686_vm_file_stage(void *dst, size_t len, int fd, uint64_t file_offset)
+{
+    if (!dst || !len || file_offset > INT64_MAX || len > INT64_MAX - file_offset)
+        return -EINVAL;
+    /* MAP_FIXED may be replacing live bytes. A short read followed by an
+     * error must leave the entire old mapping and its page state intact. */
+    uint8_t *tmp = calloc(1, len);
+    if (!tmp) return -ENOMEM;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, tmp + got, len - got, (off_t)(file_offset + got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int rc = i686_host_error(errno);
+            free(tmp);
+            return rc;
+        }
+        if (!n) break; /* calloc supplied the zero tail at EOF */
+        got += (size_t)n;
+    }
+    memcpy(dst, tmp, len);
+    free(tmp);
+    return 0;
+}
+
 int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
                              int fd, uint64_t file_offset)
 {
-    uint8_t *dst;
-    uint64_t got = 0u;
-    if (s_ready == 0 || len == 0u) {
-        return -EINVAL;
-    }
-    dst = (uint8_t *)(uintptr_t)(arena_base + (uint64_t)gva);
-    while (got < (uint64_t)len) {
-        ssize_t n = pread(fd, dst + got, (size_t)((uint64_t)len - got),
-                          (off_t)(file_offset + got));
-        if (n < 0) {
-            int e = errno;
-            memset(dst, 0, len);
-            i686_vm_file_set_state(gva, len, 0u);
-            return i686_host_error(e);
-        }
-        if (n == 0) {
-            break;
-        }
-        got += (uint64_t)n;
-    }
-    if (got < (uint64_t)len) {
-        memset(dst + got, 0, (size_t)((uint64_t)len - got));
-    }
-    i686_vm_file_set_state(gva, len, 1u); /* PAGE_COW_CLEAN, write_tag off */
-    return 0;
+    if (!s_ready) return -EINVAL;
+    void *dst = (void *)(uintptr_t)(arena_base + gva);
+    int rc = i686_vm_file_stage(dst, len, fd, file_offset);
+    if (!rc) i686_vm_file_set_state(gva, len, I686_PAGE_COW_CLEAN);
+    return rc;
 }
 
 uint32_t i686_vm_file_shrink_cut(uint32_t map_start, size_t map_len,
