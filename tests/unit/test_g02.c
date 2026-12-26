@@ -85,7 +85,14 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
             {STACK, 0xabc, 0, 3, 0, 1, 9, 0},
             {STACK, 0xffff, 2, 0, 0, 1, 10, 0},
             {0, 0, 12, 0, 0, 5, 11, 0},
-            {0, 0, 12, 0, 0, 4, 12, 0}
+            {0, 0, 12, 0, 0, 4, 12, 0},
+            {SEL(16), 0, 12, 3, 0, 5, 13, 0},
+            {SEL(17), 0, 12, 3, 0, 5, 14, 0},
+            {SEL(18), 1, 12, 3, 0, 5, 15, 0},
+            {CODE16, 0, 10, 0, 0, 0, 16, 0},
+            {STACK, 0, 2, 3, 0, 0, 17, 0},
+            {CODE16, 0, 10, 3, 0, 0, 18, 0},
+            {STACK, 0x1ffff, 2, 3, 0, 1, 19, 0}
         };
         memcpy(e, table, sizeof(table));
         s->count = sizeof(table) / sizeof(table[0]);
@@ -146,7 +153,7 @@ static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t 
 static void descriptors(i686_ctx_t *c, mock_t *m)
 {
     i686_segstate_t *st = c->ldt;
-    CHECK(st->ldt_bm[0] == 0x1ffeu && st->host_generation == 1);
+    CHECK(st->ldt_bm[0] == 0xffffeu && st->host_generation == 1);
     m->invalid = true;
     CHECK(i686_bridge_sync_ldt(c) < 0 && st->ldt[1].base == CODE16 && st->ldt[2].base == STACK);
     m->invalid = false;
@@ -232,6 +239,13 @@ static void gates(i686_ctx_t *c, mock_t *m)
     PUT(c, CODE, 0x9a,0,0,0,0,SEL(12),0);
     fault(c, m, 13, SEL(12) & ~3u);
     CHECK(m->trap.fault_selector == SEL(12));
+    /* Present gates to absent targets. Wrong DPL and data both give
+     * #GP(target). Eligible code gives #NP before the offset check. */
+    for (unsigned i = 13; i <= 15; i++) {
+        PUT(c, CODE, 0x9a,0,0,0,0,SEL(i),0);
+        fault(c, m, i == 15 ? 11 : 13, SEL(i + 3) & ~3u);
+        CHECK(m->trap.fault_selector == SEL(i + 3) && m->cpu.seg_sel[I686_SEG_CS] == 0x23);
+    }
     PUT(c, CODE, 0xea,0,1,0,0,SEL(1),0);
     fault(c, m, 13, 0);
     PUT(c, CODE, 0xa1,0,0,9,0);
@@ -361,6 +375,27 @@ static void enter_faults(i686_ctx_t *c, mock_t *m)
     PUT(c, CODE, 0xc8,0,0,2);
     fault(c, m, 12, 0);
     CHECK(c->gpr[5] == 8 && !memcmp(i686_guest_ptr(c, STACK), guard, sizeof(guard)));
+
+    /* SS.B=0 wraps slot starts, but a dword at fffe extends to 10001.
+     * Exercise both directions of the false alias and a real overlap. */
+    CHECK(!i686_seg_load(c, I686_SEG_SS, SEL(19)));
+    PUT(c, CODE, 0xc8,0,0,2,0xcc);
+    c->gpr[4] = 0xabcd0004;
+    c->gpr[5] = 2;
+    PUT(c, STACK + 0xfffe, 1,2,3,4);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(c->gpr[4] == 0xabcdfff8 && c->gpr[5] == 0);
+    CHECK(!memcmp(i686_guest_ptr(c, STACK + 0xfffc), "\x01\x02\x03\x04", 4));
+    c->gpr[4] = 2;
+    c->gpr[5] = 4;
+    PUT(c, STACK, 5,6,7,8);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(!memcmp(i686_guest_ptr(c, STACK + 0xfffa), "\x05\x06\x07\x08", 4));
+    c->gpr[4] = 2;
+    c->gpr[5] = 0x12340003;
+    PUT(c, STACK + 0x10002, 9);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(!memcmp(i686_guest_ptr(c, STACK + 0xfffa), "\x00\x34\x12\x09", 4));
     CHECK(!i686_seg_load(c, I686_SEG_SS, 0x2b));
 
     /* Each overlapping display read must observe the previous push. */
@@ -439,6 +474,12 @@ static void dbt_string_faults(i686_ctx_t *c, mock_t *m)
     c->gpr[6] = FS;
     c->gpr[7] = 0x80000;
     for (unsigned i = 0; i < 2; i++, pc += 16) {
+        /* Split the MOVSD load and store across the ring boundary. */
+        const dbt_mem_site_t filler = {0};
+        if (i) {
+            size_t n = I686_AOT_SITE_RING - 1 - i686_aot_ring_count() % I686_AOT_SITE_RING;
+            for (size_t j = 0; j < n; j++) i686_aot_note_stack_site(&filler);
+        }
         size_t start = i686_aot_ring_count();
         run(c, m, pc, A32H_DEXIT_FAULT);
         CHECK(m->cpu.eip == pc + 5 && m->cpu.gpr[2] == i + 1);
@@ -455,6 +496,14 @@ static void dbt_string_faults(i686_ctx_t *c, mock_t *m)
             CHECK(!(load.flags & I686_SITE_STORE) && load.guest_pc_delta == 5 &&
                   load.width == 4 && load.host_insn_offset < store.host_insn_offset &&
                   load.cont_insn_offset <= store.seq_start_offset);
+            /* Recycle both slots, then fault in the cached block again. */
+            for (size_t j = 0; j < I686_AOT_SITE_RING; j++) i686_aot_note_stack_site(&filler);
+            CHECK(!i686_aot_ring_at(start, NULL) && !i686_aot_ring_at(start + 1, NULL));
+            uint64_t compiled = c->wx_transitions;
+            run(c, m, pc, A32H_DEXIT_FAULT);
+            CHECK(c->wx_transitions == compiled && m->cpu.eip == pc + 5 &&
+                  m->trap.fault_va == 0x80000 && m->trap.x86_trapno == 14 &&
+                  m->trap.fault_kind == A32H_DFAULT_WRITE && m->trap.x86_errcode == 7);
             /* The same MOVS block now faults before reaching the store. */
             c->gpr[6] = 0x90000;
             run(c, m, pc, A32H_DEXIT_FAULT);

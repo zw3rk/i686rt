@@ -234,11 +234,14 @@ static int h_seg_pop_gs(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* Far transfers                                                       */
 /* ------------------------------------------------------------------ */
 
-static int check_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d, uint32_t off)
+static int check_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d,
+                             uint32_t off, int lookup)
 {
     if ((d->type & 0x18u) != 0x18u ||
         (!(d->type & 4) && (d->dpl != 3 || (sel & 3) != 3)))
         return seg_fault(ctx, SEG_F_GP, sel);
+    /* Gate targets must be eligible code before #NP, then in bounds. */
+    if (lookup != SEG_F_OK) return seg_fault(ctx, lookup, sel);
     if (off > d->limit) return seg_fault(ctx, SEG_F_GP, 0);
     return I686_INTERP_CONTINUE;
 }
@@ -273,9 +276,8 @@ static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
         sel = (uint16_t)(d.base | 3u);
         off = width == 16 ? d.limit & 0xffffu : d.limit;
         f = i686_seg_lookup(ctx, sel, &d);
-        if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
     }
-    int r = check_code_target(ctx, sel, &d, off);
+    int r = check_code_target(ctx, sel, &d, off, f);
     if (r != I686_INTERP_CONTINUE) return r;
 
     if (call) {
@@ -344,7 +346,7 @@ static int return_frame(i686_ctx_t *ctx, unsigned width, unsigned discard, bool 
     }
     int f = i686_seg_lookup(ctx, sel, &d);
     if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
-    int r = check_code_target(ctx, sel, &d, off);
+    int r = check_code_target(ctx, sel, &d, off, f);
     if (r != I686_INTERP_CONTINUE) return r;
 
     commit_code_target(ctx, sel, &d, off);

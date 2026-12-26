@@ -304,13 +304,7 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
 {
     uint32_t h = DBT_HT_SIZE;
     uint32_t idx;
-    uint32_t base;
-    uint64_t start;
-    uint64_t end;
-    uint64_t seq;
-    uint32_t esp;
-    uint32_t fault_off;
-    dbt_mem_site_t fault_site;
+    dbt_mem_site_t fault_site = {0};
     bool have_site = false;
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__aarch64__)
     bool have_live_esp = true;
@@ -345,24 +339,14 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
             ctx->gpr[r] = (uint32_t)i686_fault_gpr(r);
         }
     }
-    base = g_dbt_ht[h].eip;
+    uint32_t base = g_dbt_ht[h].eip;
     ctx->eip = base;
-    start = g_dbt_site_start[h];
-    end = g_dbt_site_end[h];
-    if (end <= start || g_dbt_site_eip[h] != base) {
-        if (have_live_esp) {
-            ctx->gpr[I686_REG_ESP] = live_esp;
-        }
-        return;
-    }
-    fault_off = (uint32_t)(host_pc - (uint64_t)(uintptr_t)g_dbt_ht[h].code);
-    esp = have_live_esp ? live_esp : ctx->gpr[I686_REG_ESP];
-    memset(&fault_site, 0, sizeof(fault_site));
-    for (seq = start; seq < end; seq++) {
+    size_t end = g_dbt_site_eip[h] == base ? g_dbt_site_end[h] : 0;
+    uint32_t fault_off = (uint32_t)(host_pc - (uintptr_t)g_dbt_ht[h].code);
+    uint32_t esp = have_live_esp ? live_esp : ctx->gpr[I686_REG_ESP];
+    for (size_t pos = g_dbt_site_start[h]; pos < end; pos += sizeof(dbt_mem_site_t)) {
         dbt_mem_site_t s;
-        if (i686_aot_ring_at((size_t)seq, &s) == 0) {
-            break;
-        }
+        memcpy(&s, g_dbt_ht[h].code + pos, sizeof(s));
         if ((uint32_t)s.host_insn_offset < fault_off) {
             if ((uint32_t)s.seq_start_offset <= fault_off &&
                 fault_off < (uint32_t)s.cont_insn_offset) {
@@ -467,7 +451,7 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
 #endif
         size_t len;
         uint32_t guest_len, tail_pg;
-        size_t ring_before;
+        size_t site_end;
         uint32_t pre_pgen0;
         uint32_t pre_pgen1;
         uint32_t pre_flush;
@@ -524,8 +508,25 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
             s_jit_toggle_locked = true;
             pthread_jit_write_protect_np(0);
 #endif
-            ring_before = i686_aot_ring_count();
+            size_t first = i686_aot_ring_count();
             len = i686_dbt_translate(ctx, eip, code, cap);
+            /* Keep sites in the same mapping as the block, after its
+             * executable span. Grow and retry if the tail won't fit. */
+            site_end = len;
+            size_t last = i686_aot_ring_count();
+            for (size_t seq = first; seq < last && len && len < cap; seq++) {
+                dbt_mem_site_t site;
+                if (!i686_aot_ring_at(seq, &site)) {
+                    len = 0; /* Even one lost site makes this block unusable. */
+                    break;
+                }
+                if (cap - site_end < sizeof(site)) {
+                    len = cap;
+                    break;
+                }
+                memcpy(code + site_end, &site, sizeof(site));
+                site_end += sizeof(site);
+            }
             guest_len = i686_dbt_last_guest_len();
             tail_pg = (eip + (guest_len > 0U ? guest_len - 1U : 0U)) &
                 ~(SMC_PAGE - 1U);
@@ -628,8 +629,8 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
             e->page_gen1 = pre_pgen1;
             e->code = code;
             e->cap = cap;
-            g_dbt_site_start[h] = (uint64_t)ring_before;
-            g_dbt_site_end[h] = (uint64_t)i686_aot_ring_count();
+            g_dbt_site_start[h] = len;
+            g_dbt_site_end[h] = site_end;
             g_dbt_site_eip[h] = eip;
             ctx->ibtc[i686_ibtc_hash(eip)] = (i686_ibtc_entry_t){
                 .key = eip,

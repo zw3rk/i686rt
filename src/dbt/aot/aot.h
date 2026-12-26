@@ -77,14 +77,9 @@ typedef struct {
     uint64_t abi_hash;
 } i686_aot_block_hdr_t;
 
-/* In-memory site ring for the running translator (v1: fixed ring; the
- * per-block indexed table arrives with the Soft-TLB emitter lane). */
-/* C2-2: 256 entries recycle within a single thread-test binary (tcg
- * records thousands of sites before its thread-stack stores fault),
- * losing recovery for older blocks (no-site -> eip=block base ->
- * emulate-wrong-insn cascade).  16K entries cover the whole uniform
- * suite with headroom; the per-block indexed table (Wave U6) removes
- * the bound entirely.  24 B * 16K = 384 KiB per thread. */
+/* Per-thread staging ring. The engine copies each block's sites into
+ * its code mapping before publication, so only one translation needs
+ * to fit in the ring at a time. */
 #define I686_AOT_SITE_RING 16384u
 
 /* Unknown guest_pc_delta at emit time: the translator patches it once

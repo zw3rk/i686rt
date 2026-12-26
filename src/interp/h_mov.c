@@ -573,13 +573,15 @@ static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
             ebp = (ebp - bytes) & mask;
             if (!enter_access(ctx, ebp, bytes, false)) return I686_EXIT_FAULT;
             slots[i] = mem_read(ctx, ss + ebp, bytes);
-            /* An overlapping display sees prior pushes, even for an
-             * unaligned source. Forward those bytes without storing. */
+            /* SS.B wraps slot starts only. Use the wrapped distance to
+             * find a candidate, then compare full offsets within it. */
             for (unsigned j = 0; j < bytes; j++) {
-                uint32_t distance = (frame + bytes - 1u - (ebp + j)) & mask;
-                if (distance < i * bytes) {
-                    unsigned shift = (bytes - 1u - distance % bytes) * 8u;
-                    uint32_t v = (slots[distance / bytes] >> shift) & 0xffu;
+                uint32_t offset = ebp + j;
+                unsigned slot = ((frame + bytes - 1u - offset) & mask) / bytes;
+                if (slot >= i) continue;
+                uint32_t byte = offset - ((frame - slot * bytes) & mask);
+                if (byte < bytes) {
+                    uint32_t v = (slots[slot] >> (8u * byte)) & 0xffu;
                     slots[i] = (slots[i] & ~(0xffu << (8u * j))) | (v << (8u * j));
                 }
             }
