@@ -118,8 +118,12 @@ static int64_t r_getrandom(i686_ctx_t *ctx)
 /* Scalar pass-through table: nr -> host call on (ebx, ecx, edx). */
 static int64_t r_kill(i686_ctx_t *ctx)
 {
-    return host_ret_int(kill((pid_t)(int32_t)ctx->gpr[I686_REG_EBX],
-                             (int)ctx->gpr[I686_REG_ECX]));
+    int32_t pid = (int32_t)ctx->gpr[I686_REG_EBX];
+    int32_t sig = (int32_t)ctx->gpr[I686_REG_ECX];
+    if (sig < 0 || sig > 64) return -EINVAL;
+    if (pid == getpid() && sig != 18 && sig != 19)
+        return i686_thread_signal((uint32_t)pid, sig);
+    return rt_host_kill(pid, sig);
 }
 
 static int64_t r_setpgid(i686_ctx_t *ctx)

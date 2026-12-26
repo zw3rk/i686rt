@@ -10,130 +10,14 @@
 #include "syscalls_i386_nr.h"
 #include "os/wake_signal.h"
 #include "os/backend_futex_time.h"
+#include "os/signal_state.h"
 
-#include <pthread.h>
-
-/* rt_sigaction store: guest kernel sigaction (20 B, structs_i386.h
- * i686_sigaction_t) per signum 1..64.
- *
- * I686-R4-6: concurrent delivery threads retained pointers to one static
- * scratch action while another thread's delivery overwrote it, and
- * rt_sigaction raced delivery's unsynchronized reads. Every consumer now
- * takes a snapshot into caller-owned storage under s_sigact_mtx; the
- * async-signal host bridge (host_sigalrm_handler) reads only the handler
- * word via lock-free atomics. The child side of fork() reinitializes the
- * mutex (i686_gsig_fork_child, called from clone.c) since a dead thread
- * may hold it. */
-static struct {
-    uint32_t handler;
-    uint32_t flags;
-    uint32_t restorer;
-    uint64_t mask;
-} s_sigact[65];
-
-static pthread_mutex_t s_sigact_mtx = PTHREAD_MUTEX_INITIALIZER;
-
-uint64_t i686_sigmask_get(void);
-
-struct i686_gsigaction {
-    uint32_t handler;
-    uint32_t flags;
-    uint32_t restorer;
-    uint32_t mask[2];
-};
-
-/* Snapshot one action into caller-owned storage. Returns 0 on success,
- * -1 for a bad signum or NULL out. */
-int i686_gsig_snapshot(int signum, struct i686_gsigaction *out)
-{
-    if (signum < 1 || signum > 64 || out == NULL) {
-        return -1;
-    }
-    (void)pthread_mutex_lock(&s_sigact_mtx);
-    out->handler = s_sigact[signum].handler;
-    out->flags = s_sigact[signum].flags;
-    out->restorer = s_sigact[signum].restorer;
-    memcpy(out->mask, &s_sigact[signum].mask, sizeof(out->mask));
-    (void)pthread_mutex_unlock(&s_sigact_mtx);
-    return 0;
-}
-
-/* Snapshot one action for delivery, applying SA_RESETHAND one-shot reset
- * (handler back to SIG_DFL) BEFORE the frame is built so a nested
- * delivery for the same signal sees the reset disposition. The returned
- * snapshot carries the pre-reset handler the frame must install.
- * SIG_IGN dispositions are never reset. Returns 0 on success, -1 for a
- * bad signum or NULL out. */
-int i686_gsig_consume_oneshot(int signum, struct i686_gsigaction *out)
-{
-    if (signum < 1 || signum > 64 || out == NULL) {
-        return -1;
-    }
-    (void)pthread_mutex_lock(&s_sigact_mtx);
-    out->handler = s_sigact[signum].handler;
-    out->flags = s_sigact[signum].flags;
-    out->restorer = s_sigact[signum].restorer;
-    memcpy(out->mask, &s_sigact[signum].mask, sizeof(out->mask));
-    if (out->handler != 0U && out->handler != 1U &&
-        (out->flags & 0x80000000U) != 0U) {
-        __atomic_store_n(&s_sigact[signum].handler, 0U, __ATOMIC_RELEASE);
-    }
-    (void)pthread_mutex_unlock(&s_sigact_mtx);
-    return 0;
-}
-
-void i686_gsig_fork_child(void);
-void i686_gsig_fork_child(void)
-{
-    (void)pthread_mutex_destroy(&s_sigact_mtx);
-    (void)pthread_mutex_init(&s_sigact_mtx, NULL);
-}
-
-int i686_gsig_is_ignored(int signum);
-int i686_gsig_is_ignored(int signum)
-{
-    uint32_t h;
-    if (signum < 1 || signum > 64) {
-        return 0;
-    }
-    h = __atomic_load_n(&s_sigact[signum].handler, __ATOMIC_ACQUIRE);
-    return (h == 1U);
-}
-
-uint32_t i686_gsig_handler_raw(int signum);
-uint32_t i686_gsig_handler_raw(int signum)
-{
-    if (signum < 1 || signum > 64) {
-        return 0U;
-    }
-    return __atomic_load_n(&s_sigact[signum].handler, __ATOMIC_ACQUIRE);
-}
-
-void i686_gsig_exec_reset(void);
-void i686_gsig_exec_reset(void)
-{
-    int s;
-    (void)pthread_mutex_lock(&s_sigact_mtx);
-    for (s = 1; s <= 64; s++) {
-        uint32_t h = __atomic_load_n(&s_sigact[s].handler, __ATOMIC_RELAXED);
-        if (h == 1U) {
-            continue;
-        }
-        __atomic_store_n(&s_sigact[s].handler, 0U, __ATOMIC_RELAXED);
-        s_sigact[s].flags = 0U;
-        s_sigact[s].restorer = 0U;
-        s_sigact[s].mask = 0ULL;
-    }
-    (void)pthread_mutex_unlock(&s_sigact_mtx);
-}
-
-/* prctl PR_{GET,SET}_NAME: TASK_COMM_LEN = 16 NUL-padded bytes. */
-static char s_comm[16];
+_Static_assert(sizeof(struct i686_gsigaction) == 20, "guest sigaction size");
 
 static long sys_rt_sigaction(i686_ctx_t *ctx, uint32_t sig, uint32_t act_va,
                              uint32_t oldact_va, uint32_t sigsetsize)
 {
-    uint8_t staged[20];
+    struct i686_gsigaction staged;
     int have_staged = 0;
     if (sigsetsize != 8U || sig == 0U || sig > 64U) {
         return -EINVAL;
@@ -143,37 +27,19 @@ static long sys_rt_sigaction(i686_ctx_t *ctx, uint32_t sig, uint32_t act_va,
     }
     if (act_va != 0U) {
         if (guest_ptr_bad(act_va) ||
-            i686_copy_from_guest(ctx, staged, act_va, sizeof staged) != 0) {
+            i686_copy_from_guest(ctx, &staged, act_va, sizeof staged) != 0) {
             return -EFAULT;
         }
         have_staged = 1;
     }
     if (oldact_va != 0U) {
-        uint8_t old[20];
-        uint32_t h;
-        (void)pthread_mutex_lock(&s_sigact_mtx);
-        h = __atomic_load_n(&s_sigact[sig].handler, __ATOMIC_ACQUIRE);
-        wr_le32(old + 0U, h);
-        wr_le32(old + 4U, s_sigact[sig].flags);
-        wr_le32(old + 8U, s_sigact[sig].restorer);
-        memcpy(old + 12U, &s_sigact[sig].mask, 8U);
-        (void)pthread_mutex_unlock(&s_sigact_mtx);
-        if (guest_ptr_bad(oldact_va) ||
-            i686_copy_to_guest(ctx, oldact_va, old, sizeof old) != 0) {
+        struct i686_gsigaction old;
+        if (i686_gsig_snapshot((int)sig, &old) != 0 ||
+            guest_ptr_bad(oldact_va) ||
+            i686_copy_to_guest(ctx, oldact_va, &old, sizeof old) != 0)
             return -EFAULT;
-        }
     }
-    if (have_staged) {
-        /* The handler word is read lock-free elsewhere, so every write
-         * uses an atomic store (I686-R4-6). */
-        uint32_t h = rd_le32(staged + 0U);
-        (void)pthread_mutex_lock(&s_sigact_mtx);
-        __atomic_store_n(&s_sigact[sig].handler, h, __ATOMIC_RELEASE);
-        s_sigact[sig].flags    = rd_le32(staged + 4U);
-        s_sigact[sig].restorer = rd_le32(staged + 8U);
-        memcpy(&s_sigact[sig].mask, staged + 12U, 8U);
-        (void)pthread_mutex_unlock(&s_sigact_mtx);
-    }
+    if (have_staged) i686_gsig_install(ctx, (int)sig, staged);
     return 0;
 }
 
@@ -227,22 +93,12 @@ static long sys_rt_sigprocmask(i686_ctx_t *ctx, uint32_t how, uint32_t set_va,
 
 static long sys_rt_sigpending(i686_ctx_t *ctx, uint32_t set_va, uint32_t sigsetsize)
 {
-    uint8_t out[8];
-
-    if (sigsetsize != 8U) {
-        return -EINVAL;
-    }
-    {
-        uint64_t pend =
-            __atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) &
-            ctx->sig_mask;
-        memcpy(out, &pend, sizeof out);
-    }
-    if (guest_ptr_bad(set_va) ||
-        i686_copy_to_guest(ctx, set_va, out, sizeof out) != 0) {
-        return -EFAULT;
-    }
-    return 0;
+    if (sigsetsize > 8U) return -EINVAL;
+    if (!sigsetsize) return 0;
+    uint64_t pending = __atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) &
+                       __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
+    if (guest_ptr_bad(set_va)) return -EFAULT;
+    return i686_copy_to_guest(ctx, set_va, &pending, sigsetsize);
 }
 
 static long sys_sigaltstack(i686_ctx_t *ctx, uint32_t ss_va, uint32_t old_ss_va)
@@ -306,20 +162,19 @@ static long sys_sigaltstack(i686_ctx_t *ctx, uint32_t ss_va, uint32_t old_ss_va)
 static long sys_prctl(i686_ctx_t *ctx, uint32_t option, uint32_t arg2)
 {
     if (option == (uint32_t)PR_SET_NAME_) {
-        if (guest_ptr_bad(arg2) ||
-            i686_copy_from_guest(ctx, s_comm, arg2, sizeof s_comm) != 0) {
-            return -EFAULT;
+        char name[sizeof ctx->comm] = {0};
+        if (guest_ptr_bad(arg2)) return -EFAULT;
+        for (uint32_t i = 0; i < sizeof name - 1; ++i) {
+            if (arg2 > UINT32_MAX - i ||
+                i686_copy_from_guest(ctx, &name[i], arg2 + i, 1) != 0) return -EFAULT;
+            if (!name[i]) break;
         }
+        memcpy(ctx->comm, name, sizeof name);
         return 0;
     }
     if (option == (uint32_t)PR_GET_NAME_) {
-        char name[16];
-        memcpy(name, s_comm, sizeof name);
-        if (guest_ptr_bad(arg2) ||
-            i686_copy_to_guest(ctx, arg2, name, sizeof name) != 0) {
-            return -EFAULT;
-        }
-        return 0;
+        if (guest_ptr_bad(arg2)) return -EFAULT;
+        return i686_copy_to_guest(ctx, arg2, ctx->comm, sizeof ctx->comm);
     }
     return -EINVAL;
 }

@@ -28,6 +28,8 @@
  */
 
 #include "os/host_errno.h"
+#include "os/backend.h"
+#include "os/signal_state.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -257,8 +259,10 @@ static int64_t r_read(i686_ctx_t *ctx)
 
 static int64_t r_write(i686_ctx_t *ctx)
 {
-    return sys_write(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
-                     ctx->gpr[I686_REG_EDX]);
+    long rc = sys_write(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
+                        ctx->gpr[I686_REG_EDX]);
+    if (rc == -EPIPE) i686_signal_pipe(ctx);
+    return rc;
 }
 
 static int64_t r_exit(i686_ctx_t *ctx)
@@ -305,10 +309,6 @@ static int64_t r_getpid(i686_ctx_t *ctx)
 #define NR_wait4  114U /* [114] {"wait4"}   */
 #define NR_vfork  190U /* [190] {"vfork"}   */
 
-/* wait4(2) is a BSD extension hidden from strict _POSIX_C_SOURCE
- * builds; declare the (musl) prototype verbatim. */
-pid_t wait4(pid_t, int *, int, struct rusage *);
-
 /*
  * i686_rusage_to_guest (src/os/sys_pass.c): converts the host 64-bit
  * struct rusage into the 72-byte kernel i386 layout (2 x {u32 sec, u32
@@ -346,11 +346,8 @@ static long sys_wait4(i686_ctx_t *ctx, int32_t pid, uint32_t status_va,
     int status = 0;
     struct rusage ru;
     struct rusage *rup = (ru_va != 0U) ? &ru : NULL;
-    pid_t r = wait4((pid_t)pid, &status, (int)options, rup);
-
-    if (r < 0) {
-        return i686_host_error(errno);
-    }
+    int64_t r = rt_host_wait4(pid, &status, (int)options, rup, NULL, 0);
+    if (r < 0) return (long)r;
     if (r == 0) return 0; /* WNOHANG: neither output is defined. */
     if (status_va != 0U) {
         if (status_va < 0x1000U) {
@@ -411,7 +408,7 @@ long i686_handle_syscall(i686_ctx_t *ctx)
     }
     /* R7-20: a successful sigreturn (119/173) restores EAX from the
      * sigcontext (like the kernel) — storing the handler's return code
-     * would clobber it.  Only failed restores (-EFAULT) set EAX. */
+     * would clobber it. A bad frame instead enters a SIGSEGV handler. */
     if (!(((long)I686__NR_sigreturn == nr || (long)I686__NR_rt_sigreturn == nr) &&
           ret == 0L)) {
         ctx->gpr[I686_REG_EAX] = (uint32_t)ret;

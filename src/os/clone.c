@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include "os/wake_signal.h"
+#include "os/signal_state.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -275,11 +276,28 @@ static void interrupt_peers(i686_ctx_t *owner)
     }
 }
 
+void i686_signal_registry_lock(void)
+{
+    (void)pthread_mutex_lock(&s_registry_lock);
+}
+
+void i686_signal_registry_unlock(void)
+{
+    (void)pthread_mutex_unlock(&s_registry_lock);
+}
+
+void i686_signal_discard_locked(i686_ctx_t *caller, int sig)
+{
+    i686_pending_drop_locked(caller, sig);
+    for (size_t i = 0; i < s_registry_n; ++i)
+        if (s_registry[i].ctx != caller)
+            i686_pending_drop_locked(s_registry[i].ctx, sig);
+}
+
 /* A masked signal remains pending without interrupting the target's
  * host wait. Keep the thread handle pinned through pthread_kill. */
 int i686_thread_signal(uint32_t tid, int32_t sig)
 {
-    extern int i686_gsig_is_ignored(int);
     int result = -ESRCH;
     (void)pthread_mutex_lock(&s_registry_lock);
     struct i686_thread_entry *entry = find_locked(tid);
@@ -288,15 +306,13 @@ int i686_thread_signal(uint32_t tid, int32_t sig)
         if (sig > 0 && sig <= 64) {
             i686_ctx_t *target = entry->ctx;
             uint64_t bit = UINT64_C(1) << (sig - 1);
-            if ((__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit) ||
-                !i686_gsig_is_ignored(sig)) {
-                uint64_t sender = (uint32_t)getpid() | ((uint64_t)getuid() << 32);
-                i686_queue_signal(target, sig, sender);
-                if (target != s_thread_ctx &&
-                    !(__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit)) {
-                    (void)pthread_once(&s_wake_once, wake_sig_install);
-                    (void)pthread_kill(entry->thread, I686RT_HOST_WAKE_SIG);
-                }
+            uint64_t sender = (uint32_t)getpid() | ((uint64_t)getuid() << 32);
+            result = i686_pending_add_locked(target, sig, sender);
+            if (!result && target != s_thread_ctx &&
+                (__atomic_load_n(&target->pending_signals, __ATOMIC_SEQ_CST) & bit) &&
+                !(__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit)) {
+                (void)pthread_once(&s_wake_once, wake_sig_install);
+                (void)pthread_kill(entry->thread, I686RT_HOST_WAKE_SIG);
             }
         }
     }
@@ -510,6 +526,7 @@ int i686_thread_exit(i686_ctx_t *ctx, int status, bool group)
     for (size_t i = 0; i < s_registry_n; ++i) {
         if (s_registry[i].ctx == ctx) {
             s_registry[i].tid = 0;
+            i686_pending_drop_locked(ctx, 0);
             break;
         }
     }
@@ -611,6 +628,11 @@ static int64_t r_clone(i686_ctx_t *ctx)
         pid_t pid;
         int rc = i686_resources_prepare(flags);
         if (rc) return rc;
+        int err = i686_gsig_clone_prepare(flags);
+        if (err) {
+            i686_resources_parent();
+            return err;
+        }
         if (flags & I686_CLONE_VFORK)
             pid = i686_vfork_start(ctx, (flags & I686_CLONE_VM) != 0);
         else if (flags & I686_CLONE_VM)
@@ -618,6 +640,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
         else
             pid = fork();
         i686_resources_parent();
+        i686_gsig_clone_done();
         if (pid < 0) return i686_host_error(errno);
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
@@ -755,6 +778,7 @@ static void fork_prepare(void)
     extern void i686_vm32_fork_prepare(void);
     i686_clone_vm_fork_prepare();
     (void)pthread_mutex_lock(&s_registry_lock);
+    i686_gsig_fork_prepare();
     i686_vm32_fork_prepare();
 }
 
@@ -773,7 +797,6 @@ static void fork_child(void)
     extern void rt32_vm_fork_child(void);
     extern void i686_vm32_fork_child(void);
     extern void i686_aot_fork_child(void);
-    extern void i686_gsig_fork_child(void);
 #ifndef I686RT_NO_DBT
     extern void i686_dbt_fork_child(void);
 #endif
@@ -782,8 +805,6 @@ static void fork_child(void)
     rt32_vm_fork_child();
     i686_vm32_fork_child();
     i686_resources_child();
-    /* The signal-action mutex may be held by a dead thread; reinitialize
-     * it like the other runtime-owned mutexes (I686-R4-6). */
     i686_gsig_fork_child();
 #ifndef I686RT_NO_DBT
     i686_dbt_fork_child();
@@ -796,6 +817,8 @@ static void fork_child(void)
     (void)pthread_mutex_init(&s_registry_lock, NULL);
     surviving = i686_current_ctx();
     (void)pthread_mutex_lock(&s_registry_lock);
+    for (size_t i = 0; i < s_registry_n; ++i)
+        i686_pending_drop_locked(s_registry[i].ctx, 0);
     s_registry_n = 0;
     s_registry_reserved = 0;
     s_exec_owner = NULL;
@@ -808,8 +831,7 @@ static void fork_child(void)
         surviving->clear_child_tid = 0U;
         surviving->robust_list_head = 0;
         surviving->robust_list_len = 12;
-        __atomic_store_n(&surviving->pending_signals, 0ULL, __ATOMIC_SEQ_CST);
-        memset(surviving->sig_sender, 0, sizeof surviving->sig_sender);
+        i686_pending_drop_locked(surviving, 0);
     }
     (void)pthread_mutex_unlock(&s_registry_lock);
 }

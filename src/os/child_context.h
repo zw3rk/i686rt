@@ -18,6 +18,8 @@ static inline void i686_child_context(i686_ctx_t *child, const i686_ctx_t *paren
                      __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
     __atomic_store_n(&child->pending_signals, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&child->exec_retire, 0, __ATOMIC_RELEASE);
+    memcpy(child->comm, parent->comm, sizeof child->comm);
+    memset(child->rt_pending, 0, sizeof child->rt_pending);
     memset(child->sig_sender, 0, sizeof child->sig_sender);
 }
 #endif

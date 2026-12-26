@@ -12,6 +12,7 @@
 #include "interp/seg.h"
 #include "os/marshal.h"
 #include "os/sigframe_i386.h"
+#include "os/signal_state.h"
 #include "os/syscalls_i386.h"
 #include "os/threads.h"
 #include "rt32/rt32.h"
@@ -20,7 +21,6 @@
 extern int i686_deliver_pending(i686_ctx_t *);
 extern int i686_deliver_sync(i686_ctx_t *, int);
 extern void i686_fault_sig_record(int);
-extern void i686_gsig_exec_reset(void);
 extern long i686_handle_syscall(i686_ctx_t *);
 
 static i686_ctx_t cpu;
@@ -113,15 +113,21 @@ static void check_queue(void)
     cpu.sig_mask = UINT64_C(1) << 34;
     send_self(35);
     send_self(35);
+    /* Distinct origins make FIFO ordering observable as well. */
+    i686_signal_registry_lock();
+    CHECK(!i686_pending_add_locked(&cpu, 35, UINT64_C(0x123400000001)));
+    CHECK(!i686_pending_add_locked(&cpu, 35, UINT64_C(0x567800000002)));
+    i686_signal_registry_unlock();
     CHECK(i686_deliver_pending(&cpu) == -1);
     cpu.sig_mask = 0;
-    for (unsigned n = 0; n < 2; ++n) {
+    for (unsigned n = 0; n < 4; ++n) {
         uint32_t info[5];
         CHECK(!i686_deliver_pending(&cpu));
         i686_rt_sigframe_t f = frame();
         memcpy(info, f.siginfo, sizeof info);
         CHECK(info[0] == 35 && info[2] == (uint32_t)-6);
-        CHECK(info[3] == (uint32_t)getpid() && info[4] == (uint32_t)getuid());
+        CHECK(info[3] == (n < 2 ? (uint32_t)getpid() : n - 1));
+        CHECK(info[4] == (n < 2 ? (uint32_t)getuid() : n == 2 ? 0x1234u : 0x5678u));
         cpu.gpr[I686_REG_ESP] += 4;
         CHECK(!i686_sigreturn(&cpu, 1));
     }
@@ -269,12 +275,41 @@ static void check_wait(void)
     CHECK(status == 12);
 }
 
+static void check_job_control(void)
+{
+    int fds[2];
+    CHECK(!pipe(fds));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        char byte;
+        close(fds[1]);
+        alarm(3);
+        (void)raise(SIGSTOP);
+        (void)read(fds[0], &byte, 1);
+        _exit(0);
+    }
+    close(fds[0]);
+    long stopped = invoke(&cpu, I686__NR_wait4, pid, DATA, 2, 0);
+    int resumed = kill(pid, SIGCONT);
+    uint32_t status;
+    CHECK(stopped == pid && !resumed);
+    CHECK(!i686_copy_from_guest(&cpu, &status, DATA, sizeof status));
+    CHECK(status == ((19U << 8) | 0x7fU));
+    CHECK(invoke(&cpu, I686__NR_wait4, pid, DATA, 8, 0) == pid);
+    CHECK(!i686_copy_from_guest(&cpu, &status, DATA, sizeof status));
+    CHECK(status == 0xffff);
+    CHECK(!close(fds[1]));
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && !st);
+}
+
 int main(void)
 {
     static void (*const cases[])(void) = {
         check_segments, check_pipe, check_queue, check_discard, check_ill, check_div,
         check_frame, check_bad_frame, check_name, check_peer_name, check_prefix,
-        check_sharing, check_default, check_wait
+        check_sharing, check_default, check_wait, check_job_control
     };
     unsigned failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {

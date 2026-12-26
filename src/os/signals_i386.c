@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,9 @@ static long sig_host_gettid(void)
 
 #include "i686rt.h"
 #include "interp/flags.h"
+#include "interp/seg.h"
+#include "os/signal_state.h"
+#include "os/signal_number.h"
 #include "interp/interp.h"
 #include "interp/x87.h"
 #include "os/marshal.h"
@@ -50,22 +54,6 @@ static long sig_host_gettid(void)
  * some platforms and absent on others (musl hides it).  The kernel
  * reads the handler value through the SA_SIGINFO-selected union
  * member, so a cast SIG_DFL stores the same zero value either way. */
-
-/* Guest sigaction table (owned by sys_pass.c). Delivery takes a coherent
- * snapshot into caller-owned storage (I686-R4-6): the old static scratch
- * action was overwritten by concurrent deliveries mid-frame-build.
- * i686_gsig_consume_oneshot additionally applies the SA_RESETHAND reset
- * BEFORE the frame is built, returning the pre-reset handler for EIP. */
-struct i686_gsigaction {
-    uint32_t handler;
-    uint32_t flags;
-    uint32_t restorer;
-    uint32_t mask[2];
-};
-extern int i686_gsig_snapshot(int signum,
-                              struct i686_gsigaction *out); /* sys_pass.c */
-extern int i686_gsig_consume_oneshot(int signum,
-                                     struct i686_gsigaction *out);
 
 static const uint8_t retcode_nonrt[8] = {
     0x58, 0xb8, 0x77, 0x00, 0x00, 0x00, 0xcd, 0x80
@@ -247,8 +235,9 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
             info[2] = (sig == 7 || (i686_vm_file_flags(sc.cr2) & 0x80u)) ?
                       2u : 1u; /* BUS_ADRERR / SEGV_ACCERR or SEGV_MAPERR */
             info[3] = sc.cr2;
-        } else if (sig == 8) {
-            info[2] = 1;
+        } else if (sig == 4 || sig == 8) {
+            info[2] = sig == 4 ? 2u : 1u; /* ILL_ILLOPN / FPE_INTDIV */
+            info[3] = sc.eip;
         }
         memcpy(rt.siginfo, info, sizeof info);
         if (i686_copy_to_guest(ctx, frame_va, &rt, sizeof(rt)) != 0) return -1;
@@ -312,6 +301,12 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
                           sc.ebp);
         }
     }
+    /* Keep FS/GS for TLS. A Linux handler always enters flat 32-bit
+     * user code, even when the interrupted task was using the LDT. */
+    if (i686_seg_load(ctx, I686_SEG_CS, 0x23) ||
+        i686_seg_load(ctx, I686_SEG_SS, 0x2b) ||
+        i686_seg_load(ctx, I686_SEG_DS, 0x2b) ||
+        i686_seg_load(ctx, I686_SEG_ES, 0x2b)) return -1;
     /* The saved frame is complete. Handlers start with a clean FPU,
      * independent of the interrupted program's exception masks. */
     ctx->eflags &= ~(I686_EF_DF | I686_EF_TF | I686_EF_RF);
@@ -353,21 +348,11 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
     uint32_t saved_sp = 0, saved_flags = 0, saved_size = 0;
     extern int i686_sigtrace_on(void);
 
-    /* The kernel locates the frame from the stack, not from bookkeeping
-     * (fs/signal.c): at the restorer's int 0x80 the SA_RESTORER of the
-     * guest has already consumed the frame header — musl/glibc's non-rt
-     * __restore pops the sig word (esp = frame + 8), the rt __restore_rt
-     * does not (esp = frame + 4; kernel rt_sigreturn computes sp - 4).
-     * Derived frames make NESTED delivery (the kernel delivers a second
-     * unmasked signal inside a running handler) unwind in the right
-     * LIFO order — a single recorded frame slot unwound the inner
-     * sigreturn and then failed the outer one with EFAULT (musl's
-     * __restore crash path).  The recorded frame stays as the fallback
-     * for a restorer that shifted esp. */
-    frame = ctx->gpr[I686_REG_ESP] - (rt ? 4U : 8U);
-    if (ctx->sig_last_frame_va != 0U && frame != ctx->sig_last_frame_va) {
-        frame = ctx->sig_last_frame_va;
-    }
+    /* RET popped the restorer address. The non-RT trampoline also
+     * pops the signo. A guest may move or synthesize its own frame. */
+    uint32_t consumed = rt ? 4U : 8U;
+    if (ctx->gpr[I686_REG_ESP] < consumed) return -1;
+    frame = ctx->gpr[I686_REG_ESP] - consumed;
     /* Stage guest reads before changing live registers or the mask. */
     if (rt) {
         i686_rt_sigframe_t sf;
@@ -393,11 +378,19 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
                       ctx->sig_last_frame_va, sc.eax, sc.ebp, sc.eip);
     }
     ctx->sig_last_frame_va = 0U;
-    if ((saved_flags & 0x80000000U) != 0U) { /* SS_AUTODISARM */
-        ctx->altstack_sp = saved_sp;
-        ctx->altstack_flags = saved_flags & ~1U;
-        ctx->altstack_size = saved_size;
+    /* Linux accepts SS_ONSTACK as status on return. Invalid alternate
+     * stack settings are ignored without invalidating the whole frame. */
+    if (rt && !(saved_flags & ~0x80000003U) && (saved_flags & 3U) != 3U) {
+        if (saved_flags & 2U) {
+            ctx->altstack_sp = ctx->altstack_size = 0;
+            ctx->altstack_flags = 2;
+        } else if (saved_size >= 2048U) {
+            ctx->altstack_sp = saved_sp;
+            ctx->altstack_flags = saved_flags & ~1U;
+            ctx->altstack_size = saved_size;
+        }
     }
+    restored &= ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
     __atomic_store_n(&ctx->sig_mask, restored, __ATOMIC_SEQ_CST);
     ctx->gpr[I686_REG_EDI] = sc.edi; ctx->gpr[I686_REG_ESI] = sc.esi;
     ctx->gpr[I686_REG_EBP] = sc.ebp; ctx->gpr[I686_REG_ESP] = sc.esp;
@@ -421,11 +414,7 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
         memcpy(segs + 6, &sc.ds, 2);
         memcpy(segs + 8, &sc.cs, 2);
         memcpy(segs + 10, &sc.ss, 2);
-        {
-            extern void i686_seg_sc_decode(i686_ctx_t *ctx,
-                                           const uint8_t in[12]);
-            i686_seg_sc_decode(ctx, segs);
-        }
+        i686_seg_sc_decode(ctx, segs);
     }
     if (sc.fpstate) {
         restore_fpstate(ctx, &fp);
@@ -453,7 +442,6 @@ static _Atomic sig_atomic_t s_alarm_repeat = 0;
 static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
 {
     extern i686_ctx_t *i686_thread_registry_main_ctx(void);
-    extern uint32_t i686_gsig_handler_raw(int signum);
     i686_ctx_t *target;
     uint32_t disp;
 
@@ -523,6 +511,9 @@ void i686_signals_i386_init(void)
     (void)sigaddset(&sa.sa_mask, I686RT_HOST_WAKE_SIG);
     sa.sa_flags = SA_SIGINFO;
     (void)sigaction(SIGALRM, &sa, NULL);
+    /* Writes report EPIPE to the syscall adapter, which queues the
+     * guest signal with its own mask and disposition. */
+    (void)signal(SIGPIPE, SIG_IGN);
 }
 
 /* Delivery/thread forensics gate (RC7b T4b). */
@@ -622,6 +613,20 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
     }
 }
 
+static _Noreturn void terminate_guest(int sig)
+{
+    int host = i686_host_signal(sig);
+    if (host > 0) {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, host);
+        (void)signal(host, SIG_DFL);
+        (void)pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+        (void)raise(host);
+    }
+    _exit(128 + sig);
+}
+
 /* Deliver the lowest pending, unblocked signal at an engine safe point.
  * Unblock check against the guest mask (ctx->sig_mask, the
  * sys_rt_sigprocmask store).
@@ -656,16 +661,8 @@ static int deliver_pending(i686_ctx_t *ctx, uint32_t restart_nr)
         if ((mask & bit) != 0ULL && sig != 9 && sig != 19) {
             continue; /* blocked: stays pending until unmasked */
         }
-        __atomic_fetch_and(&ctx->pending_signals, ~bit, __ATOMIC_SEQ_CST);
-        uint64_t sender = __atomic_exchange_n(&ctx->sig_sender[sig - 1], 0,
-                                              __ATOMIC_SEQ_CST);
-        /* One consumed snapshot per signal (I686-R4-6): the IGN/DFL
-         * decision, the SA_RESETHAND reset, and the frame below all use
-         * this copy. The snapshot's handler is the installed EIP even
-         * after the reset flips the table back to SIG_DFL. */
-        if (i686_gsig_consume_oneshot(sig, &ga) != 0) {
-            continue;
-        }
+        uint64_t sender;
+        if (!i686_pending_take(ctx, sig, &sender, &ga)) continue;
         if (ga.handler == 1U && sig != 9 && sig != 19) {
             /* SIG_IGN: drop */
             continue;
@@ -678,11 +675,7 @@ static int deliver_pending(i686_ctx_t *ctx, uint32_t restart_nr)
                 (void)kill(getpid(), SIGSTOP);
                 continue;
             }
-            if (sig > 0 && sig < 32) {
-                (void)signal(sig, SIG_DFL);
-                (void)raise(sig);
-            }
-            _exit(128 + sig);
+            terminate_guest(sig);
         }
         ctx->exit_arg = 0; /* no trapno for async */
         /* Linux restarts an untimed wait by retrying the two-byte
@@ -720,14 +713,27 @@ void i686_deliver_wait_signal(i686_ctx_t *ctx, uint32_t restart_nr)
     (void)deliver_pending(ctx, restart_nr);
 }
 
+/* Unreadable sigreturn frames force SIGSEGV, even if the guest had
+ * blocked or ignored it. A usable alternate stack can still catch it. */
+static int64_t sys_restore(i686_ctx_t *ctx, int rt)
+{
+    if (i686_sigreturn(ctx, rt) == 0) return 0;
+    struct i686_gsigaction ga;
+    if (!(__atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST) & (1U << 10)) &&
+        i686_gsig_consume_oneshot(11, &ga) == 0 && ga.handler > 1 &&
+        !sigframe_build_snapshot(ctx, 11, &ga, !!(ga.flags & SA_SIGINFO_), UINT64_MAX))
+        return 0;
+    terminate_guest(11);
+}
+
 /* Syscall adapters (registered from syscalls.c). */
 int64_t i686_sys_sigreturn(i686_ctx_t *ctx);
 int64_t i686_sys_sigreturn(i686_ctx_t *ctx)
 {
-    return i686_sigreturn(ctx, 0) == 0 ? 0 : -14;
+    return sys_restore(ctx, 0);
 }
 int64_t i686_sys_rt_sigreturn(i686_ctx_t *ctx);
 int64_t i686_sys_rt_sigreturn(i686_ctx_t *ctx)
 {
-    return i686_sigreturn(ctx, 1) == 0 ? 0 : -14;
+    return sys_restore(ctx, 1);
 }

@@ -313,6 +313,8 @@ typedef struct i686_ctx {
     uint16_t fpu_cs, fpu_ds;    /* saved selectors for FIP and FDP */
     uint32_t exec_retire;      /* atomic request to leave the old image */
     uint64_t sig_sender[64];    /* first queued sender, see os/wake_signal.h */
+    struct i686_rt_pending *rt_pending[33]; /* Linux signals 32..64 */
+    char comm[16];             /* per-task PR_SET_NAME, inherited on clone */
 } i686_ctx_t;
 
 /* Downward-growing i386 stack. The top is a valid empty ESP. */

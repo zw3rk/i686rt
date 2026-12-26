@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include "os/host_errno.h"
 #include "sys_pass_internal.h"
+#include "os/signal_state.h"
 
 static long sys_setgroups32(i686_ctx_t *ctx, uint32_t n, uint32_t list_va)
 {
@@ -262,7 +263,9 @@ int64_t i686_pass_r_writev(i686_ctx_t *ctx)
             }
             n = write(fd, stk, chunk);
             if (n < 0) {
-                return (total > 0) ? total : i686_host_error(errno);
+                int err = i686_host_error(errno);
+                if (err == -EPIPE) i686_signal_pipe(ctx);
+                return (total > 0) ? total : err;
             }
             total += n;
             if ((size_t)n < chunk) {

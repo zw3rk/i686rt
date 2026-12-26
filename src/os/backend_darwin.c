@@ -16,6 +16,7 @@
 
 #include "os/host_errno.h"
 #include "os/backend.h"
+#include "os/signal_number.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -375,6 +376,17 @@ int64_t rt_host_execve(const char *path, char *const argv[], char *const envp[])
     return (int64_t)i686_host_error(errno);
 }
 
+static int linux_signal(int sig);
+
+static int linux_wait_status(int status)
+{
+    if (WIFCONTINUED(status)) return 0xffff;
+    if (WIFSTOPPED(status)) return (linux_signal(WSTOPSIG(status)) << 8) | 0x7f;
+    if (WIFSIGNALED(status))
+        return linux_signal(WTERMSIG(status)) | (WCOREDUMP(status) ? 0x80 : 0);
+    return WEXITSTATUS(status) << 8;
+}
+
 int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
                       void *rusage_out, rt_worker_sync_t *ws,
                       uint32_t expected_seq)
@@ -387,25 +399,22 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;
     }
-    if ((linux_options & 1) != 0) { /* WNOHANG: single non-blocking reap */
-        got = waitpid((pid_t)pid, &status, WNOHANG);
-        if (got < 0) {
-            return (int64_t)i686_host_error(errno);
-        }
-        if (got == 0) {
-            return 0;
-        }
-        if (linux_status_out != NULL) {
-            *linux_status_out = status;
-        }
-        return (int64_t)got;
+    if (linux_options & ~(1 | 2 | 8)) return -EINVAL;
+    int options = ((linux_options & 1) ? WNOHANG : 0) |
+                  ((linux_options & 2) ? WUNTRACED : 0) |
+                  ((linux_options & 8) ? WCONTINUED : 0);
+    if (!ws || (options & WNOHANG)) {
+        got = wait4((pid_t)pid, &status, options, rusage_out);
+        if (got < 0) return i686_host_error(errno);
+        if (got && linux_status_out) *linux_status_out = linux_wait_status(status);
+        return got;
     }
-    if (pid < 0) {
-        /* Any-child blocking wait: EVFILT_PROC needs one pid, so reap in
+    if (pid <= 0 || options) {
+        /* Any-child or status-change wait: EVFILT_PROC needs one pid, so reap in
          * a wake-pipe-broken poll loop (10 ms quantum, lease-checked). */
         for (;;) {
             struct pollfd pf;
-            got = waitpid((pid_t)-1, &status, WNOHANG);
+            got = wait4((pid_t)pid, &status, options | WNOHANG, rusage_out);
             if (got != 0) {
                 break;
             }
@@ -427,7 +436,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
             return (int64_t)i686_host_error(errno);
         }
         if (linux_status_out != NULL) {
-            *linux_status_out = status;
+            *linux_status_out = linux_wait_status(status);
         }
         return (int64_t)got;
     }
@@ -474,13 +483,12 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
     if (mine != 0) {
         (void)close(kq);
     }
-    (void)rusage_out;
-    got = waitpid((pid_t)pid, &status, 0);
+    got = wait4((pid_t)pid, &status, 0, rusage_out);
     if (got < 0) {
         return (int64_t)i686_host_error(errno);
     }
     if (linux_status_out != NULL) {
-        *linux_status_out = status;
+        *linux_status_out = linux_wait_status(status);
     }
     return (int64_t)got;
 }
@@ -504,21 +512,6 @@ int64_t rt_host_waitid(int idtype, int64_t id, void *linux_siginfo_out,
     return 0;
 }
 
-/* Indexed by Linux i386 signal number. Darwin has no counterpart for
- * SIGSTKFLT, SIGPWR or the real-time signals. */
-static const int host_signals[32] = {
-    0, SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS,
-    SIGFPE, SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM,
-    0, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG,
-    SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO, 0, SIGSYS
-};
-
-static int host_signal(int sig)
-{
-    if (sig == 0) return 0; /* existence probe */
-    return sig > 0 && sig < 32 && host_signals[sig] ? host_signals[sig] : -1;
-}
-
 static int linux_signal(int sig)
 {
     for (int i = 1; i < 32; ++i) {
@@ -529,7 +522,7 @@ static int linux_signal(int sig)
 
 int64_t rt_host_kill(int64_t pid, int linux_sig)
 {
-    int sig = host_signal(linux_sig);
+    int sig = i686_host_signal(linux_sig);
     if (sig < 0) return -EINVAL;
     return kill((pid_t)pid, sig) == 0 ? 0 : i686_host_error(errno);
 }
@@ -537,7 +530,7 @@ int64_t rt_host_kill(int64_t pid, int linux_sig)
 int64_t rt_host_tgkill(int64_t tgid, int64_t tid, int linux_sig)
 {
     (void)tgid;
-    int sig = host_signal(linux_sig);
+    int sig = i686_host_signal(linux_sig);
     if (sig < 0) return -EINVAL;
     pthread_t target = tid ? (pthread_t)(uintptr_t)tid : pthread_self();
     int rc = pthread_kill(target, sig);
