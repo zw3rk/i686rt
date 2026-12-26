@@ -18,61 +18,41 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-/* Detach a writable shared-file cover before any staged write touches
- * it: save the edge neighbours outside [va, end), replace the whole
- * host cover with a private anonymous mapping, then restore them.
- * Backing is swapped only for non-staged MAP_SHARED file pages in the
- * target range, so other neighbours keep their existing mapping. */
+/* A2 munmap leaves the host cover in place, even after the last VMA
+ * disappears. Track the physical binding separately from file identity.
+ * Preserve live edge pages only. A hole might already lie past EOF. */
 int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
                                    size_t cover_len, uint64_t cover_lo)
 {
-    uint8_t kind = 0u, staged = 0u, *head_buf = NULL, *tail_buf = NULL;
-    size_t head_len = (size_t)((uint64_t)va - cover_lo);
-    size_t tail_off = (size_t)(end - cover_lo);
-    size_t tail_len = cover_len - tail_off;
-    uint64_t a;
-    bool need = false;
-    for (a = va; a < end; a += I686_PAGE_SIZE) {
-        if (i686_vm_file_lookup_map((uint32_t)a, NULL, NULL, &kind,
-                                    &staged) == 0 &&
-            kind == I686_BACKING_SHARED_FILE && staged == 0u) {
-            need = true;
-            break;
-        }
-    }
-    if (!need) {
-        return 0;
-    }
-    if (head_len > 0U) {
-        head_buf = malloc(head_len);
-        if (head_buf == NULL) {
-            return -ENOMEM;
-        }
-        memcpy(head_buf, cover, head_len);
-    }
-    if (tail_len > 0U) {
-        tail_buf = malloc(tail_len);
-        if (tail_buf == NULL) {
-            free(head_buf);
-            return -ENOMEM;
-        }
-        memcpy(tail_buf, (uint8_t *)cover + tail_off, tail_len);
+    uint64_t hi = cover_lo + cover_len;
+    uint64_t a = va;
+    while (a < end && !(i686_vm_file_flags((uint32_t)a) & I686_PAGE_HOST_SHARED_FILE))
+        a += I686_PAGE_SIZE;
+    if (a == end) return 0;
+
+    size_t edges = (size_t)(va - cover_lo + hi - end);
+    uint8_t *buf = edges ? calloc(1, edges) : NULL;
+    if (edges && !buf) return -ENOMEM;
+    size_t off = 0;
+    for (a = cover_lo; a < hi;) {
+        if (a == va) { a = end; continue; }
+        if (i686_vm_file_flags((uint32_t)a) & 0x80u)
+            memcpy(buf + off, (uint8_t *)cover + (a - cover_lo), I686_PAGE_SIZE);
+        off += I686_PAGE_SIZE;
+        a += I686_PAGE_SIZE;
     }
     if (mmap(cover, cover_len, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
         int rc = i686_host_error(errno);
-        free(head_buf);
-        free(tail_buf);
+        free(buf);
         return rc;
     }
-    if (head_len > 0U) {
-        memcpy(cover, head_buf, head_len);
-    }
-    if (tail_len > 0U) {
-        memcpy((uint8_t *)cover + tail_off, tail_buf, tail_len);
-    }
-    free(head_buf);
-    free(tail_buf);
+    if (va > cover_lo) memcpy(cover, buf, (size_t)(va - cover_lo));
+    if (hi > end) memcpy((uint8_t *)cover + (end - cover_lo),
+                         buf + (va - cover_lo), (size_t)(hi - end));
+    free(buf);
+    i686_vm_file_flags_clear((uint32_t)cover_lo, cover_len, I686_PAGE_HOST_SHARED_FILE);
+    i686_vm_file_flags_add((uint32_t)cover_lo, cover_len, I686_PAGE_DETACHED);
     return 0;
 }
 
@@ -169,6 +149,11 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
             return (uint32_t)(i686_host_error(errno));
         }
     }
+
+    i686_vm_file_flags_clear(target_va, aligned_len,
+                             I686_PAGE_HOST_SHARED_FILE | I686_PAGE_DETACHED);
+    if (!staged && is_shared && !is_anon)
+        i686_vm_file_flags_add(target_va, aligned_len, I686_PAGE_HOST_SHARED_FILE);
 
     if (rt32_vm_record_region_locked(target_va, target_end,
                                      prot & 0x7U, flags, "[mmap]") != 0) {

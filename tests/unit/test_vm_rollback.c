@@ -88,7 +88,7 @@ int main(void)
      * detach the host cover first: zeroing the replaced sub-page must
      * not write through to the file, and neighbours keep their bytes. */
     {
-        char tmpl[] = "/tmp/i686rt_vmrb_XXXXXX";
+        char tmpl[] = "_build/i686rt_vmrb_XXXXXX";
         int tfd = mkstemp(tmpl);
         if (tfd < 0) return 2;
         (void)unlink(tmpl);
@@ -122,6 +122,17 @@ int main(void)
         CHECK(memcmp(g, want, 4096) == 0 &&
               memcmp(g + 8192, want + 8192, SIZE - 8192) == 0);
         CHECK(i686_vm_file_prot(DEST) == 3 && i686_vm_file_prot(DEST + 8192) == 3);
+        uint8_t staged = 0;
+        CHECK(!i686_vm_file_lookup_map(DEST, NULL, NULL, NULL, &staged) && staged);
+        CHECK(!i686_vm_file_lookup_map(DEST + 8192, NULL, NULL, NULL, &staged) && staged);
+        CHECK(i686_vm_file_note_ftruncate(&cpu, tfd, 8192) == 1);
+        CHECK(g[8192] == 0 && g[0] == want[0]);
+        /* An A2 unmap can leave the physical file binding underneath a hole. */
+        CHECK(rt32_vm_mmap2(&cpu, DEST, SIZE, 3, 0x11, tfd, 0) == DEST);
+        CHECK(rt32_vm_munmap(&cpu, DEST, SIZE) == 0);
+        CHECK(rt32_vm_mmap2(&cpu, DEST + 4096, 4096, 3, 0x32, -1, 0) == DEST + 4096);
+        CHECK(pread(tfd, got, sizeof got, 4096) == (ssize_t)sizeof got &&
+              memcmp(got, want + 4096, sizeof got) == 0);
         close(tfd);
     }
     if (!failures) puts("VM-ROLLBACK OK");

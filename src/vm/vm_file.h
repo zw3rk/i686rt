@@ -60,8 +60,8 @@ uint8_t i686_vm_file_flags(uint32_t gva);
  * stability includes continued access to the original bytes. */
 size_t i686_vm_file_promote_cow(uint32_t gva, size_t len);
 
-/* Copy a file span with zero fill at EOF. On read errors dst is unchanged. */
-int i686_vm_file_stage(void *dst, size_t len, int fd, uint64_t file_offset);
+/* Allocate a zero-padded file image. On success the caller owns *dst. */
+int i686_vm_file_stage(uint8_t **dst, size_t len, int fd, uint64_t file_offset);
 
 /* Populate HVA bytes for a MAP_PRIVATE file mapping at mmap time and
  * mark the span PAGE_COW_CLEAN with write_tag

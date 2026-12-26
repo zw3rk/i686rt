@@ -97,23 +97,15 @@ int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
     uint8_t *tmp = NULL;
     int rc;
     /* Caller holds VM lock + subpage lock (R3-2, VM outer). */
-    if (mprotect(cover, cover_len, PROT_READ | PROT_WRITE) != 0) {
-        return i686_host_error(errno);
-    }
-    /* Stage file bytes aside first, so a read failure leaves the old
-     * cover (and the file behind a shared mapping) untouched. */
+    /* Read before changing protection or replacing a live backing. */
     if (!is_anon) {
-        tmp = calloc(1, len);
-        if (tmp == NULL) {
-            (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
-            return -ENOMEM;
-        }
-        rc = i686_vm_file_stage(tmp, len, fd, file_off);
-        if (rc != 0) {
-            free(tmp);
-            (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
-            return rc;
-        }
+        rc = i686_vm_file_stage(&tmp, len, fd, file_off);
+        if (rc != 0) return rc;
+    }
+    if (mprotect(cover, cover_len, PROT_READ | PROT_WRITE) != 0) {
+        rc = i686_host_error(errno);
+        free(tmp);
+        return rc;
     }
     rc = rt32_vm_a2_detach_shared_cover(target_va, end, cover, cover_len,
                                         cover_lo);

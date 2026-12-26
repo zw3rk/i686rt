@@ -41,6 +41,10 @@ typedef enum {
 #define I686_PAGE_HAS_CODE 0x01u           /* live DBT blocks translated from this page */
 #define I686_PAGE_HAS_SW_RESERVATION 0x02u /* active cross-block LL reservation */
 
+/* Physical host binding survives logical A2 munmap until the cover is replaced. */
+#define I686_PAGE_HOST_SHARED_FILE 0x04u
+#define I686_PAGE_DETACHED 0x08u
+
 /* 32-byte Soft-TLB entry ABI descriptor (UNIFICATION-PLAN 4.3.1). */
 typedef struct {
     uint64_t read_tag;       /* (gva & ~0xFFF) when readable and below EOF, else ~0 */

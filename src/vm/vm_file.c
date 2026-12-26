@@ -252,7 +252,7 @@ size_t i686_vm_file_promote_cow(uint32_t gva, size_t len)
     return promoted;
 }
 
-int i686_vm_file_stage(void *dst, size_t len, int fd, uint64_t file_offset)
+int i686_vm_file_stage(uint8_t **dst, size_t len, int fd, uint64_t file_offset)
 {
     if (!dst || !len || file_offset > INT64_MAX || len > INT64_MAX - file_offset)
         return -EINVAL;
@@ -272,8 +272,7 @@ int i686_vm_file_stage(void *dst, size_t len, int fd, uint64_t file_offset)
         if (!n) break; /* calloc supplied the zero tail at EOF */
         got += (size_t)n;
     }
-    memcpy(dst, tmp, len);
-    free(tmp);
+    *dst = tmp;
     return 0;
 }
 
@@ -281,10 +280,13 @@ int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
                              int fd, uint64_t file_offset)
 {
     if (!s_ready) return -EINVAL;
-    void *dst = (void *)(uintptr_t)(arena_base + gva);
-    int rc = i686_vm_file_stage(dst, len, fd, file_offset);
-    if (!rc) i686_vm_file_set_state(gva, len, I686_PAGE_COW_CLEAN);
-    return rc;
+    uint8_t *tmp;
+    int rc = i686_vm_file_stage(&tmp, len, fd, file_offset);
+    if (rc) return rc;
+    memcpy((void *)(uintptr_t)(arena_base + gva), tmp, len);
+    free(tmp);
+    i686_vm_file_set_state(gva, len, I686_PAGE_COW_CLEAN);
+    return 0;
 }
 
 uint32_t i686_vm_file_shrink_cut(uint32_t map_start, size_t map_len,
@@ -329,7 +331,7 @@ static void vm_file_shrink_invalidate(i686_ctx_t *ctx, uint32_t gva)
  * so access faults; regrow restores them for reread from the file). */
 static void vm_file_shrink_locked(i686_ctx_t *ctx, uint32_t map_start,
                                   size_t map_len, uint64_t map_file_offset,
-                                  uint64_t shrink_size, uint8_t staged)
+                                  uint64_t shrink_size)
 {
     uint64_t map_end;
     uint32_t cut;
@@ -342,9 +344,6 @@ static void vm_file_shrink_locked(i686_ctx_t *ctx, uint32_t map_start,
     map_end = (uint64_t)map_start + (uint64_t)map_len;
     if (map_end > UINT64_C(0x100000000)) {
         return;
-    }
-    if (staged == 0u) {
-        return; /* native: host EOF behaviour, never touch the pages */
     }
     cut = i686_vm_file_shrink_cut(map_start, map_len, map_file_offset,
                                   shrink_size);
@@ -725,7 +724,8 @@ int i686_vm_file_lookup_map(uint32_t gva, int *out_fd,
                 *out_kind = s_maps[i].kind;
             }
             if (out_staged != NULL) {
-                *out_staged = s_maps[i].staged;
+                *out_staged = s_maps[i].staged ||
+                              (i686_vm_file_flags(gva) & I686_PAGE_DETACHED);
             }
             return 0;
         }
@@ -864,27 +864,30 @@ size_t i686_vm_file_note_ftruncate(i686_ctx_t *ctx, int fd,
     size_t shrunk = 0u;
     struct stat st;
     int have_st;
-    uint32_t i;
-    if (s_ready == 0) {
-        return 0u;
-    }
-    /* Serialize traversal vs removal/replacement (I686-R4-3). */
+    if (!s_ready) return 0;
     rt32_vm_lock_acquire();
-    have_st = (fd >= 0 && fstat(fd, &st) == 0) ? 1 : 0;
-    for (i = 0u; i < I686_FILE_MAX_MAPS; i++) {
-        uint8_t staged;
-        if (s_maps[i].used == 0 ||
-            !map_matches_fd(&s_maps[i], fd, have_st, &st) ||
-            (s_maps[i].kind != 1u &&
-             (s_maps[i].kind != 2u || s_maps[i].staged == 0u)) ||
-            new_size >= s_maps[i].file_offset + (uint64_t)s_maps[i].len) {
+    have_st = fd >= 0 && fstat(fd, &st) == 0;
+    for (uint32_t i = 0; i < I686_FILE_MAX_MAPS; ++i) {
+        file_map_t *m = &s_maps[i];
+        if (!m->used || !map_matches_fd(m, fd, have_st, &st) ||
+            (m->kind != I686_BACKING_PRIVATE_FILE && m->kind != I686_BACKING_SHARED_FILE) ||
+            new_size >= m->file_offset + m->len) continue;
+        /* A split can leave a staged edge on a much larger native VMA.
+         * Never zero the native part through its old shared binding. */
+        if (m->staged) {
+            vm_file_shrink_locked(ctx, m->gva, m->len, m->file_offset, new_size);
+            ++shrunk;
             continue;
         }
-        /* Staged mirrors included; natives keep host EOF via staged gate. */
-        staged = s_maps[i].staged;
-        vm_file_shrink_locked(ctx, s_maps[i].gva, s_maps[i].len,
-                              s_maps[i].file_offset, new_size, staged);
-        shrunk++;
+        int changed = 0;
+        for (size_t off = 0; off < m->len; off += I686_FILE_SUBPAGE_SIZE) {
+            uint32_t va = m->gva + (uint32_t)off;
+            if (!(i686_vm_file_flags(va) & I686_PAGE_DETACHED)) continue;
+            vm_file_shrink_locked(ctx, va, I686_FILE_SUBPAGE_SIZE,
+                                  m->file_offset + off, new_size);
+            changed = 1;
+        }
+        shrunk += (size_t)changed;
     }
     rt32_vm_lock_release();
     return shrunk;
