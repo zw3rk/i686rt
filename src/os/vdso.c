@@ -116,6 +116,8 @@ typedef struct vdso_info {
     uint16_t     phnum;
     uint32_t     min_page;     /* page-down of the lowest PT_LOAD vaddr */
     uint32_t     span;         /* page-rounded extent of all PT_LOADs   */
+    uint32_t     sigreturn_off;
+    uint32_t     rt_sigreturn_off;
     uint32_t     vsyscall_off; /* __kernel_vsyscall vaddr - min_page    */
 } vdso_info_t;
 
@@ -298,8 +300,8 @@ static int vdso_parse(vdso_info_t *info)
         return -1;
     }
 
-    /* Resolve __kernel_vsyscall; the image contract requires
-     * e_entry == its value (E07: AT_SYSINFO == vdso_base + e_entry). */
+    /* The symbol table order is unspecified. Resolve both restorers and
+     * check AT_SYSINFO == vdso_base + e_entry (E07). */
     for (uint32_t i = 0U; i < nsyms; i++) {
         elf32_sym_t sym;
         if (vdso_blob_read(sym_off + (size_t)i * sizeof(elf32_sym_t),
@@ -319,17 +321,23 @@ static int vdso_parse(vdso_info_t *info)
         if (memchr(name, '\0', name_room) == NULL) {
             continue;
         }
+        uint32_t *offset;
         if (strcmp((const char *)name, "__kernel_vsyscall") == 0) {
-            if (sym.st_value < info->min_page ||
-                sym.st_value - info->min_page >= info->span ||
-                ehdr.e_entry != sym.st_value) {
-                return -1;
-            }
-            info->vsyscall_off = sym.st_value - info->min_page;
-            return 0;
+            if (ehdr.e_entry != sym.st_value) return -1;
+            offset = &info->vsyscall_off;
+        } else if (strcmp((const char *)name, "__kernel_sigreturn") == 0) {
+            offset = &info->sigreturn_off;
+        } else if (strcmp((const char *)name, "__kernel_rt_sigreturn") == 0) {
+            offset = &info->rt_sigreturn_off;
+        } else {
+            continue;
         }
+        if (sym.st_value < info->min_page ||
+            sym.st_value - info->min_page >= info->span) return -1;
+        *offset = sym.st_value - info->min_page;
     }
-    return -1;
+    return info->vsyscall_off && info->sigreturn_off && info->rt_sigreturn_off
+        ? 0 : -1;
 }
 
 static bool vdso_range_overlaps(const i686_ctx_t *ctx, uint32_t start, uint32_t end)
@@ -433,4 +441,10 @@ uint32_t i686_vdso_vsyscall_addr(const i686_ctx_t *ctx)
         return 0U;
     }
     return ctx->vdso_base + g_vdso.vsyscall_off;
+}
+
+uint32_t i686_vdso_sigreturn_addr(const i686_ctx_t *ctx, int rt)
+{
+    if (!ctx || !ctx->vdso_base || g_vdso_state != 1) return 0;
+    return ctx->vdso_base + (rt ? g_vdso.rt_sigreturn_off : g_vdso.sigreturn_off);
 }

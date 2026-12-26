@@ -265,7 +265,7 @@ int i686_thread_signal(uint32_t tid, int32_t sig)
 #define FUTEX_WAITERS_BIT_      0x80000000u
 #define FUTEX_OWNER_DIED_BIT_   0x40000000u
 #define FUTEX_TID_MASK_         0x3fffffffu
-#define ROBUST_WALK_LIMIT_      1024u
+#define ROBUST_WALK_LIMIT_      2048u
 
 static int robust_fetch_u32(i686_ctx_t *ctx, uint32_t va, uint32_t *out)
 {
@@ -289,7 +289,7 @@ static void wake_tid_word(i686_ctx_t *ctx, uint32_t va)
 }
 
 static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
-                                uint32_t tid, int pending)
+                                uint32_t tid, bool pending, bool pi)
 {
     extern int i686_subpage_range_ok(const i686_ctx_t *, uint32_t, uint64_t, uint8_t);
     extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint32_t *);
@@ -312,7 +312,7 @@ static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
     _Atomic uint32_t *word = i686_guest_ptr(ctx, va);
     old = atomic_load(word);
     for (;;) {
-        if (pending && (old & FUTEX_TID_MASK_) == 0) {
+        if (pending && !pi && (old & FUTEX_TID_MASK_) == 0) {
             /* The owner may have cleared the word just before dying,
              * without yet issuing the wake for this pending unlock. */
             wake = 1;
@@ -331,7 +331,9 @@ static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
         i686_vm32_subpage_unlock();
     }
     /* Never acquire the futex lock while holding the subpage lock. */
-    if (wake) wake_tid_word(ctx, va);
+    /* The kernel hands PI ownership over on task exit. A normal wake
+     * is only valid for non-PI wait queues. */
+    if (wake && !pi) wake_tid_word(ctx, va);
 }
 
 static void robust_exit_walk(i686_ctx_t *ctx, uint32_t tid)
@@ -341,7 +343,7 @@ static void robust_exit_walk(i686_ctx_t *ctx, uint32_t tid)
         int32_t  futex_offset;
         uint32_t list_op_pending;
     } head;
-    uint32_t entry, pending;
+    uint32_t link, pending;
     size_t n;
 
     if (ctx->robust_list_head == 0U) {
@@ -351,23 +353,26 @@ static void robust_exit_walk(i686_ctx_t *ctx, uint32_t tid)
                              sizeof(head)) != 0) {
         return;
     }
-    pending = head.list_op_pending;
-    entry = head.list;
+    /* Each link tags the entry it points at, including an operation
+     * pending outside the list. Compare and dereference untagged VAs. */
+    pending = head.list_op_pending & ~1U;
+    link = head.list;
     for (n = 0; n < ROBUST_WALK_LIMIT_; n++) {
-        uint32_t next;
+        uint32_t entry = link & ~1U;
+        bool pi = (link & 1U) != 0;
         if (entry == 0U || entry == ctx->robust_list_head) {
             break; /* empty or end of the circular list */
         }
-        if (robust_fetch_u32(ctx, entry, &next) != 0) {
+        if (robust_fetch_u32(ctx, entry, &link) != 0) {
             break; /* faulted next pointer: stop the walk */
         }
         if (entry != pending)
-            robust_handle_death(ctx, entry + (uint32_t)head.futex_offset, tid, 0);
-        entry = next;
+            robust_handle_death(ctx, entry + (uint32_t)head.futex_offset,
+                                tid, false, pi);
     }
     if (pending != 0U) {
         robust_handle_death(ctx, pending + (uint32_t)head.futex_offset,
-                            tid, 1);
+                            tid, true, (head.list_op_pending & 1U) != 0);
     }
 }
 
@@ -525,13 +530,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
     uint32_t r_val = 0U;
     uint32_t child_eip = ctx->eip; /* engine sets exit_dest at clone */
 
-    if ((flags & I686_CLONE_VM) == 0U) {
-        /* Process-style clone == fork semantics: the window is private
-         * COW, so host fork() gives exactly this. */
-        extern int64_t i686_sys_call_nr(long nr, i686_ctx_t *ctx);
-        return i686_sys_call_nr(2 /* fork */, ctx);
-    }
-    if ((flags & I686_CLONE_THREAD) == 0U && (flags & I686_CLONE_VM) != 0U) {
+    if (!(flags & I686_CLONE_VM) || !(flags & I686_CLONE_THREAD)) {
         /* CLONE_VM|CLONE_VFORK (glibc posix_spawn — wine's wineserver
          * launch, RC7b): the child only ever execve()s or _exit()s.
          * Under the translator a host fork() copy gives exactly that
@@ -552,11 +551,23 @@ static int64_t r_clone(i686_ctx_t *ctx)
         }
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
-            reset_clone_altstack(ctx, flags);
-            if (newsp != 0U) {
-                ctx->gpr[I686_REG_ESP] = newsp;
+            if (flags & I686_CLONE_VM) {
+                reset_clone_altstack(ctx, flags);
+                if (newsp != 0U) ctx->gpr[I686_REG_ESP] = newsp;
+            }
+            /* fork_child reset the inherited registration. Install only
+             * the explicitly requested addresses in the new process. */
+            if (flags & I686_CLONE_CHILD_CLEARTID)
+                ctx->clear_child_tid = child_tid;
+            if (flags & I686_CLONE_CHILD_SETTID) {
+                uint32_t tid = (uint32_t)ctx->host_tid;
+                (void)i686_copy_to_guest(ctx, child_tid, &tid, sizeof(tid));
             }
             return 0;
+        }
+        if (flags & I686_CLONE_PARENT_SETTID) {
+            uint32_t tid = (uint32_t)pid;
+            (void)i686_copy_to_guest(ctx, parent_tid, &tid, sizeof(tid));
         }
         return (int64_t)pid;
     }
@@ -729,6 +740,7 @@ static void fork_child(void)
         if (atomic_load(&s_signal_leader) != surviving)
             atomic_store(&s_signal_leader, NULL);
         register_leader_locked(surviving);
+        surviving->clear_child_tid = 0U;
         __atomic_store_n(&surviving->pending_signals, 0ULL, __ATOMIC_SEQ_CST);
     }
     (void)pthread_mutex_unlock(&s_registry_lock);

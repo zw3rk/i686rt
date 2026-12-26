@@ -28,4 +28,7 @@ uint32_t i686_vdso_map(i686_ctx_t *ctx);
  * or 0 when unmapped. */
 uint32_t i686_vdso_vsyscall_addr(const i686_ctx_t *ctx);
 
+/* Guest address of the selected signal restorer, or 0 when unmapped. */
+uint32_t i686_vdso_sigreturn_addr(const i686_ctx_t *ctx, int rt);
+
 #endif /* I686RT_OS_VDSO_H */

@@ -44,6 +44,7 @@
 /* Futex opcodes (private-process variants keep Rank-1 -> Rank-7 order). */
 #define I686_FUTEX_WAIT_BITSET 9
 #define I686_FUTEX_WAKE_BITSET 10
+#define I686_FUTEX_REQUEUE 3
 #define I686_FUTEX_CMP_REQUEUE 4
 #define I686_FUTEX_PRIVATE_FLAG 128
 #define I686_FUTEX_CLOCK_REALTIME 256
@@ -492,13 +493,15 @@ int64_t rt_host_futex_requeue(_Atomic uint32_t *pinned_host_uaddr1,
                               const rt_futex_key_t *key2, int requeue_count,
                               const uint32_t *host_endian_cmp_val)
 {
-    /* FUTEX_CMP_REQUEUE(uaddr1, op, wake_nr, cmpval, uaddr2, requeue_nr). */
+    /* val2 is a count, not a timeout pointer. Only CMP_REQUEUE uses val3. */
+    int cmd = host_endian_cmp_val ? I686_FUTEX_CMP_REQUEUE : I686_FUTEX_REQUEUE;
+    uint32_t cmp = host_endian_cmp_val ? *host_endian_cmp_val : 0;
     long rc;
     (void)key1;
     (void)key2;
     rc = syscall(SYS_futex, pinned_host_uaddr1,
-                 I686_FUTEX_CMP_REQUEUE | I686_FUTEX_PRIVATE_FLAG, wake_count,
-                 host_endian_cmp_val, pinned_host_uaddr2, requeue_count);
+                 cmd | I686_FUTEX_PRIVATE_FLAG, wake_count,
+                 requeue_count, pinned_host_uaddr2, cmp);
     return (rc < 0) ? (int64_t)-errno : (int64_t)rc;
 }
 

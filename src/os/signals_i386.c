@@ -38,6 +38,7 @@ static long sig_host_gettid(void)
 #include "os/marshal.h"
 #include "os/sigframe_i386.h"
 #include "os/threads.h"
+#include "os/vdso.h"
 
 /* The host bridge below uses sa_sigaction + SA_SIGINFO throughout
  * (matching interp.c and backend_linux.c): portable across Darwin,
@@ -69,6 +70,7 @@ static const uint8_t retcode_rt[8] = {
     0xb8, 0xad, 0x00, 0x00, 0x00, 0xcd, 0x80, 0x00
 }; /* mov 173,eax; int 0x80 */
 
+#define SA_NODEFER_  0x40000000U
 #define SA_RESTORER_ 0x04000000U
 #define SA_SIGINFO_  0x00000004U
 
@@ -119,13 +121,12 @@ static void restore_fpstate(i686_ctx_t *ctx, const i686_fpstate_32_t *fp)
  * for handler, flags, mask, and restorer — no re-fetch mid-build. */
 static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
                                    const struct i686_gsigaction *ga,
-                                   int sa_siginfo, uint32_t info_va,
-                                   uint32_t uc_va)
+                                   int sa_siginfo)
 {
     i686_sigcontext_t sc;
     i686_fpstate_32_t fp;
     uint32_t sp = ctx->gpr[I686_REG_ESP];
-    uint32_t fp_va, frame_va;
+    uint32_t fp_va, frame_va, info_va = 0, uc_va = 0;
     uint32_t frame_size = sa_siginfo ? sizeof(i686_rt_sigframe_t)
                                      : sizeof(i686_sigframe_t);
     int enter_altstack = 0, disarm_altstack = 0;
@@ -134,22 +135,15 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
         return -1; /* SIG_DFL: caller terminates */
     }
 
-    /* Handler double-fault (RC7b T4b): when the same signal's handler is
-     * already running (a live, not-yet-sigreturned frame) and a fault
-     * re-enters delivery, the kernel's force_sigsegv() clears the handler
-     * and kills instead of recursing.  Before this check, wine's fault
-     * path re-entered save_context forever (SA_ONSTACK rewinds to the
-     * altstack top, so the guard never fired).  A DIFFERENT signal's
-     * handler may nest legitimately, so only the same-signal case is
-     * forced to the default action.  Both frame layouts keep sig at +4.
-     * C2-2: a stale slot must not kill a legitimate re-delivery.  The
-     * guest may unwind out of the handler with siglongjmp (no sigreturn
-     * syscall marks the exit, but the stack pointer is restored past the
-     * frame).  Delivery always parks ESP at the frame base, and handler
-     * code only pushes down, so a current ESP above the live frame base
-     * proves the handler already exited: drop the stale slot and deliver
-     * instead of killing. */
-    if (ctx->sig_last_frame_va != 0U) {
+    uint64_t live_mask = __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
+    uint64_t sig_bit = UINT64_C(1) << (sig - 1);
+    uint64_t action_mask = ((uint64_t)ga->mask[1] << 32) | ga->mask[0];
+    if (!(ga->flags & SA_NODEFER_)) action_mask |= sig_bit;
+
+    /* A blocked synchronous fault in its own live handler is fatal.
+     * SA_NODEFER allows recursion unless the signal was explicitly
+     * masked. A longjmp past the recorded frame leaves a stale slot. */
+    if (((live_mask | action_mask) & sig_bit) && ctx->sig_last_frame_va != 0U) {
         int32_t live = 0;
         (void)i686_copy_from_guest(ctx, &live, ctx->sig_last_frame_va + 4U,
                                    sizeof(live));
@@ -210,22 +204,26 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
 
     /* Save the pre-delivery mask in the frame. A pselect temporary
      * override remains live for the handler but not after sigreturn. */
-    uint64_t live_mask = __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
     uint64_t frame_mask = live_mask;
     int stashed = __atomic_load_n(&ctx->sig_pselect_oldmask_valid,
                                   __ATOMIC_SEQ_CST) != 0;
     if (stashed)
         frame_mask = __atomic_load_n(&ctx->sig_pselect_oldmask, __ATOMIC_SEQ_CST);
     sc.oldmask = (uint32_t)frame_mask;
-    uint32_t restorer = (ga->flags & SA_RESTORER_) ? ga->restorer
-                                                    : frame_va + frame_size - 8U;
+    uint32_t restorer = ga->restorer;
+    if (!(ga->flags & SA_RESTORER_)) {
+        restorer = i686_vdso_sigreturn_addr(ctx, sa_siginfo);
+        if (!restorer) restorer = frame_va + frame_size - 8U;
+    }
     if (sa_siginfo) {
         i686_rt_sigframe_t rt;
         memset(&rt, 0, sizeof(rt));
         rt.pretcode = restorer;
         rt.sig = sig;
-        rt.pinfo = frame_va + offsetof(i686_rt_sigframe_t, siginfo);
-        rt.puc = frame_va + offsetof(i686_rt_sigframe_t, ucontext);
+        info_va = frame_va + offsetof(i686_rt_sigframe_t, siginfo);
+        uc_va = frame_va + offsetof(i686_rt_sigframe_t, ucontext);
+        rt.pinfo = info_va;
+        rt.puc = uc_va;
         rt.ucontext.mcontext = sc;
         rt.ucontext.sigmask = frame_mask;
         rt.ucontext.stack_sp = ctx->altstack_sp;
@@ -249,8 +247,7 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
 
     if (stashed)
         __atomic_store_n(&ctx->sig_pselect_oldmask_valid, 0U, __ATOMIC_SEQ_CST);
-    uint64_t blocked = live_mask | (UINT64_C(1) << (sig - 1)) |
-                       ((uint64_t)ga->mask[1] << 32) | ga->mask[0];
+    uint64_t blocked = live_mask | action_mask;
     __atomic_store_n(&ctx->sig_mask, blocked, __ATOMIC_SEQ_CST);
     if (enter_altstack) ctx->altstack_onstack = 1U;
     if (disarm_altstack) {
@@ -301,11 +298,13 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
     /* i386 ABI: DF=0 at handler entry; sc already holds the
      * pre-delivery eflags. DF lives in eflags, not the lazy word. */
     ctx->eflags &= ~I686_EF_DF;
+    ctx->gpr[I686_REG_EAX] = (uint32_t)sig;
+    ctx->gpr[I686_REG_EDX] = info_va;
+    ctx->gpr[I686_REG_ECX] = uc_va;
     ctx->gpr[I686_REG_ESP] = frame_va;
     ctx->sig_last_frame_va = frame_va;
     ctx->sig_last_frame_rt = (uint32_t)sa_siginfo;
     ctx->eip = ga->handler;
-    (void)info_va; (void)uc_va;
     return 0;
 }
 
@@ -317,12 +316,11 @@ int i686_sigframe_build(i686_ctx_t *ctx, int sig, uint32_t handler,
                         uint32_t uc_va)
 {
     struct i686_gsigaction ga;
-    (void)handler; (void)restorer;
+    (void)handler; (void)restorer; (void)info_va; (void)uc_va;
     if (i686_gsig_snapshot(sig, &ga) != 0) {
         return -1;
     }
-    return sigframe_build_snapshot(ctx, sig, &ga, sa_siginfo, info_va,
-                                   uc_va);
+    return sigframe_build_snapshot(ctx, sig, &ga, sa_siginfo);
 }
 
 int i686_sigreturn(i686_ctx_t *ctx, int rt)
@@ -580,7 +578,7 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
             }
         }
         rt = (ga.flags & SA_SIGINFO_) ? 1 : 0;
-        return sigframe_build_snapshot(ctx, sig, &ga, rt, 0U, 0U);
+        return sigframe_build_snapshot(ctx, sig, &ga, rt);
     }
 }
 
@@ -653,7 +651,7 @@ int i686_deliver_pending(i686_ctx_t *ctx)
                            __ATOMIC_SEQ_CST);
         ctx->exit_arg = 0; /* no trapno for async */
         return sigframe_build_snapshot(ctx, sig, &ga,
-                                       (ga.flags & 0x4U) ? 1 : 0, 0U, 0U);
+                                       (ga.flags & SA_SIGINFO_) != 0);
     }
     if (__atomic_load_n(&ctx->sig_pselect_oldmask_valid,
                         __ATOMIC_SEQ_CST) != 0U) {

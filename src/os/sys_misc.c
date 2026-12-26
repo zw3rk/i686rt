@@ -46,14 +46,6 @@ static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int ma
                                      maxevents, timeout_ms));
 }
 
-static int64_t host_epoll_pwait(int epfd, i686_host_epoll_event_t *events, int maxevents,
-                                int timeout_ms, const uint8_t *mask8)
-{
-    return fixup((int64_t)epoll_pwait(epfd, events,
-                                      maxevents, timeout_ms,
-                                      (const sigset_t *)(const void *)mask8));
-}
-
 static int64_t host_sysinfo(uint8_t *out112)
 {
     struct sysinfo si;
@@ -96,17 +88,6 @@ static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int ma
     (void)events;
     (void)maxevents;
     (void)timeout_ms;
-    return i686_host_error(ENOSYS);
-}
-
-static int64_t host_epoll_pwait(int epfd, i686_host_epoll_event_t *events, int maxevents,
-                                int timeout_ms, const uint8_t *mask8)
-{
-    (void)epfd;
-    (void)events;
-    (void)maxevents;
-    (void)timeout_ms;
-    (void)mask8;
     return i686_host_error(ENOSYS);
 }
 
@@ -331,53 +312,50 @@ static void pselect_stash_old(i686_ctx_t *ctx, uint64_t old)
                      __ATOMIC_SEQ_CST);
 }
 
+/* pselect6 and epoll_pwait share guest-only signal handling. A host
+ * sigset would block the translator's own wake and fault signals. */
+static int wait_mask_begin(i686_ctx_t *ctx, uint32_t va, uint32_t size,
+                           uint64_t *old)
+{
+    uint64_t set;
+    if (!va) return 0;
+    if (size != sizeof(set)) return -EINVAL;
+    int e = i686_copy_from_guest(ctx, &set, va, sizeof(set));
+    if (e != 0) return e;
+    set &= ~PSEL_UNBLOCKABLE;
+    *old = __atomic_exchange_n(&ctx->sig_mask, set, __ATOMIC_SEQ_CST);
+    if (pselect_deliverable(ctx, set)) {
+        pselect_stash_old(ctx, *old);
+        return -EINTR;
+    }
+    return 0;
+}
+
+static void wait_mask_end(i686_ctx_t *ctx, uint64_t old, int64_t result)
+{
+    uint64_t live = __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
+    if ((result == -EINTR || result >= 0) && pselect_deliverable(ctx, live))
+        pselect_stash_old(ctx, old);
+    else
+        __atomic_store_n(&ctx->sig_mask, old, __ATOMIC_SEQ_CST);
+}
+
 static int64_t pselect_common(i686_ctx_t *ctx, int tmode)
 {
     uint32_t sm_va = ctx->gpr[I686_REG_EBP];
+    uint32_t pair[2] = {0};
     uint64_t old = 0;
-    uint64_t tmp = 0;
-    int swapped = 0;
-    int64_t r;
 
     if (sm_va != 0u) {
-        uint32_t pair[2];
         int e = i686_copy_from_guest(ctx, pair, sm_va, sizeof(pair));
-
         if (e != 0) return e;
-        if (pair[0] != 0u) {
-            uint64_t set;
-
-            if (pair[1] != 8u) {
-                return -EINVAL;
-            }
-            e = i686_copy_from_guest(ctx, &set, pair[0], sizeof(set));
-            if (e != 0) return e;
-            tmp = set & ~PSEL_UNBLOCKABLE;
-            old = __atomic_exchange_n(&ctx->sig_mask, tmp,
-                                      __ATOMIC_SEQ_CST);
-            swapped = 1;
-            /* Race the sleep (the atomicity pselect exists to close):
-             * a signal already pending and unblocked by the temporary
-             * mask reports EINTR without sleeping. */
-            if (pselect_deliverable(ctx, tmp)) {
-                pselect_stash_old(ctx, old);
-                return -EINTR;
-            }
-        }
+        e = wait_mask_begin(ctx, pair[0], pair[1], &old);
+        if (e != 0) return e;
     }
-    r = do_select(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
-                  ctx->gpr[I686_REG_EDX], ctx->gpr[I686_REG_ESI],
-                  ctx->gpr[I686_REG_EDI], tmode);
-    if (swapped) {
-        uint64_t live =
-            __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
-        if ((r == -(int64_t)EINTR || r >= 0) &&
-            pselect_deliverable(ctx, live)) {
-            pselect_stash_old(ctx, old);
-        } else {
-            __atomic_store_n(&ctx->sig_mask, old, __ATOMIC_SEQ_CST);
-        }
-    }
+    int64_t r = do_select(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
+                          ctx->gpr[I686_REG_EDX], ctx->gpr[I686_REG_ESI],
+                          ctx->gpr[I686_REG_EDI], tmode);
+    if (pair[0]) wait_mask_end(ctx, old, r);
     return r;
 }
 
@@ -464,32 +442,20 @@ static int64_t do_epoll_wait(i686_ctx_t *ctx, uint32_t epfd, uint32_t ev_va,
 {
     i686_host_epoll_event_t *host_arr = NULL;
     uint8_t *guest_arr = NULL;
-    uint8_t mask8[8];
-    int64_t r;
+    uint64_t old = 0;
 
     if ((int32_t)maxevents <= 0 || maxevents > (INT32_MAX / I686_HOST_EPOLL_SZ)) {
         return -EINVAL;
     }
-    if (mask_va != 0u) {
-        if (sigsetsize != 8u) {
-            return -EINVAL;
-        }
-        {
-            int e = i686_copy_from_guest(ctx, mask8, mask_va, sizeof(mask8));
-            if (e != 0) return e;
-        }
-    }
-
     host_arr = malloc((size_t)maxevents * I686_HOST_EPOLL_SZ);
-    if (host_arr == NULL) {
-        return -ENOMEM;
+    if (host_arr == NULL) return -ENOMEM;
+    int e = wait_mask_begin(ctx, mask_va, sigsetsize, &old);
+    if (e != 0) {
+        free(host_arr);
+        return e;
     }
-    if (mask_va != 0u) {
-        r = host_epoll_pwait((int)epfd, host_arr, (int)maxevents,
-                             (int)timeout_ms, mask8);
-    } else {
-        r = host_epoll_wait((int)epfd, host_arr, (int)maxevents, (int)timeout_ms);
-    }
+    int64_t r = host_epoll_wait((int)epfd, host_arr, (int)maxevents, (int)timeout_ms);
+    if (mask_va) wait_mask_end(ctx, old, r);
     if (r > 0) {
         guest_arr = (uint8_t *)malloc((size_t)r * 12u);
         if (guest_arr == NULL) {

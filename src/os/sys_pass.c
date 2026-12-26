@@ -347,7 +347,8 @@ static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val
                                 uint32_t);
     static const uint32_t timeout_cmds =
         (1u << FUTEX_WAIT_) | (1u << FUTEX_LOCK_PI_) |
-        (1u << FUTEX_WAIT_BITSET_) | (1u << FUTEX_WAIT_REQUEUE_PI_);
+        (1u << FUTEX_WAIT_BITSET_) | (1u << FUTEX_WAIT_REQUEUE_PI_) |
+        (1u << FUTEX_LOCK_PI2_);
     static const uint32_t uaddr2_cmds =
         (1u << FUTEX_REQUEUE_) | (1u << FUTEX_CMP_REQUEUE_) |
         (1u << FUTEX_WAKE_OP_) | (1u << FUTEX_WAIT_REQUEUE_PI_) |

@@ -14,6 +14,10 @@
 #include <unistd.h>
 
 #include "os/threads.h"
+#include "os/backend.h"
+#include "os/sigframe_i386.h"
+#include "os/vdso.h"
+#include "rt32/rt32.h"
 #include "os/marshal.h"
 #include "os/syscalls_i386.h"
 
@@ -66,7 +70,9 @@ static int raced_cas(_Atomic uint32_t *word, uint32_t *expected, uint32_t value)
 
 static i686_ctx_t leader;
 static uint32_t window[8192];
-enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG };
+enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG,
+                FORK_TID, CLONE_TID, ROBUST_LIMIT, ROBUST_TAGS, EXIT_ONE,
+                SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64 };
 static enum scenario which;
 
 #define REQUIRE(expr) do { if (!(expr)) { \
@@ -146,11 +152,169 @@ static void check_wake(int priv)
         moved = syscall(SYS_futex, &window[1032], 4 | priv, 0, 1, &window[1029], 0);
     }
     REQUIRE(moved == 1);
-    robust_handle_death(&leader, 0x1014, 42, 0);
+    robust_handle_death(&leader, 0x1014, 42, false, false);
     REQUIRE(pthread_join(waiter, NULL) == 0);
     REQUIRE(window[1029] == 0xc0000000);
 }
 #endif
+
+static void *exit_one(void *arg)
+{
+    (void)arg;
+    rt_host_exit_thread(42);
+}
+
+static void check_fork_tid(void)
+{
+    int status;
+    uint32_t flags = I686_CLONE_CHILD_CLEARTID | I686_CLONE_CHILD_SETTID |
+                     I686_CLONE_PARENT_SETTID | 17U;
+    leader.gpr[I686_REG_EDI] = 0x1020;
+    long pid = invoke(&leader, which == FORK_TID ? I686__NR_fork : I686__NR_clone,
+                      flags, 0, 0x1024, 0);
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        REQUIRE(leader.clear_child_tid == (which == FORK_TID ? 0U : 0x1020U));
+        if (which == CLONE_TID) REQUIRE(window[1032] == (uint32_t)getpid());
+        REQUIRE(invoke(&leader, I686__NR_exit, 0, 0, 0, 0) == 0);
+        REQUIRE(window[1024] == 42 && window[1032] == 0U);
+        _exit(0);
+    }
+    REQUIRE(waitpid((pid_t)pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    REQUIRE(leader.clear_child_tid == 0x1000);
+    if (which == CLONE_TID) REQUIRE(window[1033] == (uint32_t)pid);
+}
+
+static void check_robust_walk(void)
+{
+    uint32_t tag = which == ROBUST_TAGS ? 1U : 0U;
+    uint32_t first = 0x1010;
+    window[1024] = first | tag;
+    window[1025] = 4;
+    window[1026] = 0x7000 | tag;
+    window[0x7004 / 4] = 42;
+    for (uint32_t i = 0; i < 2049; i++) {
+        size_t n = (first + 8 * i) / 4;
+        window[n] = (first + 8 * (i + 1)) | (i % 2 ? 0U : tag);
+        window[n + 1] = 42;
+    }
+    REQUIRE(invoke(&leader, I686__NR_set_robust_list, 0x1000, 12, 0, 0) == 0);
+    robust_exit_walk(&leader, 42);
+    for (uint32_t i = 0; i < 2048; i++)
+        REQUIRE(window[(first + 8 * i + 4) / 4] == 0x40000000U);
+    REQUIRE(window[(first + 8 * 2048 + 4) / 4] == 42);
+    REQUIRE(window[0x7004 / 4] == 0x40000000U);
+}
+
+extern int i686_deliver_pending(i686_ctx_t *ctx);
+
+enum { SIGNAL_NR = 10, SIGNAL_BIT = 1U << 9, NODEFER_FLAG = 0x40000000U };
+
+static void set_action(uint32_t flags, uint32_t mask)
+{
+    uint32_t action[] = {0x2000, flags, 0x2040, mask, 0};
+    REQUIRE(i686_copy_to_guest(&leader, 0x11000, action, sizeof(action)) == 0);
+    REQUIRE(invoke(&leader, I686__NR_rt_sigaction, SIGNAL_NR, 0x11000, 0, 8) == 0);
+    leader.gpr[I686_REG_ESP] = 0x18000;
+    leader.gpr[I686_REG_EAX] = 0x1111;
+    leader.gpr[I686_REG_ECX] = 0x2222;
+    leader.gpr[I686_REG_EDX] = 0x3333;
+}
+
+static uint32_t deliver(void)
+{
+    leader.pending_signals = SIGNAL_BIT;
+    REQUIRE(i686_deliver_pending(&leader) == 0);
+    REQUIRE(leader.pending_signals == 0 && leader.eip == 0x2000);
+    return leader.gpr[I686_REG_ESP];
+}
+
+static void restore(int rt)
+{
+    leader.gpr[I686_REG_ESP] += rt ? 4U : 8U;
+    REQUIRE(i686_sigreturn(&leader, rt) == 0);
+}
+
+static void check_delivery(void)
+{
+    static const uint8_t sigret[] = {0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80};
+    static const uint8_t rtret[] = {0xb8, 173, 0, 0, 0, 0xcd, 0x80};
+    int rt = which == RT_FRAME;
+    leader.region_count = 0;
+    REQUIRE(i686_vm32_init(&leader, UINT64_MAX) == 0);
+    REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x8000, 3, 0x32, -1, 0) == 0x10000);
+    REQUIRE(i686_vdso_map(&leader) != 0);
+    if (which == NODEFER) {
+        set_action(NODEFER_FLAG, 2U);
+        uint32_t first = deliver();
+        REQUIRE(leader.sig_mask == 2U);
+        REQUIRE(deliver() < first);
+        restore(0);
+        REQUIRE(leader.sig_mask == 2U && leader.gpr[I686_REG_ESP] == first);
+        restore(0);
+        REQUIRE(leader.sig_mask == 0U);
+        set_action(NODEFER_FLAG, SIGNAL_BIT);
+        first = deliver();
+        REQUIRE(leader.sig_mask == SIGNAL_BIT);
+        leader.pending_signals = SIGNAL_BIT;
+        REQUIRE(i686_deliver_pending(&leader) == -1);
+        REQUIRE(leader.pending_signals == SIGNAL_BIT && leader.gpr[I686_REG_ESP] == first);
+        return;
+    }
+    set_action(rt ? 4U : 0U, 0U);
+    uint32_t frame = deliver();
+    uint32_t entry;
+    REQUIRE(i686_copy_from_guest(&leader, &entry, frame, sizeof(entry)) == 0);
+    REQUIRE(entry >= leader.vdso_base && entry - leader.vdso_base < 4096U);
+    REQUIRE(memcmp(i686_guest_ptr(&leader, entry), rt ? rtret : sigret,
+                   rt ? sizeof(rtret) : sizeof(sigret)) == 0);
+    REQUIRE(leader.gpr[I686_REG_EAX] == SIGNAL_NR);
+    REQUIRE(leader.gpr[I686_REG_EDX] == (rt ? frame + 0x10U : 0U));
+    REQUIRE(leader.gpr[I686_REG_ECX] == (rt ? frame + 0x90U : 0U));
+    REQUIRE(leader.sig_mask == SIGNAL_BIT);
+    restore(rt);
+    REQUIRE(leader.gpr[I686_REG_EAX] == 0x1111 && leader.gpr[I686_REG_ECX] == 0x2222);
+    REQUIRE(leader.gpr[I686_REG_EDX] == 0x3333 && leader.sig_mask == 0);
+    set_action(0x04000000U, 0U);
+    frame = deliver();
+    REQUIRE(i686_copy_from_guest(&leader, &entry, frame, sizeof(entry)) == 0);
+    REQUIRE(entry == 0x2040U);
+}
+
+static void check_pwait(void)
+{
+    long fd = invoke(&leader, I686__NR_epoll_create, 1, 0, 0, 0);
+#ifdef __linux__
+    REQUIRE(fd >= 0);
+#endif
+    uint32_t action[] = {0x2000, 0, 0, 0, 0};
+    memcpy(&window[1024], action, sizeof(action));
+    REQUIRE(invoke(&leader, I686__NR_rt_sigaction, SIGNAL_NR, 0x1000, 0, 8) == 0);
+    leader.gpr[I686_REG_ESP] = 0x7000;
+    leader.gpr[I686_REG_EDI] = 0x1100;
+    leader.gpr[I686_REG_EBP] = 8;
+    leader.sig_mask = SIGNAL_BIT;
+    leader.pending_signals = SIGNAL_BIT;
+    /* The temporary mask cannot block SIGKILL or SIGSTOP. */
+    window[0x1100 / 4] = 2U | (1U << 8) | (1U << 18);
+    REQUIRE(invoke(&leader, I686__NR_epoll_pwait, (uint32_t)fd, 0x1200, 1, 0) == -EINTR);
+    REQUIRE(leader.sig_mask == 2U && leader.sig_pselect_oldmask_valid);
+    REQUIRE(i686_deliver_pending(&leader) == 0);
+    REQUIRE(leader.sig_mask == (2U | SIGNAL_BIT));
+    restore(0);
+    REQUIRE(leader.sig_mask == SIGNAL_BIT && !leader.sig_pselect_oldmask_valid);
+    /* The opposite swap must leave the signal pending. Linux times out
+     * normally, Darwin's guest shim returns ENOSYS. Both restore the mask. */
+    leader.sig_mask = 0;
+    leader.pending_signals = SIGNAL_BIT;
+    window[0x1100 / 4] = SIGNAL_BIT;
+    long rc = invoke(&leader, I686__NR_epoll_pwait, (uint32_t)fd, 0x1200, 1, 0);
+    REQUIRE(rc == (fd < 0 ? -38 : 0));
+    REQUIRE(leader.sig_mask == 0 && !leader.sig_pselect_oldmask_valid);
+    REQUIRE(leader.pending_signals == SIGNAL_BIT);
+    if (fd >= 0) REQUIRE(close((int)fd) == 0);
+}
 
 static void run_case(void)
 {
@@ -174,6 +338,36 @@ static void run_case(void)
         check_wake(128);
     }
 #endif
+    switch (which) {
+    case FORK_TID: case CLONE_TID:
+        check_fork_tid();
+        return;
+    case ROBUST_LIMIT: case ROBUST_TAGS:
+        check_robust_walk();
+        return;
+    case EXIT_ONE: {
+        void *result;
+        REQUIRE(pthread_create(&worker, NULL, exit_one, NULL) == 0);
+        REQUIRE(pthread_join(worker, &result) == 0);
+        REQUIRE((intptr_t)result == 42);
+        return;
+    }
+    case SIG_FRAME: case RT_FRAME: case NODEFER:
+        check_delivery();
+        return;
+    case PWAIT:
+        check_pwait();
+        return;
+    case PI32: case PI64:
+        /* A timeout spanning the address-space boundary must fault even
+         * on hosts without PI futex support, before entering the wait. */
+        window[1024] = 0;
+        REQUIRE(invoke(&leader, which == PI32 ? I686__NR_futex : I686__NR_futex_time64,
+                       0x1000, 13U | 128U, 0, UINT32_MAX - 3U) == -EFAULT);
+        return;
+    default:
+        break;
+    }
     if (which == NOHANG) {
         int fd[2];
         REQUIRE(pipe(fd) == 0);
@@ -228,11 +422,14 @@ int main(void)
 {
     static const char *const names[] = {
         "worker exit_group", "leader exit", "exec guard", "altstack",
-        "context reclamation", "owner death", "owner change", "wait4 WNOHANG"
+        "context reclamation", "owner death", "owner change", "wait4 WNOHANG",
+        "fork cleartid", "clone cleartid", "robust limit", "robust PI tags",
+        "backend thread exit", "sigframe", "rt_sigframe", "SA_NODEFER",
+        "epoll_pwait", "LOCK_PI2 time32", "LOCK_PI2 time64"
     };
     int failures = 0;
     /* Keep terminal syscalls and registry state isolated per scenario. */
-    for (which = GROUP; which <= NOHANG; ++which) {
+    for (which = GROUP; which <= PI64; ++which) {
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {

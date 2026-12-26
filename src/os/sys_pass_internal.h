@@ -194,6 +194,7 @@ int pipe2(int [2], int);
 #define FUTEX_WAKE_BITSET_    10u
 #define FUTEX_WAIT_REQUEUE_PI_ 11u
 #define FUTEX_CMP_REQUEUE_PI_  12u
+#define FUTEX_LOCK_PI2_       13u
 #define FUTEX_PRIVATE_FLAG_    128u
 #define FUTEX_CLOCK_REALTIME_  256u
 #define FUTEX_CMD_MASK_        0x7Fu
