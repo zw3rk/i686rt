@@ -112,7 +112,7 @@ static int64_t sock_socket(uint32_t domain, uint32_t type, uint32_t protocol)
     return rt_host_socket((int)domain, (int)type, (int)protocol);
 }
 
-/* sockaddrs are byte-identical between i386 and the host; the kernel reads
+/* Backends translate Linux addresses as needed. The kernel reads
  * at most sizeof(struct sockaddr_storage) bytes (net/compat.c clamps
  * msg_namelen; move_addr_to_kernel copies min(len, 128)), so the bounds
  * pre-check uses that clamp. */
@@ -315,9 +315,7 @@ static int64_t sock_setsockopt(i686_ctx_t *ctx, uint32_t fd, uint32_t level,
          * warns and stores 0) */
         tv.tv_sec  = (g.tv_sec < 0) ? 0 : (time_t)g.tv_sec;
         tv.tv_usec = (suseconds_t)g.tv_usec;
-        int host_opt = (optname == I686_SO_RCVTIMEO_OLD) ? SO_RCVTIMEO
-                                                         : SO_SNDTIMEO;
-        return rt_host_setsockopt((int)fd, SOL_SOCKET, host_opt, &tv,
+        return rt_host_setsockopt((int)fd, (int)level, (int)optname, &tv,
                                   (uint32_t)sizeof(tv));
     }
     if (val_va != 0U && !va_ok(val_va, optlen)) {
@@ -348,11 +346,9 @@ static int64_t sock_getsockopt(i686_ctx_t *ctx, uint32_t fd, uint32_t level,
         }
         struct timeval tv;
         uint32_t       hlen = (uint32_t)sizeof(tv);
-        int host_opt = (optname == I686_SO_RCVTIMEO_OLD) ? SO_RCVTIMEO
-                                                         : SO_SNDTIMEO;
         {
             int64_t grc =
-                rt_host_getsockopt((int)fd, SOL_SOCKET, host_opt, &tv, &hlen);
+                rt_host_getsockopt((int)fd, (int)level, (int)optname, &tv, &hlen);
             if (grc < 0) {
                 return grc;
             }

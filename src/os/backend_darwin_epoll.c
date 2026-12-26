@@ -124,11 +124,21 @@ static void drop_alias(int fd)
 
 static int install(struct epoll_set *set, struct watch *w, int pin, uint32_t mask)
 {
+    int mode = fcntl(pin, F_GETFL);
+    if (mode < 0) {
+        int error = i686_host_error(errno);
+        close(pin);
+        return error;
+    }
+    mode &= O_ACCMODE;
     for (unsigned bit = EP_IN; bit <= EP_OUT; bit *= 4) {
-        if (!(mask & bit)) continue;
+        /* EV_CLEAR prevents ordinary unrequested readiness from spinning
+         * the wait loop. EOF remains reportable even with no interest. */
+        if ((bit == EP_IN && mode == O_WRONLY) || (bit == EP_OUT && mode == O_RDONLY))
+            continue;
         struct kevent change;
         int filter = bit == EP_IN ? EVFILT_READ : EVFILT_WRITE;
-        int flags = EV_ADD | ((mask & EP_EDGE) ? EV_CLEAR : 0);
+        int flags = EV_ADD | ((mask & EP_EDGE) || !(mask & bit) ? EV_CLEAR : 0);
         EV_SET(&change, (uintptr_t)pin, filter, flags, 0, 0, w);
         if (kevent(set->kq, &change, 1, NULL, 0, NULL)) {
             int rc = i686_host_error(errno);
@@ -321,7 +331,7 @@ static int drain(struct epoll_set *s, i686_host_epoll_event_t *out, int max)
         struct watch *w = events[i].udata;
         if (!w || !w->file || w->disabled || (uintptr_t)w->pin != events[i].ident)
             continue;
-        w->pending |= events[i].filter == EVFILT_READ ? EP_IN : EP_OUT;
+        w->pending |= w->mask & (events[i].filter == EVFILT_READ ? EP_IN : EP_OUT);
         if (events[i].flags & EV_ERROR) w->pending |= EP_ERR;
         if (events[i].flags & EV_EOF) w->pending |= EP_HUP;
     }
@@ -333,12 +343,12 @@ static int drain(struct epoll_set *s, i686_host_epoll_event_t *out, int max)
         if (!w->pending) continue;
         if (got == max) {
             /* Keep undelivered edges. Level readiness is resampled. */
-            if (!(w->mask & EP_EDGE)) w->pending = 0;
+            if (!(w->mask & EP_EDGE)) w->pending &= EP_HUP;
             continue;
         }
         out[got++] = (i686_host_epoll_event_t){.events = w->pending, .data.u64 = w->cookie};
         s->cursor = (index + 1) % EP_MAX;
-        w->pending = 0;
+        w->pending &= (w->mask & (EP_EDGE | EP_ONESHOT)) ? 0 : EP_HUP;
         if (w->mask & EP_ONESHOT) {
             (void)close(w->pin);
             w->pin = -1;

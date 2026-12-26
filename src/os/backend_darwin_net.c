@@ -38,6 +38,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <poll.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include "os/darwin_socket.h"
 
 /* libSystem ulock SPI (no public header; signatures verified by probe). */
 extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
@@ -58,7 +61,9 @@ static bool lease_valid(const rt_worker_sync_t *ws, uint32_t expected_seq)
 
 int64_t rt_host_socket(int linux_domain, int linux_type, int protocol)
 {
-    int fd = socket(linux_domain, linux_type & 0xff, protocol);
+    int domain = darwin_domain(linux_domain);
+    if (domain < 0) return domain;
+    int fd = socket(domain, linux_type & 0xff, protocol);
     if (fd < 0) {
         return (int64_t)i686_host_error(errno);
     }
@@ -74,7 +79,9 @@ int64_t rt_host_socket(int linux_domain, int linux_type, int protocol)
 int64_t rt_host_socketpair(int linux_domain, int linux_type, int protocol,
                            int sv[2])
 {
-    if (socketpair(linux_domain, linux_type & 0xff, protocol, sv) != 0) {
+    int domain = darwin_domain(linux_domain);
+    if (domain < 0) return domain;
+    if (socketpair(domain, linux_type & 0xff, protocol, sv) != 0) {
         return (int64_t)i686_host_error(errno);
     }
     /* I686-R12-4: mirror the SOCK_CLOEXEC/SOCK_NONBLOCK handling of
@@ -94,21 +101,20 @@ int64_t rt_host_socketpair(int linux_domain, int linux_type, int protocol,
 
 int64_t rt_host_bind(int fd, const void *linux_addr, uint32_t addrlen)
 {
-    return (bind(fd, linux_addr, (socklen_t)addrlen) == 0) ? 0 : (int64_t)i686_host_error(errno);
+    struct sockaddr_storage addr;
+    int err = darwin_address(&addr, linux_addr, addrlen);
+    if (err) return err;
+    return (bind(fd, (struct sockaddr *)&addr, (socklen_t)addrlen) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_connect(int fd, const void *linux_addr, uint32_t addrlen,
                         rt_worker_sync_t *ws, uint32_t expected_seq)
 {
-    int w = i686_darwin_wait_fd(fd, 1, ws, expected_seq, 30000);
-    int rc;
-    if (w < 0) {
-        return (int64_t)w;
-    }
-    if (w == 0) {
-        return -EINTR;
-    }
-    rc = connect(fd, linux_addr, (socklen_t)addrlen);
+    struct sockaddr_storage addr;
+    int err = darwin_address(&addr, linux_addr, addrlen);
+    if (err) return err;
+    if (!lease_valid(ws, expected_seq)) return -EINTR;
+    int rc = connect(fd, (struct sockaddr *)&addr, (socklen_t)addrlen);
     return (rc == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
@@ -117,20 +123,33 @@ int64_t rt_host_listen(int fd, int backlog)
     return (listen(fd, backlog) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
+static int export_address(void *dst, uint32_t *capacity,
+                          struct sockaddr_storage *addr, socklen_t len)
+{
+    if (!capacity || (!dst && *capacity)) return -EFAULT;
+    if (len > sizeof *addr) return -EINVAL;
+    linux_address(addr, len);
+    size_t n = *capacity < len ? *capacity : len;
+    if (n) memcpy(dst, addr, n);
+    *capacity = len;
+    return 0;
+}
+
 int64_t rt_host_accept4(int fd, void *linux_addr_out, uint32_t *addrlen_inout,
                         int linux_flags, rt_worker_sync_t *ws,
                         uint32_t expected_seq)
 {
     int w = i686_darwin_wait_fd(fd, 0, ws, expected_seq, 30000);
     int cfd;
-    socklen_t len = (addrlen_inout != NULL) ? (socklen_t)*addrlen_inout : 0u;
+    struct sockaddr_storage addr = {0};
+    socklen_t len = sizeof addr;
     if (w < 0) {
         return (int64_t)w;
     }
     if (w == 0) {
         return -EINTR;
     }
-    cfd = accept(fd, linux_addr_out, (addrlen_inout != NULL) ? &len : NULL);
+    cfd = accept(fd, linux_addr_out ? (struct sockaddr *)&addr : NULL, linux_addr_out ? &len : NULL);
     if (cfd < 0) {
         return (int64_t)i686_host_error(errno);
     }
@@ -143,8 +162,12 @@ int64_t rt_host_accept4(int fd, void *linux_addr_out, uint32_t *addrlen_inout,
         int fl = fcntl(cfd, F_GETFL);
         (void)fcntl(cfd, F_SETFL, ((fl < 0) ? 0 : fl) | O_NONBLOCK);
     }
-    if (addrlen_inout != NULL) {
-        *addrlen_inout = (uint32_t)len;
+    if (linux_addr_out) {
+        int rc = export_address(linux_addr_out, addrlen_inout, &addr, len);
+        if (rc) {
+            close(cfd);
+            return rc;
+        }
     }
     return (int64_t)cfd;
 }
@@ -153,7 +176,13 @@ int64_t rt_host_sendto(int fd, const void *buf, size_t len, int linux_flags,
                        const void *linux_dest_addr, uint32_t addrlen,
                        rt_worker_sync_t *ws, uint32_t expected_seq)
 {
-    int w = i686_darwin_wait_fd(fd, 1, ws, expected_seq, 30000);
+    struct sockaddr_storage addr;
+    if (linux_dest_addr) {
+        int rc = darwin_address(&addr, linux_dest_addr, addrlen);
+        if (rc) return rc;
+    }
+    if (!lease_valid(ws, expected_seq)) return -EINTR;
+    int w = (linux_flags & 0x40) ? 1 : i686_darwin_wait_fd(fd, 1, ws, expected_seq, 30000);
     ssize_t n;
     if (w < 0) {
         return (int64_t)w;
@@ -161,7 +190,8 @@ int64_t rt_host_sendto(int fd, const void *buf, size_t len, int linux_flags,
     if (w == 0) {
         return -EINTR;
     }
-    n = sendto(fd, buf, len, linux_flags, linux_dest_addr, (socklen_t)addrlen);
+    n = sendto(fd, buf, len, darwin_message_flags(linux_flags),
+               linux_dest_addr ? (struct sockaddr *)&addr : NULL, linux_dest_addr ? addrlen : 0);
     return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
@@ -169,64 +199,146 @@ int64_t rt_host_recvfrom(int fd, void *buf, size_t len, int linux_flags,
                          void *linux_src_addr_out, uint32_t *addrlen_inout,
                          rt_worker_sync_t *ws, uint32_t expected_seq)
 {
-    int w = i686_darwin_wait_fd(fd, 0, ws, expected_seq, 30000);
+    if (!lease_valid(ws, expected_seq)) return -EINTR;
+    int w = (linux_flags & 0x40) ? 1 : i686_darwin_wait_fd(fd, 0, ws, expected_seq, 30000);
     ssize_t n;
-    socklen_t len2 = (addrlen_inout != NULL) ? (socklen_t)*addrlen_inout : 0u;
+    struct sockaddr_storage addr = {0};
+    socklen_t len2 = sizeof addr;
     if (w < 0) {
         return (int64_t)w;
     }
     if (w == 0) {
         return -EINTR;
     }
-    n = recvfrom(fd, buf, len, linux_flags, linux_src_addr_out,
-                 (addrlen_inout != NULL) ? &len2 : NULL);
+    n = recvfrom(fd, buf, len, darwin_message_flags(linux_flags),
+                 linux_src_addr_out ? (struct sockaddr *)&addr : NULL,
+                 linux_src_addr_out ? &len2 : NULL);
     if (n < 0) {
         return (int64_t)i686_host_error(errno);
     }
-    if (addrlen_inout != NULL) {
-        *addrlen_inout = (uint32_t)len2;
+    if (linux_src_addr_out) {
+        int rc = export_address(linux_src_addr_out, addrlen_inout, &addr, len2);
+        if (rc) return rc;
     }
     return (int64_t)n;
 }
 
 int64_t rt_host_getsockname(int fd, void *linux_addr_out, uint32_t *addrlen_inout)
 {
-    socklen_t len = (socklen_t)*addrlen_inout;
-    int rc = getsockname(fd, linux_addr_out, &len);
-    if (rc != 0) {
-        return (int64_t)i686_host_error(errno);
-    }
-    *addrlen_inout = (uint32_t)len;
-    return 0;
+    struct sockaddr_storage addr = {0};
+    socklen_t len = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &len)) return i686_host_error(errno);
+    return export_address(linux_addr_out, addrlen_inout, &addr, len);
 }
 
 int64_t rt_host_getpeername(int fd, void *linux_addr_out, uint32_t *addrlen_inout)
 {
-    socklen_t len = (socklen_t)*addrlen_inout;
-    int rc = getpeername(fd, linux_addr_out, &len);
-    if (rc != 0) {
-        return (int64_t)i686_host_error(errno);
-    }
-    *addrlen_inout = (uint32_t)len;
-    return 0;
+    struct sockaddr_storage addr = {0};
+    socklen_t len = sizeof addr;
+    if (getpeername(fd, (struct sockaddr *)&addr, &len)) return i686_host_error(errno);
+    return export_address(linux_addr_out, addrlen_inout, &addr, len);
 }
 
-int64_t rt_host_setsockopt(int fd, int linux_level, int linux_optname,
-                           const void *optval, uint32_t optlen)
+/* Only pass options with a known native layout. Old timeouts have already
+ * been widened by the compat syscall layer. New ones carry two i64s. */
+static int socket_option(int *level, int name)
 {
-    int rc = setsockopt(fd, linux_level, linux_optname, optval, (socklen_t)optlen);
-    return (rc == 0) ? 0 : (int64_t)i686_host_error(errno);
+    switch (*level) {
+    case 1:
+        *level = SOL_SOCKET;
+        switch (name) {
+        case 1: return SO_DEBUG;
+        case 2: return SO_REUSEADDR;
+        case 3: return SO_TYPE;
+        case 4: return SO_ERROR;
+        case 5: return SO_DONTROUTE;
+        case 6: return SO_BROADCAST;
+        case 7: return SO_SNDBUF;
+        case 8: return SO_RCVBUF;
+        case 9: return SO_KEEPALIVE;
+        case 10: return SO_OOBINLINE;
+        case 13: return SO_LINGER;
+        case 15: return SO_REUSEPORT;
+        case 18: return SO_RCVLOWAT;
+        case 19: return SO_SNDLOWAT;
+        case 20: case 66: return SO_RCVTIMEO;
+        case 21: case 67: return SO_SNDTIMEO;
+        case 30: return SO_ACCEPTCONN;
+        }
+        break;
+    case 0:
+        *level = IPPROTO_IP;
+        switch (name) {
+        case 1: return IP_TOS;
+        case 2: return IP_TTL;
+        case 8: return IP_PKTINFO;
+        case 32: return IP_MULTICAST_IF;
+        case 35: return IP_ADD_MEMBERSHIP;
+        case 36: return IP_DROP_MEMBERSHIP;
+        }
+        break;
+    case 6:
+        *level = IPPROTO_TCP;
+        switch (name) {
+        case 1: return TCP_NODELAY;
+        case 2: return TCP_MAXSEG;
+        case 4: return TCP_KEEPALIVE;
+        case 5: return TCP_KEEPINTVL;
+        case 6: return TCP_KEEPCNT;
+        }
+        break;
+    case 41:
+        *level = IPPROTO_IPV6;
+        switch (name) {
+        case 16: return IPV6_UNICAST_HOPS;
+        case 17: return IPV6_MULTICAST_IF;
+        case 18: return IPV6_MULTICAST_HOPS;
+        case 19: return IPV6_MULTICAST_LOOP;
+        case 20: return IPV6_JOIN_GROUP;
+        case 21: return IPV6_LEAVE_GROUP;
+        case 26: return IPV6_V6ONLY;
+        }
+        break;
+    }
+    return -92; /* ENOPROTOOPT */
 }
 
-int64_t rt_host_getsockopt(int fd, int linux_level, int linux_optname,
-                           void *optval, uint32_t *optlen_inout)
+int64_t rt_host_setsockopt(int fd, int level, int name, const void *value, uint32_t len)
 {
-    socklen_t len = (socklen_t)*optlen_inout;
-    int rc = getsockopt(fd, linux_level, linux_optname, optval, &len);
-    if (rc != 0) {
-        return (int64_t)i686_host_error(errno);
+    int opt = socket_option(&level, name);
+    if (opt < 0) return opt;
+    struct timeval tv = {0};
+    if (level == SOL_SOCKET && (name == 66 || name == 67)) {
+        int64_t pair[2];
+        if (!value || len < sizeof pair) return -EINVAL;
+        memcpy(pair, value, sizeof pair);
+        if (pair[1] < 0 || pair[1] >= 1000000) return -EDOM;
+        tv.tv_sec = pair[0] < 0 ? 0 : pair[0];
+        tv.tv_usec = (suseconds_t)pair[1];
+        value = &tv;
+        len = sizeof tv;
     }
-    *optlen_inout = (uint32_t)len;
+    return setsockopt(fd, level, opt, value, len) ? i686_host_error(errno) : 0;
+}
+
+int64_t rt_host_getsockopt(int fd, int level, int name, void *value, uint32_t *capacity)
+{
+    int opt = socket_option(&level, name);
+    if (opt < 0) return opt;
+    if (!capacity || (!value && *capacity)) return -EFAULT;
+    union { int number; struct timeval tv; int64_t pair[2]; } data = {0};
+    socklen_t len = sizeof data;
+    if (getsockopt(fd, level, opt, &data, &len)) return i686_host_error(errno);
+    if (level == SOL_SOCKET && opt == SO_ERROR) data.number = -i686_host_error(data.number);
+    if (level == SOL_SOCKET && (name == 66 || name == 67)) {
+        struct timeval tv = data.tv;
+        data.pair[0] = tv.tv_sec;
+        data.pair[1] = tv.tv_usec;
+    }
+    if (len > sizeof data) return -EINVAL;
+    if (len > *capacity) len = *capacity;
+    if (len) memcpy(value, &data, len);
+    *capacity = len;
     return 0;
 }
 

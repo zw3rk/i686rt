@@ -8,6 +8,7 @@
 
 #include "os/host_errno.h"
 #include "os/sys_sock_internal.h"
+#include "os/darwin_socket.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -463,6 +464,13 @@ int64_t i686_sock_sendmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     if (rc != 0) {
         return (int64_t)rc;
     }
+#ifdef __APPLE__
+    if (hm.msg_name && (rc = darwin_address(hm.msg_name, hm.msg_name, hm.msg_namelen))) {
+        msghdr_free(&hm, hiov, stack_iov, gm.msg_iovlen, hctl, stack_ctl);
+        return rc;
+    }
+    flags = (uint32_t)darwin_message_flags(flags);
+#endif
     r = sendmsg((int)fd, &hm, (int)flags);
     if (r < 0) {
         r = i686_host_error(errno);
@@ -489,6 +497,9 @@ int64_t i686_sock_recvmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     if (rc != 0) {
         return rc;
     }
+#ifdef __APPLE__
+    flags = (uint32_t)darwin_message_flags(flags);
+#endif
     r = recvmsg((int)fd, &hm, (int)flags);
     if (r < 0) {
         rc = i686_host_error(errno);
@@ -532,6 +543,10 @@ int64_t i686_sock_recvmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
                        ? I686_SOCKADDR_MAX
                        : gm.msg_namelen)
                 : 0U;
+#ifdef __APPLE__
+        if (hm.msg_name && nlen_in >= 2) linux_address(hm.msg_name, hm.msg_namelen);
+        hm.msg_flags = (int)linux_message_flags(hm.msg_flags);
+#endif
         gm.msg_namelen    = (uint32_t)hm.msg_namelen;
         gm.msg_flags      = (uint32_t)hm.msg_flags;
         gm.msg_controllen = 0U;
