@@ -71,7 +71,7 @@ I686RT_X64 := $(BUILD_DIR)/i686rt-x86_64
 
 build-x86_64: $(I686RT_X64) ## Interpreter-only x86_64-host build (D3 tier 2, H4)
 $(I686RT_X64): $(OBJS_X64)
-	$(CC) $(CFLAGS) $(REQUIRED_CFLAGS) -DI686RT_NO_DBT $(OBJS_X64) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(REQUIRED_CFLAGS) -DI686RT_NO_DBT $(OBJS_X64) $(LDFLAGS) -pthread -lm -o $@
 $(OBJ_DIR)-x64/%.o: src/%.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(REQUIRED_CFLAGS) -DI686RT_NO_DBT -c $< -o $@
@@ -82,7 +82,7 @@ build: $(I686RT_BIN) ## Build static-PIE aarch64-linux i686rt binary
 
 $(I686RT_BIN): $(OBJS)
 	@printf "\033[32m▸ Linking\033[0m $@\n"
-	$(CC) $(CFLAGS) $(REQUIRED_CFLAGS) $(OBJS) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(REQUIRED_CFLAGS) $(OBJS) $(LDFLAGS) -pthread -lm -o $@
 	@ln -sf i686rt $(BUILD_DIR)/i686rt-binfmt-p
 
 $(OBJ_DIR)/%.o: src/%.c $(HDRS)
@@ -127,7 +127,7 @@ define run-pass
 endef
 
 test-p1-lima: $(BUILD_DIR)/test_p1_isa ## Run the ISA fixture on Lima and require PASS
-	$(call run-pass,"$(I686RT_BIN)" -- "$<")
+	$(call run-pass,env I686RT_ENGINE=interp "$(I686RT_BIN)" -- "$<")
 
 .PHONY: fixtures test-p1-fixture test-p1-lima
 
@@ -140,10 +140,12 @@ busybox: ## Fetch the Alpine i686 static busybox into _build (tools/fetch_busybo
 	tools/fetch_busybox.sh "$(BUILD_DIR)"
 
 test-p2-lima: busybox ## RC2 (coordinator, aarch64 docker VM): busybox sh under i686rt interp (must print ok)
-	I686RT_ENGINE=interp ./$(BUILD_DIR)/i686rt -- ./$(BUILD_DIR)/busybox-i686 sh -c 'ls / && echo ok'
+	@set -eu; out=$$(timeout -k 5s 120s env I686RT_ENGINE=interp "$(I686RT_BIN)" -- "$(BUSYBOX_I686)" sh -c 'ls / && echo ok'); \
+	printf '%s\n' "$$out"; printf '%s\n' "$$out" | grep -Fxq ok
 
 test-p2-busybox-oracle: busybox ## Oracle self-check: run the fetched i686 busybox under docker linux/386 (must print ok)
-	docker run --rm --platform linux/386 -v "$(CURDIR)/$(BUILD_DIR)":/w alpine:3.20 /w/busybox-i686 sh -c 'echo ok'
+	@set -eu; out=$$(tools/run_i386.sh alpine:3.20 "$(BUSYBOX_I686)" sh -c 'echo ok'); \
+	printf '%s\n' "$$out"; printf '%s\n' "$$out" | grep -Fxq ok
 
 .PHONY: busybox test-p2-lima test-p2-busybox-oracle
 
@@ -185,14 +187,14 @@ $(BUILD_DIR)/test_p5_fpu_sse: tests/test_p5_fpu_sse.c tools/mkgolden.sh
 golden-p5: ## Regenerate tests/golden/p5.txt and p5_x87_80.txt from the docker linux/386 QEMU oracle
 	tools/mkgolden.sh
 
-test-p5-lima: fixture-p5 ## RC5: fixture under ./_build/i686rt vs goldens, default + --x87-80 (single PASS)
+test-p5-lima: fixture-p5 ## RC5: fixture under ./_build/i686rt vs goldens, --x87-64 + --x87-80 (single PASS)
 	@set -e; \
 	d=$(BUILD_DIR)/p5check; mkdir -p $$d; \
 	grep -v '^CASE X87ONLY ' tests/golden/p5.txt | grep -e '^CASE ' -e '^DONE' > $$d/gold_default.txt; \
 	grep -e '^CASE ' -e '^DONE' tests/golden/p5_x87_80.txt > $$d/gold_x87_80.txt; \
-	./$(BUILD_DIR)/i686rt -- $(BUILD_DIR)/test_p5_fpu_sse > $$d/act_default.raw; \
+	timeout -k 5s 120s "$(I686RT_BIN)" --x87-64 -- $(BUILD_DIR)/test_p5_fpu_sse > $$d/act_default.raw; \
 	grep -v '^CASE X87ONLY ' $$d/act_default.raw > $$d/act_default.txt; \
-	./$(BUILD_DIR)/i686rt --x87-80 -- $(BUILD_DIR)/test_p5_fpu_sse > $$d/act_x87_80.txt; \
+	timeout -k 5s 120s "$(I686RT_BIN)" --x87-80 -- $(BUILD_DIR)/test_p5_fpu_sse > $$d/act_x87_80.txt; \
 	if cmp -s $$d/gold_default.txt $$d/act_default.txt && \
 	   cmp -s $$d/gold_x87_80.txt $$d/act_x87_80.txt; then \
 	  echo PASS; \
@@ -228,6 +230,14 @@ test-p3-hl: busybox ## RC3 through hl: busybox sh -c 'echo ok' smoke (coordinato
 	tools/hl-smoke.sh "$(HL_BIN)" "$(I686RT_BIN)" "$(BUSYBOX_I686)"
 
 SYSROOT ?= $(or $(I686RT_SYSROOT),_sysroot/debian-i386)
+$(BUILD_DIR)/test_p4_glibc: tests/test_p4_glibc.c tools/run_i386.sh
+	@mkdir -p "$(dir $@)"
+	tools/run_i386.sh debian:bookworm-slim sh -ec '\
+	  export DEBIAN_FRONTEND=noninteractive; apt-get -qq update; \
+	  apt-get -qq install -y --no-install-recommends gcc libc6-dev; \
+	  gcc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror=vla -pedantic -pthread "$$1" -o "$$2.tmp"; \
+	  readelf -l "$$2.tmp" | grep -Fq /lib/ld-linux.so.2; mv "$$2.tmp" "$$2"' sh "$<" "$@"
+
 test-p4-hl: $(BUILD_DIR)/test_p4_glibc ## Run the glibc fixture through hl with SYSROOT and require PASS
 	@test -d "$(SYSROOT)" || { echo "missing SYSROOT=$(SYSROOT)" >&2; exit 1; }
 	$(call run-pass,"$(HL_BIN)" --i686rt "$(I686RT_BIN)" --sysroot "$(SYSROOT)" -- "$<")

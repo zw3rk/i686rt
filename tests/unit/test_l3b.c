@@ -107,7 +107,7 @@ static const case_t k_cases[] = {
      {0x1010U, 0}},
     {"mov al,[ebx+esi*2+4]",  {0x8A, 0x44, 0x73, 0x04}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
-    {"mov [ecx+edx*4-8],dl",  {0x88, 0x54, 0x11, 0xF8}, 4, 0,
+    {"mov [ecx+edx*4-8],dl",  {0x88, 0x54, 0x91, 0xF8}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
     {"mov16 ax,[ebx+2]",      {0x66, 0x8B, 0x43, 0x02}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
@@ -127,7 +127,7 @@ static const case_t k_cases[] = {
      {0x1020U, 0}},
     {"mov16 zx cx,bl",        {0x66, 0x0F, 0xB6, 0xCB}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
-    {"movsx eax,w [ebx+esi*4]", {0x0F, 0xBF, 0x04, 0x33}, 4, 0,
+    {"movsx eax,w [ebx+esi*4]", {0x0F, 0xBF, 0x04, 0xB3}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
     /* XCHG register forms */
     {"xchg eax,ebx",          {0x93}, 1, 0, {R_NONE, R_NONE}, {0, 0}},
@@ -148,7 +148,7 @@ static const case_t k_cases[] = {
     /* BSWAP and LEA */
     {"bswap eax",             {0x0F, 0xC8}, 2, 0, {R_NONE, R_NONE}, {0, 0}},
     {"bswap ebx",             {0x0F, 0xCB}, 2, 0, {R_NONE, R_NONE}, {0, 0}},
-    {"lea eax,[ebx+esi*4+0x40]", {0x8D, 0x44, 0x33, 0x40}, 4, 0,
+    {"lea eax,[ebx+esi*4+0x40]", {0x8D, 0x44, 0xB3, 0x40}, 4, 0,
      {R_NONE, R_NONE}, {0, 0}},
     {"lea ecx,[edx]",         {0x8D, 0x0A}, 2, 0, {R_NONE, R_NONE}, {0, 0}},
     {"lea16 ax,[ebx+2]",      {0x66, 0x8D, 0x43, 0x02}, 4, 0,
@@ -264,6 +264,10 @@ int main(void)
         apply_ovr(&ctx_a, c);
         ctx_a.eip = eip;
 
+        if (strstr(c->name, "*4")) {
+            unsigned sib = c->code[0] == 0x0f ? 3 : 2;
+            CHECK(c->code[sib] >> 6 == 2);
+        }
         DBG("case %zu (%s) eip=%08x", i, c->name, eip);
         uint8_t *g_code = test_jit_begin(CODE_CAP);
         emitted = i686_dbt_translate(&ctx_a, eip, g_code, CODE_CAP);

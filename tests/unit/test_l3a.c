@@ -167,6 +167,8 @@ static void run_case(const char *name, const case_t *k)
     i686_ctx_t c;
     i686_ctx_t ref;
     uint32_t fr = 0U, fa = 0U, fd = 0U;
+    uint8_t mem_snap[256];
+    size_t mem_len = 0U;
     int rc;
     int ok;
     unsigned i;
@@ -193,6 +195,20 @@ static void run_case(const char *name, const case_t *k)
               fd == (uint32_t)(k->eip + k->clen));
     }
 
+    /* Snapshot the affected guest memory before prime(k) re-seeds it
+     * for the oracle: memory-destination cases must compare stores,
+     * not just registers/flags/EIP. */
+    if (k->data != NULL && k->dwords != 0U) {
+        mem_len = k->dwords * 4U;
+        if (mem_len > sizeof(mem_snap)) {
+            printf("FAIL %s: data snapshot too large (%zu bytes)\n", name,
+                   mem_len);
+            g_fail++;
+            return;
+        }
+        memcpy(mem_snap, &g_win[k->data_va], mem_len);
+    }
+
     prime(k);
     ctx_setup(&ref, k);
     rc = through_hlt(&ref);
@@ -205,6 +221,14 @@ static void run_case(const char *name, const case_t *k)
     ok = i686_flags_read(&c) == i686_flags_read(&ref) && c.eip == ref.eip;
     for (i = 0U; i < 8U; i++) {
         ok = ok && (c.gpr[i] == ref.gpr[i]);
+    }
+    if (mem_len != 0U && memcmp(mem_snap, &g_win[k->data_va], mem_len) != 0) {
+        uint32_t dbt_word = 0U, ref_word = 0U;
+        memcpy(&dbt_word, mem_snap, sizeof dbt_word);
+        memcpy(&ref_word, &g_win[k->data_va], sizeof ref_word);
+        printf("FAIL %s: guest memory mismatch dbt={%08x} ref={%08x} at %08x\n",
+               name, (unsigned)dbt_word, (unsigned)ref_word, k->data_va);
+        ok = 0;
     }
     if (!ok) {
         printf("FAIL %s: state mismatch dbt {eip=%08x fl=%08x r0=%08x r1=%08x"

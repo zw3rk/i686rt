@@ -376,7 +376,7 @@ static void t_msgbuf(void)
     CHECK(hbuf[8] == 'A' && hbuf[9] == 'B');
 
     /* too small host buffer -> -EOVERFLOW */
-    CHECK(i686_ipc_msgbuf_pack(hbuf, 9, gbuf, 2) == -EOVERFLOW);
+    CHECK(i686_ipc_msgbuf_pack(hbuf, 9, gbuf, 2) == -75); /* Linux EOVERFLOW */
 
     /* reverse: host long 0x1_00000005 truncates to guest u32 5 */
     uint8_t hsrc[8 + 3] = {5, 0, 0, 0, 1, 0, 0, 0, 'X', 'Y', 'Z'};
@@ -385,7 +385,7 @@ static void t_msgbuf(void)
     CHECK(i686_ipc_msgbuf_unpack(gout, sizeof gout, hsrc, 3) == 0);
     CHECK(le32(gout) == 5); /* truncation like i386 musl */
     CHECK(gout[4] == 'X' && gout[5] == 'Y' && gout[6] == 'Z');
-    CHECK(i686_ipc_msgbuf_unpack(gout, 6, hsrc, 3) == -EOVERFLOW);
+    CHECK(i686_ipc_msgbuf_unpack(gout, 6, hsrc, 3) == -75); /* Linux EOVERFLOW */
 }
 
 /* ------------------------------------------------------------------ */

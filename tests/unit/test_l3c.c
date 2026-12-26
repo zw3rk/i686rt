@@ -160,6 +160,13 @@ typedef struct {
     int cmp_arg;           /* compare exit_arg too */
 } t_case_t;
 
+static void t_setup_backward(i686_ctx_t *ctx, uint32_t slot)
+{
+    /* Place HLT at the destination, then enter on EB/E9 after the padding. */
+    ctx->eip = slot + (g_win[slot + 3] == 0xeb ? 3U : 5U);
+    CHECK(g_win[ctx->eip] == 0xeb || g_win[ctx->eip] == 0xe9);
+}
+
 static void t_run_case(const t_case_t *c)
 {
     i686_ctx_t a, b;
@@ -210,6 +217,10 @@ static void t_run_case(const t_case_t *c)
                 a.exit_reason, b.exit_reason);
     }
     CHECK(a.eip == b.eip);
+    if (c->setup == t_setup_backward) {
+        CHECK(a.eip == c->slot && b.eip == c->slot);
+        CHECK(a.exit_reason == I686_EXIT_FAULT && a.exit_arg == 13);
+    }
     if (a.eip != b.eip) {
         fprintf(stderr, "      %s: eip dbt=%08x interp=%08x (arg dbt=%08x "
                         "interp=%08x dest dbt=%08x interp=%08x)\n",
@@ -391,11 +402,11 @@ int main(void)
             {"jmp_fwd", 0U, b_jmp_fwd, sizeof(b_jmp_fwd), 2U,
              {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 1},
             {"jmp_back", 0U, b_jmp_back, sizeof(b_jmp_back), 2U,
-             {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 1},
+             {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, t_setup_backward, 0xFFFFFFFFU, 1},
             {"jmp32_fwd", 0U, b_jmp32_fwd, sizeof(b_jmp32_fwd), 2U,
              {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 1},
             {"jmp32_back", 0U, b_jmp32_back, sizeof(b_jmp32_back), 2U,
-             {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 1},
+             {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, t_setup_backward, 0xFFFFFFFFU, 1},
             {"jmp_reg", 0U, b_jmp_reg, sizeof(b_jmp_reg), 2U,
              {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, NULL, 0xFFFFFFFFU, 1},
             {"jmp_mem", 0U, b_jmp_mem, sizeof(b_jmp_mem), 2U,
