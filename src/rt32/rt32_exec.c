@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "rt32_vm_internal.h"
 #include "os/threads.h"
+#include "os/clone_vm.h"
 #include "os/vfork.h"
 #include <errno.h>
 #include <signal.h>
@@ -41,6 +42,7 @@ static _Noreturn void exec_fatal(void)
 
 static void install(i686_ctx_t *ctx, const i686_ctx_t *next)
 {
+    i686_clone_vm_detach();
     if (rt32_vm_reset_for_exec(ctx)) exec_fatal();
 #ifndef I686RT_NO_DBT
     extern void i686_dbt_flush_all(void);

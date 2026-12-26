@@ -249,9 +249,12 @@ uint32_t rt32_vm_mmap2(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     }
 
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
     uint32_t res = vm_mmap2_locked(ctx, addr, len, prot, flags, fd, pgoffset);
     rt32_vm_sync_to_ctx(ctx);
+    if ((flags & RT32_MAP_ANONYMOUS) && res <= 0xfffff000u)
+        rt32_vm_notify(ctx, VM_MAP, res, res + rt32_page_align_up(len));
     rt32_vm_lock_release();
 
     if (res <= 0xFFFFF000U &&
@@ -324,9 +327,11 @@ int rt32_vm_mprotect(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot
     }
 
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
     int rc = vm_mprotect_locked(ctx, addr, len, prot);
     rt32_vm_sync_to_ctx(ctx);
+    if (!rc && len) rt32_vm_notify(ctx, VM_PROTECT, addr, addr + rt32_page_align_up(len));
     rt32_vm_lock_release();
 
     if (rc == 0 && len > 0U) {
@@ -413,9 +418,11 @@ int rt32_vm_munmap(i686_ctx_t *ctx, uint32_t addr, uint32_t len)
     }
 
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
     int rc = vm_munmap_locked(ctx, addr, len);
     rt32_vm_sync_to_ctx(ctx);
+    if (!rc) rt32_vm_notify(ctx, VM_UNMAP, addr, addr + rt32_page_align_up(len));
     rt32_vm_lock_release();
 
     if (rc == 0) {

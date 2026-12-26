@@ -31,6 +31,21 @@
 
 extern uint32_t g_vm_mmap_cursor;
 
+/* Optional cross-process address-space observer. Operations execute
+ * under the VM lock, including the pair around each mapping change. */
+enum vm_event { VM_BEGIN, VM_END, VM_MAP, VM_PROTECT, VM_UNMAP };
+typedef void (*vm_observer)(i686_ctx_t *, enum vm_event, uint32_t, uint64_t);
+extern _Atomic(vm_observer) rt32_vm_observer;
+static inline void rt32_vm_notify(i686_ctx_t *ctx, enum vm_event event,
+                                  uint32_t addr, uint64_t end)
+{
+    vm_observer fn = atomic_load(&rt32_vm_observer);
+    if (fn) fn(ctx, event, addr, end);
+}
+void rt32_vm_import_locked(i686_ctx_t *ctx);
+void i686_vm32_pause_reader(void);
+void i686_vm32_resume_reader(void);
+
 static inline uint64_t rt32_page_align_up(uint64_t v)
 {
     return (v + 0xFFFULL) & ~0xFFFULL;

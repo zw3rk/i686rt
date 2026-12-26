@@ -162,8 +162,9 @@ static void vm32_register_reader(void)
 
 void i686_vm32_exec_enter(const i686_ctx_t *ctx)
 {
-    if (ctx == NULL || ctx->vm_regime != I686_VM_REGIME_A2 ||
-        ctx->vm_host_page <= 4096u || s_in_guest_exec != 0 ||
+    /* Linux A1 also quiesces readers when promoting a private mapping
+     * to a shared backing for CLONE_VM. */
+    if (ctx == NULL || s_in_guest_exec != 0 ||
         s_holds_subpage_lock != 0) {
         return;
     }
@@ -176,6 +177,23 @@ void i686_vm32_exec_leave(void)
         s_in_guest_exec = 0;
         atomic_fetch_sub_explicit(&s_exec_readers, 1u, memory_order_release);
     }
+}
+
+/* A translation lookup can synchronize stale VM metadata while
+ * registered as an execution reader. Drop that registration before
+ * waiting for the VM lock, whose owner may be quiescing all readers. */
+static _Thread_local bool paused_reader;
+void i686_vm32_pause_reader(void)
+{
+    paused_reader = s_in_guest_exec != 0;
+    if (paused_reader) i686_vm32_exec_leave();
+}
+
+void i686_vm32_resume_reader(void)
+{
+    if (!paused_reader) return;
+    paused_reader = false;
+    vm32_register_reader();
 }
 
 void i686_vm32_subpage_lock(void)

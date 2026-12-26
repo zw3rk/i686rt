@@ -18,6 +18,7 @@
 #endif
 
 #include "os/threads.h"
+#include "os/clone_vm.h"
 #include <setjmp.h>
 #include <string.h>
 #include <signal.h>
@@ -475,6 +476,7 @@ static int interp_step(i686_ctx_t *ctx)
     i686_interp_fn fn;
     int r;
 
+    i686_clone_vm_sync(ctx);
     i686_vm32_exec_enter(ctx);
     if (x86_decode(ctx, ctx->eip, &insn) != 0) {
         i686_vm32_exec_leave();
@@ -665,6 +667,7 @@ run_loop:
         s_saved_lazy_src2 = ctx->lazy_src2;
         s_saved_lazy_cf_in = ctx->lazy_cf_in;
         s_saved_lazy_width = ctx->lazy_width;
+        i686_clone_vm_sync(ctx);
         i686_vm32_exec_enter(ctx);
         if (x86_decode(ctx, ctx->eip, &insn) != 0) {
             i686_vm32_exec_leave();

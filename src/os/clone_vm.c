@@ -102,6 +102,7 @@ static int rebind_private(i686_ctx_t *ctx, bool share)
 void i686_clone_vm_fork_prepare(void)
 {
     if (sharing) return;
+    if (i686_current_ctx()) i686_clone_vm_sync(i686_current_ctx());
     rt32_vm_fork_prepare();
 #ifdef __APPLE__
     if (copy_pending && i686_current_ctx())
@@ -122,12 +123,18 @@ void i686_clone_vm_fork_finish(i686_ctx_t *ctx, bool child)
         if (rebind_private(ctx, false)) _exit(127);
     }
 #endif
+    if (!sharing && child) i686_clone_vm_detach();
     sharing = NULL;
 }
 
 pid_t i686_clone_vm(i686_ctx_t *ctx)
 {
+    i686_clone_vm_sync(ctx);
     rt32_vm_lock_acquire();
+    if (i686_clone_vm_attach()) {
+        rt32_vm_lock_release();
+        return -1;
+    }
     if (ctx->vm_reserved[0]) rt32_vm_sync_to_ctx(ctx);
 #ifdef __APPLE__
     if (inherit(ctx, VM_INHERIT_SHARE)) {
@@ -137,7 +144,10 @@ pid_t i686_clone_vm(i686_ctx_t *ctx)
         return -1;
     }
 #else
-    if (rebind_private(ctx, true)) {
+    i686_vm32_subpage_lock();
+    int rc = rebind_private(ctx, true);
+    i686_vm32_subpage_unlock();
+    if (rc) {
         rt32_vm_lock_release();
         return -1;
     }

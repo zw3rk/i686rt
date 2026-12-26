@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include "os/threads.h"
+#include "os/clone_vm.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -744,6 +745,7 @@ dispatch:
     for (;;) {
         if (__atomic_load_n(&ctx->exec_retire, __ATOMIC_ACQUIRE))
             return i686_thread_retire(ctx);
+        i686_clone_vm_sync(ctx);
         dbt_sync_thread_cache(ctx);
         dbt_graveyard_drain();
         /* Native SIMD cannot deliver precise unmasked #XM faults. */

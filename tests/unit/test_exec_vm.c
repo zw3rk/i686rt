@@ -425,6 +425,56 @@ static void exec_with_worker(const char *path, int fd)
     CHECK(i686_thread_registry_self_tid(&cpu) == (uint32_t)getpid());
 }
 
+/* New VMAs, protection changes, removals and break growth must follow
+ * the shared window in both directions, including at a guest instruction. */
+static void clone_topology(void)
+{
+    pid_t isolated = fork();
+    REQUIRE(isolated >= 0);
+    int status;
+    if (!isolated) {
+        alarm(8);
+        uint32_t base = 0x880000;
+        REQUIRE(!i686_seg_load(&cpu, I686_SEG_DS, 0x2b));
+        cpu.brk_base = cpu.brk_curr = 0x900000;
+        REQUIRE(rt32_vm_brk(&cpu, 0) == 0x900000);
+        int go[2], ack[2];
+        REQUIRE(!pipe(go) && !pipe(ack));
+        char ch = 'x';
+        long pid = call(120, I686_CLONE_VM | 17, DATA + PAGE - 64, 0);
+        REQUIRE(pid >= 0);
+        if (!pid) {
+            alarm(5);
+            REQUIRE(read(go[0], &ch, 1) == 1);
+            uint8_t mov[] = {0xa1,0,0,0x88,0};
+            memcpy(i686_guest_ptr(&cpu, DATA), mov, sizeof mov);
+            cpu.eip = DATA;
+            REQUIRE(!i686_interp_step(&cpu) && cpu.gpr[0] == 123);
+            REQUIRE(rt32_vm_brk(&cpu, 0) == 0x904000);
+            REQUIRE(*(uint32_t *)i686_guest_ptr(&cpu, 0x900000) == 21);
+            *(uint32_t *)i686_guest_ptr(&cpu, base) = 55;
+            REQUIRE(!rt32_vm_mprotect(&cpu, base, PAGE, 1));
+            REQUIRE(!rt32_vm_munmap(&cpu, base + PAGE, PAGE));
+            REQUIRE(write(ack[1], &ch, 1) == 1);
+            _exit(0);
+        }
+        REQUIRE(rt32_vm_mmap2(&cpu, base, 2 * PAGE, 3, 0x32, -1, 0) == base);
+        *(uint32_t *)i686_guest_ptr(&cpu, base) = 123;
+        REQUIRE(rt32_vm_brk(&cpu, 0x904000) == 0x904000);
+        *(uint32_t *)i686_guest_ptr(&cpu, 0x900000) = 21;
+        REQUIRE(write(go[1], &ch, 1) == 1);
+        close(ack[1]);
+        REQUIRE(read(ack[0], &ch, 1) == 1);
+        REQUIRE(waitpid((pid_t)pid, &status, 0) == pid && status == 0);
+        REQUIRE(rt32_vm_brk(&cpu, 0) == 0x904000);
+        REQUIRE(*(uint32_t *)i686_guest_ptr(&cpu, base) == 55);
+        REQUIRE(i686_vm_file_prot(base) == 1);
+        REQUIRE(!(i686_vm_file_flags(base + PAGE) & 0x80));
+        _exit(0);
+    }
+    CHECK(waitpid(isolated, &status, 0) == isolated && !status);
+}
+
 int main(int argc, char **argv)
 {
     char path[] = "_build/exec-XXXXXX";
@@ -438,6 +488,7 @@ int main(int argc, char **argv)
     i686_threads_main_init(&cpu);
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);
     image(fd, TEXT, 0);
+    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "clone")) clone_topology();
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) {
         fault_info(fd);
         shared_anon();

@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+_Atomic(vm_observer) rt32_vm_observer;
 static _Atomic uint32_t g_vm_lock = 0U;
 static _Atomic uint32_t g_vm_epoch = 1U;
 static i686_ctx_t       *g_vm_root_ctx = NULL;
@@ -39,12 +40,15 @@ static void vm_bump_epoch(void)
 
 void rt32_vm_lock_acquire(void)
 {
+    i686_vm32_pause_reader();
     i686_spin_lock(&g_vm_lock);
 }
 
 void rt32_vm_lock_release(void)
 {
+    rt32_vm_notify(NULL, VM_END, 0, 0);
     i686_spin_unlock(&g_vm_lock);
+    i686_vm32_resume_reader();
 }
 
 void rt32_vm_fork_prepare(void) { i686_spin_lock(&g_vm_lock); }
@@ -747,6 +751,7 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
         return 0U;
     }
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
 
     uint32_t brk_limit = (g_vm_brk_base < RT32_MMAP_BASE_32)
@@ -848,12 +853,26 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
     } else {
         vm_sync_brk_to_ctx(ctx);
     }
+    rt32_vm_notify(ctx, new_page < old_page ? VM_UNMAP : VM_MAP,
+                   new_page < old_page ? new_page : old_page,
+                   new_page < old_page ? old_page : new_page);
     rt32_vm_lock_release();
 
     if (new_page < old_page) {
         rt32_vm_invalidate_jit(ctx, new_page, old_page);
     }
     return new_brk;
+}
+
+void rt32_vm_import_locked(i686_ctx_t *ctx)
+{
+    g_vm_region_count = ctx->region_count;
+    memcpy(g_vm_regions, ctx->regions, g_vm_region_count * sizeof *g_vm_regions);
+    g_vm_brk_curr = ctx->brk_curr;
+    g_vm_brk_base = ctx->brk_base;
+    g_vm_mmap_cursor = ctx->mmap_cursor;
+    vm_bump_epoch();
+    rt32_vm_sync_to_ctx(ctx);
 }
 
 void rt32_vm_sync_ctx(i686_ctx_t *ctx)

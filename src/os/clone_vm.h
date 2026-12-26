@@ -8,6 +8,9 @@
 
 /* A waitable process with shared guest storage and private host state. */
 pid_t i686_clone_vm(i686_ctx_t *ctx);
+int i686_clone_vm_attach(void);
+void i686_clone_vm_sync(i686_ctx_t *ctx);
+void i686_clone_vm_detach(void);
 
 /* The common atfork handlers enclose the inheritance change with the
  * VM lock so a concurrent fork cannot inherit the wrong guest pages. */
