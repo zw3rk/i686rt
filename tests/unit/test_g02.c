@@ -30,7 +30,7 @@ typedef struct {
     uint32_t features, redirect, new_fs, new_gs, action, flush;
     a32h_x86_trap_t trap;
     a32h_x86_cpu_state_t cpu;
-    bool incremental, invalid, clear, null_tls, omit_last, bad_ptr, edit_state;
+    bool refresh, incremental, invalid, clear, null_tls, omit_last, bad_ptr, edit_state;
     uint32_t dirty, prot;
 } mock_t;
 
@@ -61,6 +61,13 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
         a32h_x86_ldt_entry_t *e = (void *)(uintptr_t)s->entries_ptr;
         CHECK(s->capacity == 8192);
         if (m->features & A32H_X86_FEAT_HAIKU_INT63) return 0;
+        if (m->refresh) {
+            e[0] = (a32h_x86_ldt_entry_t){CODE, 0xff, 10, 3, 1, 1, 1, 0};
+            e[1] = (a32h_x86_ldt_entry_t){GS, 0x1234, 2, 3, 1, 1, 2, 0};
+            s->count = 2;
+            s->generation++;
+            return 0;
+        }
         if (m->incremental) {
             CHECK(s->generation == 1);
             e[0] = (a32h_x86_ldt_entry_t){STACK, 0x123, 2, 3, 0, 1, 9, 0};
@@ -423,7 +430,7 @@ static void enter_faults(i686_ctx_t *c, mock_t *m)
     c->gpr[5] = 2;
     PUT(c, STACK + 0xfffe, 1,2,3,4);
     run(c, m, CODE, A32H_DEXIT_BKPT);
-    CHECK(c->gpr[4] == 0xabcdfff8 && c->gpr[5] == 0);
+    CHECK(c->gpr[4] == 0xabcdfff8 && c->gpr[5] == 0xabcd0000);
     CHECK(!memcmp(i686_guest_ptr(c, STACK + 0xfffc), "\x01\x02\x03\x04", 4));
     c->gpr[4] = 2;
     c->gpr[5] = 4;
@@ -718,6 +725,7 @@ int main(int argc, char **argv)
         CHECK(cpu.ldt == peer.ldt);
         aot(&cpu, saved);
         if (!i) {
+            bridge_protection(&cpu, &peer, &m);
             low_ldt_cycle(&cpu, false);
             descriptors(&cpu, &m);
             gates(&cpu, &m);

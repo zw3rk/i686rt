@@ -94,7 +94,7 @@ static void desc_flat_code(i686_desc_t *d)
     d->type = 0x1Bu; /* code, readable, accessed */
     d->dpl = 3u;
     d->d_bit = 1u;
-    d->flags = I686_DESC_PRESENT;
+    d->flags = I686_DESC_PRESENT | I686_DESC_G;
 }
 
 static void desc_flat_data(i686_desc_t *d)
@@ -105,7 +105,7 @@ static void desc_flat_data(i686_desc_t *d)
     d->type = 0x13u; /* data, read/write, accessed */
     d->dpl = 3u;
     d->d_bit = 1u;
-    d->flags = I686_DESC_PRESENT;
+    d->flags = I686_DESC_PRESENT | I686_DESC_G;
 }
 
 /* R7-8: the null selector is index 0 with TI=0 (sel 0..3, RPL
@@ -152,6 +152,7 @@ int i686_seg_lookup(const i686_ctx_t *ctx, uint16_t sel, i686_desc_t *out)
             !(st->ldt_bm[idx >> 5] & (1u << (idx & 31u)))) {
             desc_flat_data(out);
             out->base = idx << 16;
+            out->flags = I686_DESC_PRESENT; /* byte-granular tile */
             out->limit = 0xffffu;
             out->d_bit = 0;
         }
@@ -188,7 +189,7 @@ int i686_seg_lookup(const i686_ctx_t *ctx, uint16_t sel, i686_desc_t *out)
         out->type = 0x13u;
         out->dpl = 3u;
         out->d_bit = 1u;
-        out->flags = I686_DESC_PRESENT;
+        out->flags = I686_DESC_PRESENT | I686_DESC_G;
         return SEG_F_OK;
     }
     /* R7-8: only the known flat aliases exist (idx 4 = __USER_CS, idx 5

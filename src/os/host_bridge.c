@@ -34,6 +34,7 @@ struct i686_bridge {
     a32h_trap_handler_fn handler;
     void *opaque;
     uint32_t tid;
+    uint32_t ldt_generation;
     bool child;
     bool repeating;
     sigjmp_buf checkpoint;
@@ -118,19 +119,43 @@ static uint32_t user_flags(uint32_t flags)
     return (flags & ~(I686_EF_VM | I686_EF_IOPL)) | 2u; /* VM and IOPL are never imported */
 }
 
-static int set_tls(i686_ctx_t *ctx, unsigned reg, uint16_t sel, uint32_t base)
+static void install_tls(i686_ctx_t *ctx, uint16_t sel, uint32_t base)
 {
-    /* A base without a selector requests the per-thread default slot,
-     * both on initial entry and when the host edits a trap snapshot. */
-    if (base && !(sel & 0xfffcu)) sel = reg == I686_SEG_FS ? 0x33 : 0x3b;
     unsigned idx = sel >> 3;
-    if (!(sel & 4) && idx >= 6 && idx <= 8) {
-        i686_desc_t tls = {base, UINT32_MAX, 0x13, 3, 1, I686_DESC_PRESENT | I686_DESC_G};
-        memcpy(ctx->tls_desc[idx - 6], &tls, sizeof(tls));
-        ctx->gdt_tls_slots[idx - 6] = base;
+    if ((sel & 4) || idx < I686_GDT_TLS_FIRST ||
+        idx >= I686_GDT_TLS_FIRST + I686_GDT_TLS_SLOTS) return;
+    unsigned slot = idx - I686_GDT_TLS_FIRST;
+    i686_desc_t tls = {base, UINT32_MAX, 0x13, 3, 1, I686_DESC_PRESENT | I686_DESC_G};
+    memcpy(ctx->tls_desc[slot], &tls, sizeof(tls));
+    ctx->gdt_tls_slots[slot] = base;
+}
+
+static int set_tls(i686_ctx_t *ctx, uint16_t fs, uint32_t fs_base,
+                   uint16_t gs, uint32_t gs_base, bool initial)
+{
+    /* A base without a selector requests the per-thread default slot. */
+    if (fs_base && !(fs & 0xfffcu)) fs = 0x33;
+    if (gs_base && !(gs & 0xfffcu)) gs = 0x3b;
+    bool edit_fs = fs_base != ctx->seg_base[I686_SEG_FS];
+    bool edit_gs = gs_base != ctx->seg_base[I686_SEG_GS];
+    bool move_fs = ((fs ^ ctx->seg_sel[I686_SEG_FS]) & 0xfffcu) != 0;
+    bool move_gs = ((gs ^ ctx->seg_sel[I686_SEG_GS]) & 0xfffcu) != 0;
+
+    /* FS and GS have independent hidden bases, even when their GDT
+     * descriptor is shared. A single edit wins over an unchanged cache.
+     * Choose FS for conflicting simultaneous edits or initial aliases.
+     * An unedited return must leave the last descriptor edit intact. */
+    if (!((fs ^ gs) & 0xfffcu)) {
+        if (initial || edit_fs || edit_gs || (move_fs && move_gs))
+            install_tls(ctx, fs, !initial && edit_gs && !edit_fs ? gs_base : fs_base);
+    } else {
+        if (initial || edit_fs || move_fs) install_tls(ctx, fs, fs_base);
+        if (initial || edit_gs || move_gs) install_tls(ctx, gs, gs_base);
     }
-    if (i686_seg_load(ctx, reg, sel)) return -1;
-    if (sel & 0xfffcu) ctx->seg_base[reg] = base;
+    if (i686_seg_load(ctx, I686_SEG_FS, fs) || i686_seg_load(ctx, I686_SEG_GS, gs))
+        return -1;
+    ctx->seg_base[I686_SEG_FS] = fs_base;
+    ctx->seg_base[I686_SEG_GS] = gs_base;
     return 0;
 }
 
@@ -155,8 +180,7 @@ int i686_bridge_thread(i686_ctx_t *child, const i686_ctx_t *parent,
     memset(child->ibtc, 0, sizeof(child->ibtc));
     memset(child->ras, 0, sizeof(child->ras));
     child->ras_top = 0;
-    if (set_tls(child, I686_SEG_FS, 0, fs) ||
-        set_tls(child, I686_SEG_GS, 0, gs)) {
+    if (set_tls(child, 0, fs, 0, gs, true)) {
         i686_bridge_close(child);
         return -1;
     }
@@ -230,8 +254,9 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
         i686_seg_load(ctx, I686_SEG_SS, boot.initial_ss ? boot.initial_ss : 0x2b) ||
         i686_seg_load(ctx, I686_SEG_DS, boot.initial_ds ? boot.initial_ds : 0x2b) ||
         i686_seg_load(ctx, I686_SEG_ES, boot.initial_es ? boot.initial_es : 0x2b) ||
-        set_tls(ctx, I686_SEG_FS, boot.initial_fs, boot.initial_fs_base) ||
-        set_tls(ctx, I686_SEG_GS, boot.initial_gs, boot.initial_gs_base)) goto fail;
+        set_tls(ctx, boot.initial_fs, boot.initial_fs_base,
+                boot.initial_gs, boot.initial_gs_base, true)) goto fail;
+    ctx->bridge->ldt_generation = st->gen;
     for (unsigned i = 0; i < boot.vmap_count; i++) {
         const a32h_darwin_vmap_t *m = maps + i;
         if (rt32_vm_record_region(ctx, m->va, m->va + m->len, m->prot,
@@ -293,15 +318,28 @@ static void snapshot(i686_ctx_t *ctx)
     s->tls_gs_base = ctx->seg_base[I686_SEG_GS];
 }
 
+/* LDT synchronization is process-wide and occurs with all CPUs stopped.
+ * Each CPU reloads its own cached descriptors before it runs again. FS
+ * and GS use the separate authoritative TLS bases supplied by the host. */
+static int reload_segments(i686_ctx_t *ctx, const uint16_t *selectors)
+{
+    const i686_segstate_t *st = ctx->ldt;
+    bool changed = st->gen != ctx->bridge->ldt_generation;
+    for (unsigned i = 0; i < I686_SEG_FS; i++) {
+        uint16_t sel = selectors[i];
+        if ((sel != ctx->seg_sel[i] || (changed && (sel & 4))) &&
+            i686_seg_load(ctx, i, sel)) return -1;
+    }
+    ctx->bridge->ldt_generation = st->gen;
+    return 0;
+}
+
 static int resume(i686_ctx_t *ctx, uint32_t next)
 {
     const a32h_x86_cpu_state_t *s = &ctx->bridge->cpu;
-    for (unsigned i = 0; i < I686_SEG_FS; i++) {
-        if (s->seg_sel[i] != ctx->seg_sel[i] && i686_seg_load(ctx, i, s->seg_sel[i]))
-            return -1;
-    }
-    if (set_tls(ctx, I686_SEG_FS, s->seg_sel[I686_SEG_FS], s->tls_fs_base) ||
-        set_tls(ctx, I686_SEG_GS, s->seg_sel[I686_SEG_GS], s->tls_gs_base)) return -1;
+    if (reload_segments(ctx, s->seg_sel) ||
+        set_tls(ctx, s->seg_sel[I686_SEG_FS], s->tls_fs_base,
+                s->seg_sel[I686_SEG_GS], s->tls_gs_base, false)) return -1;
     memcpy(ctx->gpr, s->gpr, sizeof(s->gpr));
     ctx->eip = s->eip == ctx->eip ? next : s->eip;
     ctx->eflags = user_flags(s->eflags);
@@ -453,7 +491,7 @@ static int exchange_trap(i686_ctx_t *ctx)
 
 int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
 {
-    if (!ctx || !ctx->bridge || !status) return -1;
+    if (!ctx || !ctx->bridge || !status || reload_segments(ctx, ctx->seg_sel)) return -1;
     struct i686_bridge *b = ctx->bridge;
     a32h_x86_trap_t *t = &b->trap;
     memset(t, 0, sizeof(*t));
@@ -519,7 +557,7 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
 
 int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
 {
-    if (!ctx || !ctx->bridge) return -1;
+    if (!ctx || !ctx->bridge || reload_segments(ctx, ctx->seg_sel)) return -1;
     struct i686_bridge *b = ctx->bridge;
     memset(&b->cpu, 0, sizeof(b->cpu));
     b->trap = (a32h_x86_trap_t){

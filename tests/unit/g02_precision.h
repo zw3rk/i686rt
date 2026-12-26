@@ -36,6 +36,8 @@ static int linux_step(i686_ctx_t *c, uint32_t pc)
     fprintf(stderr, "%s line %d: %s\n", id, __LINE__, #cond); errors++; \
 } } while (0)
 
+#include "g02_protection.h"
+
 static void low_ldt_cycle(i686_ctx_t *c, bool reserved)
 {
     i686_segstate_t *st = c->ldt;
@@ -166,6 +168,7 @@ static void linux_precision(const i686_ctx_t *window)
     EXPECT("H01", linux_step(c, CODE) == I686_EXIT_FAULT && c->exit_arg == 13 &&
            !c->exit_dest && c->eip == CODE);
     low_ldt_cycle(c, true);
+    errors += linux_protection(c);
     free(c->ldt);
     CHECK(!errors);
 }

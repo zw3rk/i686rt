@@ -29,6 +29,8 @@
 #include "interp/seg.h"
 
 extern uint64_t i686_fault_host_pc(void);
+extern void i686_fault_arm(sigjmp_buf *);
+extern sigjmp_buf *i686_fault_save(void);
 
 uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                             void *cur_entry, const void *epoch_ptr);
@@ -649,11 +651,9 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
     }
 }
 
-int i686_dbt_run(i686_ctx_t *ctx)
+static int dbt_run(i686_ctx_t *ctx)
 {
     extern void i686_host_faults_install(void);
-    extern void i686_fault_arm(sigjmp_buf *jb);
-    extern void i686_fault_disarm(void);
     extern uint64_t i686_fault_addr(void);
     sigjmp_buf fj;
 
@@ -705,7 +705,6 @@ int i686_dbt_run(i686_ctx_t *ctx)
             i686_dbt_recover_fault(ctx, i686_fault_host_pc());
         }
         if (ctx->bridge) {
-            i686_fault_disarm();
             return I686_EXIT_FAULT;
         }
         if (faulted == 1 && fa >= ctx->guest_base &&
@@ -719,7 +718,6 @@ int i686_dbt_run(i686_ctx_t *ctx)
                 ctx->exit_reason = I686_EXIT_NONE;
                 if (i686_spurious_emulate(ctx, rga) == 0) {
                     if (ctx->exit_reason == I686_EXIT_SYSCALL) {
-                        i686_fault_disarm();
                         return I686_EXIT_SYSCALL;
                     }
                     goto dispatch;
@@ -754,7 +752,6 @@ dispatch:
         dbt_graveyard_drain();
         /* Native SIMD cannot deliver precise unmasked #XM faults. */
         if (!i686_seg_dbt_eligible(ctx) || ctx->v86 || (ctx->mxcsr & 0x1f80) != 0x1f80) {
-            i686_fault_disarm();
             return ctx->bridge ? (int)I686_EXIT_UNDEF : i686_interp_run(ctx);
         }
         if (!ctx->bridge && ctx->pending_signals != 0U) {
@@ -801,7 +798,6 @@ dispatch:
         }
 handle_exit:
         if (ctx->bridge) {
-            i686_fault_disarm();
             ctx->eip = ctx->exit_dest;
             return r;
         }
@@ -852,7 +848,6 @@ handle_exit:
                 }
                 if (i686_syscall_is_exit(nr)) {
                     ctx->exit_arg = (uint32_t)rv;
-                    i686_fault_disarm();
                     return I686_EXIT_SYSCALL;
                 }
                 continue;
@@ -868,10 +863,8 @@ handle_exit:
                     goto dispatch;
                 }
                 i686_diag_fault(ctx);
-                i686_fault_disarm();
                 return ir;
             }
-            i686_fault_disarm();
             return ir;
         }
         case I686_EXIT_TRAP:
@@ -886,15 +879,19 @@ handle_exit:
                 goto dispatch;
             }
             i686_diag_fault(ctx);
-            i686_fault_disarm();
             return r;
         }
-        case I686_EXIT_HLT:
-            i686_fault_disarm();
-            return r;
         default:
-            i686_fault_disarm();
             return r;
         }
     }
+}
+
+/* Restore the caller's checkpoint on faults, syscalls and fallback alike. */
+int i686_dbt_run(i686_ctx_t *ctx)
+{
+    sigjmp_buf *outer = i686_fault_save();
+    int result = dbt_run(ctx);
+    i686_fault_arm(outer);
+    return result;
 }

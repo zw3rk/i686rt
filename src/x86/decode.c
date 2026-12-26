@@ -611,7 +611,7 @@ static int far_op_decode(i686_ctx_t *ctx, uint8_t b1, uint8_t b2,
 
 /* R7-7: central LOCK-legality predicate (SDM Vol 2A).  Only the
  * read-modify-write whitelist with a memory destination is legal;
- * XCHG is implicitly locked in every form.  Shifts/rotates, MOV,
+ * only memory XCHG is implicitly locked.  Shifts/rotates, MOV,
  * register-destination ALU, BT, SHLD/SHRD, BSF/BSR and everything else
  * with F0 are #UD. */
 int x86_lock_legal(const x86_insn_t *insn)
@@ -624,8 +624,6 @@ int x86_lock_legal(const x86_insn_t *insn)
     switch (insn->op) {
     case I686_OP_XCHG_EbGb:
     case I686_OP_XCHG_EvGv:
-    case I686_OP_XCHG_eAXGv:
-        return 1; /* implicitly locked, any operand form */
     case I686_OP_CMPXCHG8B:
         return (insn->modrm_mod != 3U && insn->ea_has != 0U);
     default:

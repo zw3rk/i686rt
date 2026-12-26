@@ -386,11 +386,11 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
             break;
         }
         drc = x86_decode(ctx, pc, &insns[m]);
-        /* TLS selectors and limits can change between executions of the
-         * same cached block. Let D2 validate overrides on every use,
-         * including implicit operands, before flag-liveness analysis. */
-        if (drc != 0 || insns[m].pfx_seg == I686_SEG_FS ||
-            insns[m].pfx_seg == I686_SEG_GS) {
+        /* D2 enforces CS write protection and mutable TLS selectors and
+         * limits, including implicit uses. End the block before the
+         * override so a later writer cannot kill flags at the fault. */
+        if (drc != 0 || insns[m].pfx_seg == I686_SEG_CS ||
+            insns[m].pfx_seg == I686_SEG_FS || insns[m].pfx_seg == I686_SEG_GS) {
             failed = 1;
             fail_pc = pc;
             break;

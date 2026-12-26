@@ -442,24 +442,6 @@ static int h_pop_ev(i686_ctx_t *ctx, const x86_insn_t *insn)
     return interp_done(ctx, insn);
 }
 
-/* 60: push AX,CX,DX,BX,SP,BP,SI,DI — the SP slot gets the ORIGINAL
- * value from before any of the eight pushes. */
-static int h_pusha(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    unsigned w = opsz(insn);
-    uint32_t orig_sp = ctx->gpr[I686_REG_ESP];
-
-    push_val(ctx, x86_reg_read(ctx, I686_REG_EAX, w), w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_ECX, w), w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_EDX, w), w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_EBX, w), w);
-    push_val(ctx, orig_sp, w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_EBP, w), w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_ESI, w), w);
-    push_val(ctx, x86_reg_read(ctx, I686_REG_EDI, w), w);
-    return interp_done(ctx, insn);
-}
-
 /* 61: pop DI,SI,BP,skip SP,BX,DX,CX,AX.  The popped SP value is
  * architecturally discarded, but the stack slot is consumed. */
 static int h_popa(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -489,7 +471,7 @@ static int h_popa(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* The bridge checks page permissions as part of the SS check. Native
  * execution normally relies on a host fault, which would be too late
  * after the first push. Consult the same guest page map up front. */
-static bool enter_access(i686_ctx_t *ctx, uint32_t offset, unsigned len, bool write)
+static bool stack_access(i686_ctx_t *ctx, uint32_t offset, unsigned len, bool write)
 {
     extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint32_t *);
     extern void i686_fault_sig_record(int);
@@ -513,6 +495,26 @@ static bool enter_access(i686_ctx_t *ctx, uint32_t offset, unsigned len, bool wr
     return true;
 }
 
+/* PUSHA/PUSHAD visits the GPRs in encoding order, including the original
+ * SP/ESP. Validate every slot before committing any memory or registers. */
+static int h_pusha(i686_ctx_t *ctx, const x86_insn_t *insn)
+{
+    unsigned bytes = opsz(insn) / 8u;
+    uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
+    uint32_t sp = stack_get_sp(ctx);
+    uint32_t slots[8];
+
+    for (unsigned reg = 0; reg < 8; reg++) {
+        sp = (sp - bytes) & mask;
+        if (!stack_access(ctx, sp, bytes, true)) return I686_EXIT_FAULT;
+        slots[reg] = ctx->seg_base[I686_SEG_SS] + sp;
+    }
+    for (unsigned reg = 0; reg < 8; reg++)
+        mem_write(ctx, slots[reg], bytes, ctx->gpr[reg]);
+    stack_set_sp(ctx, sp);
+    return interp_done(ctx, insn);
+}
+
 /* ENTER imm16, imm8 (C8). SS.B selects the stack and display address
  * width. Operand size selects the slot width and BP/EBP writeback. */
 static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -524,18 +526,20 @@ static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
     uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
     uint32_t ss = ctx->seg_base[I686_SEG_SS];
     uint32_t frame = (stack_get_sp(ctx) - bytes) & mask;
+    /* A 16-bit stack wraps only SP. A dword frame still captures ESP. */
+    uint32_t frame_value = (ctx->gpr[I686_REG_ESP] & ~mask) | frame;
     uint32_t esp = frame;
     uint32_t ebp = ctx->gpr[I686_REG_EBP];
     uint32_t slots[32];
 
-    if (!enter_access(ctx, frame, bytes, true)) return I686_EXIT_FAULT;
+    if (!stack_access(ctx, frame, bytes, true)) return I686_EXIT_FAULT;
     slots[0] = x86_reg_read(ctx, I686_REG_EBP, w);
     for (unsigned i = 1; i <= level; i++) {
         if (i == level) {
-            slots[i] = frame;
+            slots[i] = frame_value;
         } else {
             ebp = (ebp - bytes) & mask;
-            if (!enter_access(ctx, ebp, bytes, false)) return I686_EXIT_FAULT;
+            if (!stack_access(ctx, ebp, bytes, false)) return I686_EXIT_FAULT;
             slots[i] = mem_read(ctx, ss + ebp, bytes);
             /* SS.B wraps slot starts only. Use the wrapped distance to
              * find a candidate, then compare full offsets within it. */
@@ -551,20 +555,20 @@ static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
             }
         }
         esp = (esp - bytes) & mask;
-        if (!enter_access(ctx, esp, bytes, true)) return I686_EXIT_FAULT;
+        if (!stack_access(ctx, esp, bytes, true)) return I686_EXIT_FAULT;
     }
 
     /* Check the local allocation too, splitting at SP wrap. */
     uint32_t bottom = (esp - size) & mask;
     if (size > esp) {
-        if (!enter_access(ctx, bottom, size - esp, true)) return I686_EXIT_FAULT;
+        if (!stack_access(ctx, bottom, size - esp, true)) return I686_EXIT_FAULT;
         size = esp;
     }
-    if (size && !enter_access(ctx, esp - size, size, true)) return I686_EXIT_FAULT;
+    if (size && !stack_access(ctx, esp - size, size, true)) return I686_EXIT_FAULT;
 
     for (unsigned i = 0; i <= level; i++)
         mem_write(ctx, ss + ((frame - i * bytes) & mask), bytes, slots[i]);
-    x86_reg_write(ctx, I686_REG_EBP, w, frame);
+    x86_reg_write(ctx, I686_REG_EBP, w, frame_value);
     stack_set_sp(ctx, bottom);
     return interp_done(ctx, insn);
 }

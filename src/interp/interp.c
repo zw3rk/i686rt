@@ -150,7 +150,7 @@ void i686_host_faults_install(void); /* engine.c uses the same checkpoint */
 void i686_fault_arm(sigjmp_buf *jb)
 {
     s_fault_jmp = jb;
-    s_in_run = 1;
+    s_in_run = jb != NULL;
 }
 
 /* Outer checkpoint for syscall-copy fault tolerance (marshal.c): a
@@ -551,7 +551,7 @@ int i686_interp_step(i686_ctx_t *ctx)
     return r;
 }
 
-int i686_interp_run(i686_ctx_t *ctx)
+static int interp_run(i686_ctx_t *ctx)
 {
     extern void i686_vm32_exec_enter(const i686_ctx_t *);
     extern void i686_vm32_exec_leave(void);
@@ -785,6 +785,15 @@ run_loop:
             return r;
         }
     }
+}
+
+/* Restore the caller's fault checkpoint on every engine return. */
+int i686_interp_run(i686_ctx_t *ctx)
+{
+    sigjmp_buf *outer = i686_fault_save();
+    int result = interp_run(ctx);
+    i686_fault_arm(outer);
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
