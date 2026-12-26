@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "os/threads.h"
@@ -72,7 +74,8 @@ static i686_ctx_t leader;
 static uint32_t window[8192];
 enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG,
                 FORK_TID, CLONE_TID, ROBUST_LIMIT, ROBUST_TAGS, EXIT_ONE,
-                SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64 };
+                SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64,
+                ORIGIN, HANDLER, PSELECT, PREWAIT, ALARM, RESTART };
 static enum scenario which;
 
 #define REQUIRE(expr) do { if (!(expr)) { \
@@ -286,19 +289,145 @@ static void check_delivery(void)
     REQUIRE(entry == 0x2040U);
 }
 
-#ifdef __linux__
-#include <sys/epoll.h>
-
-/* Inject an actual guest signal after the pending check, precisely at the
- * libc boundary. A non-atomic epoll_wait loses the wake and times out. */
-static int interrupt_pwait;
-
 static void *interrupt_leader(void *unused)
 {
     (void)unused;
     REQUIRE(i686_thread_signal((uint32_t)getpid(), SIGNAL_NR) == 0);
     return NULL;
 }
+
+/* Interpose at the last boundary before sleep, where a plain pending
+ * check followed by pselect(..., NULL) would lose the interrupt. */
+int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+            const struct timespec *ts, const sigset_t *mask)
+{
+    pthread_t sender;
+    sigset_t pending, blocked;
+    REQUIRE(which == PSELECT && nfds == 0 && ts != NULL);
+    REQUIRE(readfds == NULL && writefds == NULL && exceptfds == NULL);
+    REQUIRE(pthread_create(&sender, NULL, interrupt_leader, NULL) == 0);
+    REQUIRE(pthread_join(sender, NULL) == 0);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &blocked) == 0);
+    REQUIRE(sigismember(&blocked, SIGUSR1) == 1 && sigismember(&blocked, SIGALRM) == 1);
+    REQUIRE(mask && !sigismember(mask, SIGUSR1) && !sigismember(mask, SIGALRM));
+    REQUIRE(sigismember(mask, SIGUSR2) == 1);
+    REQUIRE(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1) == 1);
+#ifdef __linux__
+    struct { const sigset_t *mask; size_t size; } arg = {mask, 8};
+    struct timespec limit = *ts;
+    return (int)syscall(SYS_pselect6, nfds, readfds, writefds, exceptfds, &limit, &arg);
+#else
+    /* Darwin's pselect has no public raw syscall. Exercise the mask handoff. */
+    REQUIRE(pthread_sigmask(SIG_SETMASK, mask, NULL) == 0);
+    REQUIRE(pthread_sigmask(SIG_SETMASK, &blocked, NULL) == 0);
+    errno = EINTR;
+    return -1;
+#endif
+}
+
+/* Exercise process-directed delivery when the timer lands on a worker. */
+static void *alarm_from_worker(void *unused)
+{
+    (void)unused;
+    struct timespec delay = {0, 50000000};
+    REQUIRE(nanosleep(&delay, NULL) == 0);
+    REQUIRE(raise(SIGALRM) == 0);
+    return NULL;
+}
+
+static void check_interrupt(void)
+{
+    extern long i686_handle_syscall(i686_ctx_t *);
+    extern void i686_host_alarm_set(int, int);
+    uint32_t action[] = {0x2000, 4U, 0, 0, 0};
+    uint32_t sig = (which == ALARM || which == RESTART) ? 14 :
+                   which == ORIGIN ? 32 : SIGNAL_NR;
+    uint32_t pid = (uint32_t)getpid();
+    if (which == RESTART) action[1] |= 0x10000000U;
+    memcpy(&window[1024], action, sizeof(action));
+    REQUIRE(invoke(&leader, I686__NR_rt_sigaction, sig, 0x1000, 0, 8) == 0);
+    leader.gpr[I686_REG_ESP] = 0x7000;
+    leader.eip = 0x3002;
+    if (which == PSELECT) {
+        sigset_t mask;
+        REQUIRE(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR2) == 0);
+        REQUIRE(pthread_sigmask(SIG_SETMASK, &mask, NULL) == 0);
+        window[0x1100 / 4] = 2;
+        window[0x1110 / 4] = 0x1100;
+        window[0x1114 / 4] = 8;
+        leader.gpr[I686_REG_EDI] = 0x1120;
+        leader.gpr[I686_REG_EBP] = 0x1110;
+        window[0x1120 / 4] = 1;
+        leader.sig_mask = SIGNAL_BIT;
+        REQUIRE(invoke(&leader, I686__NR_pselect6, 0, 0, 0, 0) == -EINTR);
+        REQUIRE(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+        REQUIRE(!sigismember(&mask, SIGUSR1) && sigismember(&mask, SIGUSR2) == 1);
+        REQUIRE(!sigismember(&mask, SIGALRM));
+        REQUIRE(i686_deliver_pending(&leader) == 0);
+        restore(1);
+        REQUIRE(leader.sig_mask == SIGNAL_BIT && !leader.sig_pselect_oldmask_valid);
+        return;
+    }
+    if (which == ALARM || which == RESTART) {
+        struct itimerval timer = { {0,0}, {0,50000} };
+        struct sigaction sa;
+        i686_signals_i386_init();
+        REQUIRE(sigaction(SIGALRM, NULL, &sa) == 0 && !(sa.sa_flags & SA_RESTART));
+        i686_host_alarm_set(1, 0);
+        if (which == ALARM) REQUIRE(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+        else REQUIRE(pthread_create(&worker, NULL, alarm_from_worker, NULL) == 0);
+        leader.gpr[I686_REG_EAX] = I686__NR_futex;
+        leader.gpr[I686_REG_EBX] = 0x1200;
+        leader.gpr[I686_REG_ECX] = 128;
+        leader.gpr[I686_REG_EDX] = leader.gpr[I686_REG_ESI] = 0;
+        REQUIRE(i686_handle_syscall(&leader) == -EINTR);
+        if (which == RESTART) REQUIRE(pthread_join(worker, NULL) == 0);
+        REQUIRE(leader.eip == 0x2000 && leader.gpr[I686_REG_EAX] == sig);
+        restore(1);
+        REQUIRE(leader.eip == (which == RESTART ? 0x3000U : 0x3002U));
+        REQUIRE(leader.gpr[I686_REG_EAX] ==
+                (which == RESTART ? I686__NR_futex : (uint32_t)-EINTR));
+        return;
+    }
+    leader.sig_mask = UINT64_C(1) << (sig - 1);
+    REQUIRE(invoke(&leader, I686__NR_tgkill, pid, pid, sig, 0) == 0);
+    REQUIRE(i686_deliver_pending(&leader) == -1);
+    leader.sig_mask = 0;
+    if (which == PREWAIT) {
+        window[0x1104 / 4] = 200000000;
+        REQUIRE(invoke(&leader, I686__NR_futex, 0x1200, 128, 0, 0x1100) == -EINTR);
+        REQUIRE(leader.pending_signals == SIGNAL_BIT);
+        return;
+    }
+    uint32_t flags = I686_EF_DF | I686_EF_TF | I686_EF_RF;
+    leader.eflags = flags | 0x202U;
+    leader.fctrl = 0x77f;
+    leader.fstat = 3;
+    leader.mxcsr = 0x5f80;
+    leader.xmm[7][15] = 0xde;
+    REQUIRE(i686_deliver_pending(&leader) == 0);
+    if (which == ORIGIN) {
+        uint32_t info[32], expected[32] = {sig, 0, (uint32_t)-6, pid, (uint32_t)getuid()};
+        REQUIRE(i686_copy_from_guest(&leader, info, leader.gpr[I686_REG_EDX],
+                                     sizeof info) == 0);
+        REQUIRE(memcmp(info, expected, sizeof info) == 0);
+    } else {
+        REQUIRE(leader.eflags == 0x202U);
+        REQUIRE(leader.fctrl == 0x37f && !leader.fstat && leader.ftag == 0xffff);
+        REQUIRE(leader.mxcsr == 0x1f80 && !leader.xmm[7][15]);
+    }
+    restore(1);
+    REQUIRE(leader.fctrl == 0x77f && leader.fstat == 3);
+    REQUIRE(leader.eflags == (flags | 0x202U));
+    REQUIRE(leader.mxcsr == 0x5f80 && leader.xmm[7][15] == 0xde);
+}
+
+#ifdef __linux__
+#include <sys/epoll.h>
+
+/* Inject an actual guest signal after the pending check, precisely at the
+ * libc boundary. A non-atomic epoll_wait loses the wake and times out. */
+static int interrupt_pwait;
 
 int epoll_pwait(int fd, struct epoll_event *events, int count, int ms,
                 const sigset_t *mask)
@@ -417,6 +546,9 @@ static void run_case(void)
     case SIG_FRAME: case RT_FRAME: case NODEFER:
         check_delivery();
         return;
+    case ORIGIN: case HANDLER: case PSELECT: case PREWAIT: case ALARM: case RESTART:
+        check_interrupt();
+        return;
     case PWAIT:
         check_pwait();
         return;
@@ -487,11 +619,13 @@ int main(void)
         "context reclamation", "owner death", "owner change", "wait4 WNOHANG",
         "fork cleartid", "clone cleartid", "robust limit", "robust PI tags",
         "backend thread exit", "sigframe", "rt_sigframe", "SA_NODEFER",
-        "epoll_pwait", "LOCK_PI2 time32", "LOCK_PI2 time64"
+        "epoll_pwait", "LOCK_PI2 time32", "LOCK_PI2 time64",
+        "SI_TKILL", "handler state", "pselect6 wake race", "pending futex",
+        "alarm EINTR", "alarm SA_RESTART"
     };
     int failures = 0;
     /* Keep terminal syscalls and registry state isolated per scenario. */
-    for (which = GROUP; which <= PI64; ++which) {
+    for (which = GROUP; which <= RESTART; ++which) {
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {

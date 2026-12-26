@@ -414,6 +414,17 @@ long i686_handle_syscall(i686_ctx_t *ctx)
           ret == 0L)) {
         ctx->gpr[I686_REG_EAX] = (uint32_t)ret;
     }
+    /* Deliver the interrupt before either engine retires another
+     * instruction. A timed futex uses Linux's non-restarting path. */
+    if (ret == -EINTR) {
+        extern void i686_deliver_wait_signal(i686_ctx_t *, uint32_t);
+        bool futex = nr == I686__NR_futex || nr == I686__NR_futex_time64;
+        if (futex || nr == I686__NR_pselect6 || nr == I686__NR_pselect6_time64) {
+            uint32_t cmd = ctx->gpr[I686_REG_ECX] & 127U;
+            bool retry = futex && (cmd == 0 || cmd == 9) && !ctx->gpr[I686_REG_ESI];
+            i686_deliver_wait_signal(ctx, retry ? (uint32_t)nr : 0);
+        }
+    }
     return ret;
 }
 

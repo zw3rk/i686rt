@@ -13,10 +13,8 @@
 #include "os/host_errno.h"
 #include "sys_misc_internal.h"
 #include "rt32/rt32_vm_internal.h"
-#ifdef __linux__
 #include "os/wake_signal.h"
 #include <pthread.h>
-#endif
 
 /* Guest MAP_* -> host MAP_*: identical bits; x86-only hints stripped.
  * File-local for now (shared export deferred per the lane card). */
@@ -106,7 +104,7 @@ enum { SEL_TIMEVAL = 0, SEL_TS32 = 1, SEL_TS64 = 2 };
 
 static int64_t do_select(i686_ctx_t *ctx, uint32_t n, uint32_t in_va,
                          uint32_t out_va, uint32_t exc_va, uint32_t tv_va,
-                         int tmode)
+                         int tmode, const sigset_t *waitmask)
 {
     uint8_t gin[I686_FD_BYTES], gout[I686_FD_BYTES], gexc[I686_FD_BYTES];
     uint64_t hin[16], hout[16], hexc[16];
@@ -187,7 +185,7 @@ static int64_t do_select(i686_ctx_t *ctx, uint32_t n, uint32_t in_va,
                  (in_va != 0u) ? (fd_set *)(void *)hin : NULL,
                  (out_va != 0u) ? (fd_set *)(void *)hout : NULL,
                  (exc_va != 0u) ? (fd_set *)(void *)hexc : NULL,
-                 have_tv ? &ts : NULL, NULL);
+                 have_tv ? &ts : NULL, waitmask);
     ret = (rc < 0) ? i686_host_error(errno) : (int64_t)rc;
 
     /* fd_set writeback: only on success (kernel skips it on error).
@@ -257,21 +255,20 @@ static int64_t r_old_select(i686_ctx_t *ctx)
     i686_sel_args_t a;
     int e = i686_copy_from_guest(ctx, &a, ctx->gpr[I686_REG_EBX], sizeof(a));
     if (e != 0) return e;
-    return do_select(ctx, a.n, a.inp, a.outp, a.exp, a.tvp, SEL_TIMEVAL);
+    return do_select(ctx, a.n, a.inp, a.outp, a.exp, a.tvp, SEL_TIMEVAL, NULL);
 }
 
 static int64_t r_newselect(i686_ctx_t *ctx)
 {
     return do_select(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
                      ctx->gpr[I686_REG_EDX], ctx->gpr[I686_REG_ESI],
-                     ctx->gpr[I686_REG_EDI], SEL_TIMEVAL);
+                     ctx->gpr[I686_REG_EDI], SEL_TIMEVAL, NULL);
 }
 
 /* pselect6 / pselect6_time64: EBX=n ECX=in EDX=out ESI=exc EDI=timespec,
  * EBP -> {sigmask_ptr, sigsetsize}. The temporary mask replaces the
- * guest mask (ctx->sig_mask, emulated: the host mask is never touched,
- * so translator-reserved signals such as SIGUSR2/SIGSEGV stay live) for
- * the duration of the select; SIGKILL/SIGSTOP are stripped. */
+ * guest mask for the wait. Host wake signals are blocked only during
+ * preparation and restored atomically by pselect. */
 #define PSEL_UNBLOCKABLE ((UINT64_C(1) << 8) | (UINT64_C(1) << 18))
 
 /* True when a signal delivery round could consume a pending bit under
@@ -336,14 +333,22 @@ static int64_t pselect_common(i686_ctx_t *ctx, int tmode)
     if (sm_va != 0u) {
         int e = i686_copy_from_guest(ctx, pair, sm_va, sizeof(pair));
         if (e != 0) return e;
-        e = wait_mask_begin(ctx, pair[0], pair[1], &old);
-        if (e != 0) return e;
     }
-    int64_t r = do_select(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
-                          ctx->gpr[I686_REG_EDX], ctx->gpr[I686_REG_ESI],
-                          ctx->gpr[I686_REG_EDI], tmode);
-    if (pair[0]) wait_mask_end(ctx, old, r);
-    return r;
+    sigset_t wake, saved;
+    if (sigemptyset(&wake) || sigaddset(&wake, I686RT_HOST_WAKE_SIG) ||
+        sigaddset(&wake, SIGALRM)) return i686_host_error(errno);
+    int rc = pthread_sigmask(SIG_BLOCK, &wake, &saved);
+    if (rc) return i686_host_error(rc);
+    int64_t r = wait_mask_begin(ctx, pair[0], pair[1], &old);
+    if (r == 0) {
+        if (i686_wait_interrupted(ctx)) r = -EINTR;
+        else r = do_select(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
+                           ctx->gpr[I686_REG_EDX], ctx->gpr[I686_REG_ESI],
+                           ctx->gpr[I686_REG_EDI], tmode, &saved);
+        if (pair[0]) wait_mask_end(ctx, old, r);
+    }
+    rc = pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    return rc ? i686_host_error(rc) : r;
 }
 
 static int64_t r_pselect6(i686_ctx_t *ctx)

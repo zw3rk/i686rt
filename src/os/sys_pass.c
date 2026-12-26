@@ -8,6 +8,12 @@
 #include "os/host_errno.h"
 #include "sys_pass_internal.h"
 #include "syscalls_i386_nr.h"
+#include "os/wake_signal.h"
+#include "os/backend_futex_time.h"
+#ifdef __linux__
+#include <setjmp.h>
+#include <stdatomic.h>
+#endif
 
 #include <pthread.h>
 
@@ -339,6 +345,61 @@ static long sys_personality(i686_ctx_t *ctx, uint32_t persona)
     return old;
 }
 
+#ifdef __linux__
+/* There is no futex equivalent of pselect's atomic mask swap. Arm a
+ * checkpoint before checking the pending bit. While armed, execute
+ * only lock-free loads and the raw wait syscall. A wake in the gap
+ * between those loads and kernel entry takes the same path as EINTR.
+ * Never jump over a VM lock, queue registration or libc cleanup. */
+static _Thread_local _Atomic(sigjmp_buf *) s_wait_env;
+
+void i686_interrupt_native_futex(void)
+{
+    sigjmp_buf *env = atomic_exchange(&s_wait_env, NULL);
+    if (env) siglongjmp(*env, 1);
+}
+
+static long native_wait_once(i686_ctx_t *ctx, void *addr, uint32_t op,
+                             uint32_t val, const struct timespec *timeout,
+                             uint32_t bitset)
+{
+    sigjmp_buf env;
+    if (sigsetjmp(env, 1)) return -EINTR;
+    atomic_store(&s_wait_env, &env);
+    if (i686_wait_interrupted(ctx)) {
+        atomic_store(&s_wait_env, NULL);
+        return -EINTR;
+    }
+    long result = syscall(SYS_futex, addr, op, val, timeout, NULL, bitset);
+    atomic_store(&s_wait_env, NULL);
+    return result < 0 ? i686_host_error(errno) : result;
+}
+
+static long native_wait(i686_ctx_t *ctx, uint32_t va, uint32_t op,
+                        uint32_t val, const struct timespec *timeout,
+                        uint32_t bitset)
+{
+    /* A masked or ignored host alarm may also interrupt this thread.
+     * Convert relative waits once so retries preserve the original end. */
+    struct timespec deadline;
+    if ((op & FUTEX_CMD_MASK_) == FUTEX_WAIT_) {
+        if (op & FUTEX_CLOCK_REALTIME_) return -38;
+        if (timeout) {
+            int err = futex_deadline(timeout, 0, CLOCK_MONOTONIC, &deadline);
+            if (err) return err;
+            timeout = &deadline;
+            op |= FUTEX_WAIT_BITSET_;
+            bitset = UINT32_MAX;
+        }
+    } else if (!bitset) return -EINVAL;
+    long rc;
+    do {
+        rc = native_wait_once(ctx, i686_guest_ptr(ctx, va), op, val, timeout, bitset);
+    } while (rc == -EINTR && !i686_wait_interrupted(ctx));
+    return rc;
+}
+#endif
+
 static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val, bool time64)
 {
     extern int i686_subpage_range_ok(const i686_ctx_t *, uint32_t, uint64_t, uint8_t);
@@ -408,6 +469,8 @@ static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val
                 : NULL;
         rc = i686_vm32_futex(ctx, uaddr, op, val, tp,
                              ctx->gpr[I686_REG_ESI], uaddr2_va, val3);
+    } else if (cmd == FUTEX_WAIT_ || cmd == FUTEX_WAIT_BITSET_) {
+        rc = native_wait(ctx, uaddr, op, val, arg4, val3);
     } else {
         rc = (long)syscall(SYS_futex, i686_guest_ptr(ctx, uaddr),
                            (unsigned int)op, (unsigned int)val, arg4,

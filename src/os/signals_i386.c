@@ -38,6 +38,7 @@ static long sig_host_gettid(void)
 #include "os/marshal.h"
 #include "os/sigframe_i386.h"
 #include "os/threads.h"
+#include "os/wake_signal.h"
 #include "os/vdso.h"
 
 /* The host bridge below uses sa_sigaction + SA_SIGINFO throughout
@@ -121,7 +122,7 @@ static void restore_fpstate(i686_ctx_t *ctx, const i686_fpstate_32_t *fp)
  * for handler, flags, mask, and restorer — no re-fetch mid-build. */
 static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
                                    const struct i686_gsigaction *ga,
-                                   int sa_siginfo)
+                                   int sa_siginfo, uint64_t sender)
 {
     i686_sigcontext_t sc;
     i686_fpstate_32_t fp;
@@ -230,9 +231,18 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
         rt.ucontext.stack_flags = ctx->altstack_flags;
         rt.ucontext.stack_size = ctx->altstack_size;
         memcpy(rt.retcode, retcode_rt, sizeof(retcode_rt));
-        rt.siginfo[0] = (uint8_t)sig;
-        rt.siginfo[8] = (sig == 11 || sig == 8) ? 1 : 0;
-        if (sig == 11) memcpy(rt.siginfo + 12, &sc.cr2, 4);
+        uint32_t info[5] = {(uint32_t)sig, 0, 0, 0, 0};
+        if (sender == UINT64_MAX) {
+            info[2] = 128; /* SI_KERNEL */
+        } else if (sender) {
+            info[2] = (uint32_t)-6; /* Linux SI_TKILL */
+            info[3] = (uint32_t)sender;
+            info[4] = (uint32_t)(sender >> 32);
+        } else if (sig == 11 || sig == 8) {
+            info[2] = 1;
+            if (sig == 11) info[3] = sc.cr2;
+        }
+        memcpy(rt.siginfo, info, sizeof info);
         if (i686_copy_to_guest(ctx, frame_va, &rt, sizeof(rt)) != 0) return -1;
     } else {
         i686_sigframe_t sf;
@@ -295,9 +305,13 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
                           sc.ebp);
         }
     }
-    /* i386 ABI: DF=0 at handler entry; sc already holds the
-     * pre-delivery eflags. DF lives in eflags, not the lazy word. */
-    ctx->eflags &= ~I686_EF_DF;
+    /* The saved frame is complete. Handlers start with a clean FPU,
+     * independent of the interrupted program's exception masks. */
+    ctx->eflags &= ~(I686_EF_DF | I686_EF_TF | I686_EF_RF);
+    i686_x87_reset(ctx);
+    memset(ctx->x87_st, 0, sizeof ctx->x87_st);
+    memset(ctx->xmm, 0, sizeof ctx->xmm);
+    ctx->mxcsr = 0x1f80U;
     ctx->gpr[I686_REG_EAX] = (uint32_t)sig;
     ctx->gpr[I686_REG_EDX] = info_va;
     ctx->gpr[I686_REG_ECX] = uc_va;
@@ -320,7 +334,7 @@ int i686_sigframe_build(i686_ctx_t *ctx, int sig, uint32_t handler,
     if (i686_gsig_snapshot(sig, &ga) != 0) {
         return -1;
     }
-    return sigframe_build_snapshot(ctx, sig, &ga, sa_siginfo);
+    return sigframe_build_snapshot(ctx, sig, &ga, sa_siginfo, 0);
 }
 
 int i686_sigreturn(i686_ctx_t *ctx, int rt)
@@ -427,8 +441,8 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
  * One-shot semantics: the armed flag clears at the first fire. With no
  * guest alarm armed (suite perl-alarm watchdog, stray timers) the handler
  * restores SIG_DFL and re-raises so hang protection still kills. */
-static volatile sig_atomic_t s_alarm_armed = 0;
-static volatile sig_atomic_t s_alarm_repeat = 0;
+static _Atomic sig_atomic_t s_alarm_armed = 0;
+static _Atomic sig_atomic_t s_alarm_repeat = 0;
 
 static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
 {
@@ -458,8 +472,7 @@ static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
     if ((__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) &
          ((uint64_t)1U << 13)) != 0ULL) {
         /* Blocked: queue (kernel keeps it pending until unmasked). */
-        __atomic_fetch_or(&target->pending_signals, (uint64_t)1U << 13,
-                          __ATOMIC_SEQ_CST); /* SIGALRM = 14 */
+        i686_queue_signal(target, 14, UINT64_MAX);
         return;
     }
     disp = i686_gsig_handler_raw(14);
@@ -472,8 +485,8 @@ static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
         (void)raise(SIGALRM);
         return;
     }
-    __atomic_fetch_or(&target->pending_signals, (uint64_t)1U << 13,
-                      __ATOMIC_SEQ_CST); /* SIGALRM = 14 */
+    i686_queue_signal(target, 14, UINT64_MAX);
+    i686_alarm_wake(target);
 }
 
 /* Host alarm(2) wrapper that tracks the armed state for the bridge.
@@ -499,15 +512,14 @@ void i686_host_alarm_set(int armed, int repeat)
 
 void i686_signals_i386_init(void)
 {
-    /* Host-signal registration for async delivery: SA_RESTART keeps host
-     * blocking syscalls (futex waits) across the timer; the pending bit
-     * delivers at the next engine safe point. v1 still delivers sync
-     * exits (FAULT/FPE/TRAP) directly at the engine exit switch. */
+    /* Interrupt host waits. Guest restart policy is applied when the
+     * interrupted register image is saved in the guest signal frame. */
     struct sigaction sa;
     (void)memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = host_sigalrm_handler;
     (void)sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART | SA_SIGINFO;
+    (void)sigaddset(&sa.sa_mask, I686RT_HOST_WAKE_SIG);
+    sa.sa_flags = SA_SIGINFO;
     (void)sigaction(SIGALRM, &sa, NULL);
 }
 
@@ -578,7 +590,7 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
             }
         }
         rt = (ga.flags & SA_SIGINFO_) ? 1 : 0;
-        return sigframe_build_snapshot(ctx, sig, &ga, rt);
+        return sigframe_build_snapshot(ctx, sig, &ga, rt, 0);
     }
 }
 
@@ -597,7 +609,7 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
  *    SIGCONT, stop for SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU, and process
  *    termination for all other signals).
  *  - Installed handler: builds a guest signal frame and redirects EIP. */
-int i686_deliver_pending(i686_ctx_t *ctx)
+static int deliver_pending(i686_ctx_t *ctx, uint32_t restart_nr)
 {
     uint64_t pend =
         __atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST);
@@ -616,24 +628,21 @@ int i686_deliver_pending(i686_ctx_t *ctx)
         if ((mask & bit) != 0ULL && sig != 9 && sig != 19) {
             continue; /* blocked: stays pending until unmasked */
         }
+        __atomic_fetch_and(&ctx->pending_signals, ~bit, __ATOMIC_SEQ_CST);
+        uint64_t sender = __atomic_exchange_n(&ctx->sig_sender[sig - 1], 0,
+                                              __ATOMIC_SEQ_CST);
         /* One consumed snapshot per signal (I686-R4-6): the IGN/DFL
          * decision, the SA_RESETHAND reset, and the frame below all use
          * this copy. The snapshot's handler is the installed EIP even
          * after the reset flips the table back to SIG_DFL. */
         if (i686_gsig_consume_oneshot(sig, &ga) != 0) {
-            __atomic_fetch_and(&ctx->pending_signals, ~bit,
-                               __ATOMIC_SEQ_CST);
             continue;
         }
         if (ga.handler == 1U && sig != 9 && sig != 19) {
             /* SIG_IGN: drop */
-            __atomic_fetch_and(&ctx->pending_signals, ~bit,
-                               __ATOMIC_SEQ_CST);
             continue;
         }
         if (ga.handler == 0U || sig == 9 || sig == 19) {
-            __atomic_fetch_and(&ctx->pending_signals, ~bit,
-                               __ATOMIC_SEQ_CST);
             if (sig == 17 || sig == 18 || sig == 23 || sig == 28) {
                 continue; /* Ign / Cont */
             }
@@ -647,11 +656,15 @@ int i686_deliver_pending(i686_ctx_t *ctx)
             }
             _exit(128 + sig);
         }
-        __atomic_fetch_and(&ctx->pending_signals, ~bit,
-                           __ATOMIC_SEQ_CST);
         ctx->exit_arg = 0; /* no trapno for async */
+        /* Linux restarts an untimed wait by retrying the two-byte
+         * int 0x80/sysenter after sigreturn. Timed waits report EINTR. */
+        if (restart_nr && (ga.flags & 0x10000000U)) {
+            ctx->gpr[I686_REG_EAX] = restart_nr;
+            ctx->eip -= 2;
+        }
         return sigframe_build_snapshot(ctx, sig, &ga,
-                                       (ga.flags & SA_SIGINFO_) != 0);
+                                       (ga.flags & SA_SIGINFO_) != 0, sender);
     }
     if (__atomic_load_n(&ctx->sig_pselect_oldmask_valid,
                         __ATOMIC_SEQ_CST) != 0U) {
@@ -667,6 +680,16 @@ int i686_deliver_pending(i686_ctx_t *ctx)
         __atomic_store_n(&ctx->sig_mask, stashed, __ATOMIC_SEQ_CST);
     }
     return -1;
+}
+
+int i686_deliver_pending(i686_ctx_t *ctx)
+{
+    return deliver_pending(ctx, 0);
+}
+
+void i686_deliver_wait_signal(i686_ctx_t *ctx, uint32_t restart_nr)
+{
+    (void)deliver_pending(ctx, restart_nr);
 }
 
 /* Syscall adapters (registered from syscalls.c). */

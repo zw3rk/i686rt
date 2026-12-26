@@ -40,6 +40,8 @@
 #include <time.h>
 
 #include "os/backend.h"
+#include "os/backend_futex_time.h"
+#include "os/wake_signal.h"
 #include "rt32.h"
 #include "vm/vm_file.h"
 
@@ -378,6 +380,34 @@ long i686_vm32_futex_wake(i686_ctx_t *ctx, uint32_t uaddr, uint32_t max_wake,
     return woken;
 }
 
+/* The backend can own locks and private waiter records. Retain one
+ * guest slot across short host sleeps, including requeues, and recheck
+ * pending signals even if a wake landed just before backend admission. */
+static long wait_slot(i686_ctx_t *ctx, struct vm32_futex_slot *slot,
+                      const struct timespec *timeout, int absolute, int realtime)
+{
+    clockid_t clk = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+    struct timespec end = {INT64_MAX, 999999999L};
+    if (timeout) {
+        int err = futex_deadline(timeout, absolute, clk, &end);
+        if (err) return err;
+    }
+    while (!atomic_load(&slot->woken)) {
+        if (i686_wait_interrupted(ctx)) return -EINTR;
+        struct timespec slice;
+        const struct timespec interval = {0, 20000000L};
+        int err = futex_deadline(&interval, 0, clk, &slice);
+        if (err) return err;
+        bool last = end.tv_sec < slice.tv_sec ||
+                    (end.tv_sec == slice.tv_sec && end.tv_nsec <= slice.tv_nsec);
+        long rc = (long)rt_host_futex_wait_bitset(&slot->woken, NULL, 0,
+                      last ? &end : &slice, 1, realtime, UINT32_MAX, NULL, 0);
+        if (rc == -EINTR || (rc == i686_host_error(ETIMEDOUT) && !last)) continue;
+        return rc;
+    }
+    return 0;
+}
+
 long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
                      uint32_t val, const struct timespec *timeout,
                      uint32_t val2, uint32_t uaddr2, uint32_t val3)
@@ -427,9 +457,7 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
         s_futex_slots[(unsigned)slot].in_use = 1;
         (void)pthread_mutex_unlock(&s_futex_mtx);
 
-        rc = (long)rt_host_futex_wait_bitset(
-            &s_futex_slots[(unsigned)slot].woken, NULL, 0u, timeout, abs_time,
-            clk_rt, 0xFFFFFFFFu, NULL, 0u);
+        rc = wait_slot(ctx, &s_futex_slots[(unsigned)slot], timeout, abs_time, clk_rt);
 
         (void)pthread_mutex_lock(&s_futex_mtx);
         was_woken = atomic_load(&s_futex_slots[(unsigned)slot].woken);

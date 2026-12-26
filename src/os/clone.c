@@ -219,29 +219,28 @@ struct clone_arg {
     int registered;           /* parent registered host_tid */
 };
 
-/* ---- blocked-target wake (fix-campaign C2) ----------------------------
- * A guest thread sleeping in a host futex (pthread_cond_wait and
- * friends) never reaches an interpreter safe point, so a pending
- * signal bit set by another thread's tkill/tgkill is never polled and
- * pthread_cancel/timers targeting it hang.  A raise with a deliverable
- * (unmasked) bit therefore interrupts the target's host futex with a
- * dedicated host signal: the futex returns -EINTR, the guest re-checks
- * its futex value in interpreted code and reaches the safe-point poll,
- * which delivers the pending signal.
- *
- * Host SIGUSR1 only: the guest's own signal namespace never touches
- * host signal state, and the host-fault checkpoint (interp.c) is armed
- * on the SIGSEGV/SIGBUS/SIGILL/SIGFPE family with its own handler — a
- * second signal with an empty handler cannot interact with that jump
- * buffer.  No SA_RESTART, deliberately: the EINTR is the point (the
- * same EINTR a native kernel produces for an interrupting guest
- * signal). */
-
+/* The initial host thread remains alive until the last worker leaves.
+ * Publish its handle before s_signal_leader so a process-wide alarm
+ * received by a worker can interrupt the leader without taking a lock. */
+static _Atomic(pthread_t) s_alarm_thread;
 static pthread_once_t s_wake_once = PTHREAD_ONCE_INIT;
 
 static void wake_sig_handler(int sig, siginfo_t *si, void *uc)
 {
-    (void)sig; (void)si; (void)uc; /* empty: the EINTR is the effect */
+    (void)sig; (void)si; (void)uc;
+#ifdef __linux__
+    i686_interrupt_native_futex();
+#endif
+}
+
+void i686_alarm_wake(i686_ctx_t *target)
+{
+    if (target != s_thread_ctx) {
+        (void)pthread_kill(atomic_load(&s_alarm_thread), I686RT_HOST_WAKE_SIG);
+    }
+#ifdef __linux__
+    else i686_interrupt_native_futex();
+#endif
 }
 
 static void wake_sig_install(void)
@@ -249,6 +248,8 @@ static void wake_sig_install(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = wake_sig_handler;
+    (void)sigemptyset(&sa.sa_mask);
+    (void)sigaddset(&sa.sa_mask, SIGALRM);
     sa.sa_flags = SA_SIGINFO; /* NO SA_RESTART: the EINTR is the point */
     (void)sigaction(I686RT_HOST_WAKE_SIG, &sa, NULL);
 }
@@ -279,7 +280,8 @@ int i686_thread_signal(uint32_t tid, int32_t sig)
             uint64_t bit = UINT64_C(1) << (sig - 1);
             if ((__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit) ||
                 !i686_gsig_is_ignored(sig)) {
-                __atomic_fetch_or(&target->pending_signals, bit, __ATOMIC_SEQ_CST);
+                uint64_t sender = (uint32_t)getpid() | ((uint64_t)getuid() << 32);
+                i686_queue_signal(target, sig, sender);
                 if (target != s_thread_ctx &&
                     !(__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit)) {
                     (void)pthread_once(&s_wake_once, wake_sig_install);
@@ -611,6 +613,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
      * the child would clear the parent's TID word on exit). */
     child->exec_retire = 0;
     child->pending_signals = 0U;
+    memset(child->sig_sender, 0, sizeof child->sig_sender);
     child->robust_list_head = 0U;
     child->robust_list_len = 0U;
     child->clear_child_tid =
@@ -770,6 +773,7 @@ static void fork_child(void)
         register_leader_locked(surviving);
         surviving->clear_child_tid = 0U;
         __atomic_store_n(&surviving->pending_signals, 0ULL, __ATOMIC_SEQ_CST);
+        memset(surviving->sig_sender, 0, sizeof surviving->sig_sender);
     }
     (void)pthread_mutex_unlock(&s_registry_lock);
 }
@@ -786,6 +790,8 @@ void i686_threads_main_init(i686_ctx_t *ctx)
     extern void i686_sys_register(long, int64_t (*)(i686_ctx_t *));
     (void)pthread_once(&s_fork_once, fork_register);
     s_thread_ctx = ctx;
+    (void)pthread_once(&s_wake_once, wake_sig_install);
+    atomic_store(&s_alarm_thread, pthread_self());
     atomic_store(&s_signal_leader, ctx);
     (void)pthread_mutex_lock(&s_registry_lock);
     register_leader_locked(ctx);
