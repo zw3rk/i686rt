@@ -298,6 +298,34 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     }
 }
 
+/* Observe the old robust word from outside the replacement window.
+ * A failed exec must leave the owner and registration intact. */
+static void exec_owner_death(const char *path, int fd)
+{
+    const uint32_t addr = 0x580000;
+    REQUIRE(rt32_vm_mmap2(&cpu, addr, PAGE, 3, 0x31, -1, 0) == addr);
+    uint32_t *list = i686_guest_ptr(&cpu, addr);
+    list[0] = addr + 16;
+    list[1] = 4;
+    list[2] = 0;
+    list[4] = addr;
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (!child) {
+        alarm(5);
+        list[5] = (uint32_t)getpid() | 0x80000000U;
+        REQUIRE(!call(311, addr, 12, 0));
+        replace(path, fd, TEXT, 2);
+        REQUIRE(list[5] == ((uint32_t)getpid() | 0x80000000U));
+        replace(path, fd, TEXT, 0);
+        _exit(failures != 0);
+    }
+    int status;
+    REQUIRE(waitpid(child, &status, 0) == child && !status);
+    CHECK(list[5] == 0xc0000000U);
+    REQUIRE(!rt32_vm_munmap(&cpu, addr, PAGE));
+}
+
 /* Model glibc spawn's error word and a separate child stack. On success
  * the caller must resume before the new image exits (the pipe gates it). */
 static void spawn_test(const char *path, int fd, int success)
@@ -426,6 +454,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "recover"))
         for (int k = 1; k <= 5; k++) replace(path, fd, TEXT, k);
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "success")) {
+        exec_owner_death(path, fd);
         spawn_test(path, fd, 0);
         spawn_test(path, fd, 1);
         worker_exec(path, fd);
