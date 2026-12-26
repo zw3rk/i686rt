@@ -6,6 +6,7 @@
 #include <signal.h>
 #include "interp/interp.h"
 #include "os/marshal.h"
+#include "os/sigframe_i386.h"
 #include "rt32/rt32.h"
 #include "vm/vm32.h"
 #include "os/host_errno.h"
@@ -45,6 +46,116 @@ static int64_t call(long nr, uint32_t a, uint32_t b, uint32_t c)
     cpu.gpr[I686_REG_ECX] = b;
     cpu.gpr[I686_REG_EDX] = c;
     return i686_sys_dispatch(&cpu, nr);
+}
+
+/* Exercise host fault capture and the Linux i386 SA_SIGINFO layout.
+ * A Darwin protection failure can arrive as SIGBUS, just like EOF. */
+static void fault_info(int fd)
+{
+    extern int i686_deliver_sync(i686_ctx_t *, int);
+    uint32_t action[] = {DATA, 4, 0, 0, 0};
+    memcpy(i686_guest_ptr(&cpu, DATA), action, sizeof action);
+    cpu.gpr[I686_REG_ESI] = 8;
+    REQUIRE(!call(174, 11, DATA, 0) && !call(174, 7, DATA, 0));
+    const uint32_t addr = 0x600000;
+    for (unsigned k = 0; k < 4; k++) {
+        uint32_t fault = addr;
+        if (k == 1) {
+            REQUIRE(rt32_vm_mmap2(&cpu, addr, PAGE, 3, 0x32, -1, 0) == addr);
+            REQUIRE(rt32_vm_mprotect(&cpu, addr, PAGE, 0) == 0);
+        } else if (k >= 2) {
+            if (k == 3)
+                REQUIRE(rt32_vm_mmap2(&cpu, addr, PAGE, 3, 0x32, -1, 0) == addr);
+            uint32_t size = k == 2 ? PAGE : 4096;
+            REQUIRE(rt32_vm_mmap2(&cpu, addr, size, 1, 0x12, fd, 4) == addr);
+        }
+        uint8_t value;
+        CHECK(i686_copy_from_guest(&cpu, &value, fault, 1) == -EFAULT);
+        cpu.gpr[I686_REG_ESP] = DATA + PAGE;
+        cpu.fault_addr = fault;
+        cpu.exit_arg = 14;
+        cpu.sig_mask = 0;
+        cpu.sig_last_frame_va = 0;
+        REQUIRE(i686_deliver_sync(&cpu, I686_EXIT_FAULT) == 0);
+        i686_rt_sigframe_t frame;
+        REQUIRE(!i686_copy_from_guest(&cpu, &frame, cpu.gpr[I686_REG_ESP], sizeof frame));
+        uint32_t info[4];
+        memcpy(info, frame.siginfo, sizeof info);
+        CHECK(info[0] == (k < 2 ? 11u : 7u));
+        CHECK(info[2] == (k == 0 ? 1u : 2u));
+        CHECK(info[3] == fault);
+    }
+    /* A staged beyond-EOF page must follow file growth and truncation. */
+    uint8_t value;
+    REQUIRE(ftruncate(fd, PAGE + 1) == 0);
+    (void)i686_vm_file_note_ftruncate(&cpu, fd, PAGE + 1);
+    CHECK(!i686_copy_from_guest(&cpu, &value, addr, 1) && value == 0);
+    REQUIRE(ftruncate(fd, PAGE) == 0);
+    (void)i686_vm_file_note_ftruncate(&cpu, fd, PAGE);
+    CHECK(i686_copy_from_guest(&cpu, &value, addr, 1) == -EFAULT);
+    cpu.sig_mask = 0;
+    cpu.sig_last_frame_va = 0;
+    memset(i686_guest_ptr(&cpu, DATA), 0, sizeof action);
+    REQUIRE(!call(174, 11, DATA, 0) && !call(174, 7, DATA, 0));
+    REQUIRE(rt32_vm_munmap(&cpu, addr, PAGE) == 0);
+}
+
+static void shared_anon(void)
+{
+    const uint32_t addr = 0x700000;
+    uint32_t old = 123, new_word = 321, readback = 0;
+    REQUIRE(rt32_vm_mmap2(&cpu, addr, PAGE, 3, 0x31, -1, 0) == addr);
+    REQUIRE(!i686_copy_to_guest(&cpu, addr + 4096, &old, 4));
+    int ready[2], resume[2];
+    REQUIRE(pipe(ready) == 0 && pipe(resume) == 0);
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    char marker;
+    if (pid == 0) {
+        alarm(5);
+        REQUIRE(rt32_vm_mmap2(&cpu, addr + 4096, 4096, 3, 0x32, -1, 0) == addr + 4096);
+        REQUIRE(!i686_vm32_shared_word(&cpu, addr + 4096));
+        REQUIRE(i686_vm32_shared_word(&cpu, addr));
+        REQUIRE(!i686_copy_from_guest(&cpu, &readback, addr + 4096, 4) && !readback);
+        REQUIRE(!i686_copy_to_guest(&cpu, addr + 4096, &new_word, 4));
+        REQUIRE(!i686_copy_to_guest(&cpu, addr, &new_word, 4));
+        REQUIRE(write(ready[1], "a", 1) == 1 && read(resume[0], &marker, 1) == 1);
+        REQUIRE(!i686_copy_from_guest(&cpu, &readback, addr + 8192, 4) && readback == old);
+        REQUIRE(!i686_copy_from_guest(&cpu, &readback, addr + 4096, 4) && readback == new_word);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(resume[0]);
+    REQUIRE(read(ready[0], &marker, 1) == 1);
+    CHECK(!i686_copy_from_guest(&cpu, &readback, addr + 4096, 4) && readback == old);
+    CHECK(!i686_copy_from_guest(&cpu, &readback, addr, 4) && readback == new_word);
+    REQUIRE(!i686_copy_to_guest(&cpu, addr + 8192, &old, 4));
+    REQUIRE(write(resume[1], "b", 1) == 1);
+    close(ready[0]);
+    close(resume[1]);
+    int status;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    REQUIRE(rt32_vm_munmap(&cpu, addr, PAGE) == 0);
+}
+
+static void shared_file(int fd)
+{
+    uint32_t a = 0x940000, b = 0x951000;
+    REQUIRE(rt32_vm_mmap2(&cpu, a, PAGE, 3, 0x11, fd, 0) == a);
+    REQUIRE(rt32_vm_mmap2(&cpu, b, 4096, 3, 0x13, fd, 1) == b);
+    uint64_t dev[2], ino[2], off[2];
+    REQUIRE(i686_vm32_shared_file(a + 4100, dev, ino, off));
+    REQUIRE(i686_vm32_shared_file(b + 4, dev + 1, ino + 1, off + 1));
+    CHECK(dev[0] == dev[1] && ino[0] == ino[1] && off[0] == 4100 && off[1] == 4100);
+    uint32_t value = 123, readback;
+    REQUIRE(!i686_copy_to_guest(&cpu, a + 4100, &value, 4));
+    CHECK(!i686_copy_from_guest(&cpu, &readback, b + 4, 4) && readback == value);
+    value = 321;
+    REQUIRE(!i686_copy_to_guest(&cpu, b + 4, &value, 4));
+    CHECK(!i686_copy_from_guest(&cpu, &readback, a + 4100, 4) && readback == value);
+    REQUIRE(!rt32_vm_munmap(&cpu, a, PAGE));
+    REQUIRE(!rt32_vm_munmap(&cpu, b, 4096));
 }
 
 static void syscalls(const char *path)
@@ -121,6 +232,10 @@ static void syscalls(const char *path)
     REQUIRE(ro >= 0);
     uint32_t va = rt32_vm_mmap2(&cpu, 0x800000, PAGE, 1, 0x11, ro, 0);
     REQUIRE(va == 0x800000);
+    CHECK(rt32_vm_mmap2(&cpu, 0x900000, PAGE, 1, 0x13, ro, 0) == 0x900000);
+    CHECK(rt32_vm_mmap2(&cpu, 0x900000, PAGE, 1, 0x80013, ro, 0) == (uint32_t)-95);
+    CHECK(rt32_vm_mmap2(&cpu, 0x900000, PAGE, 1, 0x33, -1, 0) == (uint32_t)-EINVAL);
+    REQUIRE(!rt32_vm_munmap(&cpu, 0x900000, PAGE));
     close(ro);
     CHECK(rt32_vm_mprotect(&cpu, va, PAGE, 3) < 0);
     CHECK(i686_vm_file_prot(va) == 1);
@@ -138,7 +253,11 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     cpu.eip = old + 256;
     size_t count = cpu.region_count;
     if (kind == 1) REQUIRE(ftruncate(fd, 0) == 0);
-    else image(fd, old + PAGE, kind == 2);
+    else image(fd, old + PAGE, kind == 2 || kind == 5);
+    if (kind == 5) {
+        static const char bad[] = "/dev/null";
+        REQUIRE(pwrite(fd, bad, sizeof bad, 128) == (ssize_t)sizeof bad);
+    }
     if (kind == 4) {
         /* 2050 strings fill more than the guest stack, despite reusing
          * the same 4096-byte source. A truncated argv must not succeed. */
@@ -150,7 +269,7 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     if (!kind) i686_vm_file_set_state(old, PAGE, I686_PAGE_COW_DIRTY);
     int64_t rc = call(11, DATA, kind == 3 ? 0 : DATA + 128, 0);
     if (kind) {
-        CHECK(rc == (kind >= 3 ? -12 : kind == 2 ? -ENOENT : -ENOEXEC));
+        CHECK(rc == (kind == 5 ? -80 : kind >= 3 ? -12 : kind == 2 ? -ENOENT : -ENOEXEC));
         CHECK(cpu.eip == old + 256 && cpu.region_count == count);
         CHECK(i686_vm_file_prot(old) == 5 && i686_vm_file_prot(DATA) == 3);
         if (i686_vm_file_prot(old) == 5) {
@@ -291,7 +410,12 @@ int main(int argc, char **argv)
     i686_threads_main_init(&cpu);
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);
     image(fd, TEXT, 0);
-    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) syscalls(path);
+    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) {
+        fault_info(fd);
+        shared_anon();
+        shared_file(fd);
+        syscalls(path);
+    }
     rt32_elf_info_t info;
     REQUIRE(rt32_elf_load(&cpu, fd, path, &info) == 0);
     if (fcntl(fd, F_GETFD) < 0) {
@@ -300,7 +424,7 @@ int main(int argc, char **argv)
         REQUIRE(fd >= 0);
     }
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "recover"))
-        for (int k = 1; k <= 4; k++) replace(path, fd, TEXT, k);
+        for (int k = 1; k <= 5; k++) replace(path, fd, TEXT, k);
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "success")) {
         spawn_test(path, fd, 0);
         spawn_test(path, fd, 1);

@@ -29,6 +29,7 @@
 
 #include "os/host_errno.h"
 #include "vm/vm32.h"
+#include "vm/vm_shared.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -238,6 +239,7 @@ void i686_vm32_fini(i686_ctx_t *ctx)
     }
     ctx->vm_tlb = NULL;
     ctx->vm_regime = 0u;
+    i686_shared_commit(NULL, 0, UINT64_C(1) << 32);
     i686_vm_file_fini();
 }
 
@@ -260,6 +262,16 @@ int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end)
         for (a = 0u; (uint64_t)a < host_page; a += 0x1000u) {
             uint32_t gva = (uint32_t)((page + (uint64_t)a) - ctx->guest_base);
             prot |= (int)(i686_vm_file_prot(gva) & 0x03u);
+        }
+        /* An alias needs a writable local view even for a read, so
+         * populate before installing the requested union protection. */
+        bool alias = false;
+        for (a = 0; a < host_page; a += I686_PAGE_SIZE) {
+            uint32_t va = (uint32_t)(page + a - ctx->guest_base);
+            if (!(i686_vm_file_flags(va) & I686_PAGE_ALIAS)) continue;
+            if (!alias && rt_host_protect((void *)(uintptr_t)page, host_page, 3)) return -1;
+            alias = true;
+            i686_shared_open(va, (uint8_t *)(uintptr_t)(page + a));
         }
         /* Union of sub-page protections; EXEC is never mapped (W^X). */
         if (rt_host_protect((void *)(uintptr_t)page, (size_t)host_page, prot) != 0) {
@@ -295,6 +307,10 @@ int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint64_t end,
         uint32_t a;
         for (a = 0u; (uint64_t)a < host_page; a += 0x1000u) {
             uint32_t gva = (uint32_t)((page + (uint64_t)a) - ctx->guest_base);
+            uint8_t flags = i686_vm_file_flags(gva);
+            if (flags & (I686_PAGE_ALIAS | I686_PAGE_EOF)) prot = PROT_NONE;
+            if ((flags & I686_PAGE_ALIAS) && s_holds_subpage_lock)
+                i686_shared_close(gva, (const uint8_t *)(uintptr_t)(page + a));
             prot &= (proposed >= 0 && gva >= start && gva < end) ?
                     proposed & 3 : (int)(i686_vm_file_prot(gva) & 3u);
 #ifndef I686RT_NO_DBT

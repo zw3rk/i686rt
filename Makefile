@@ -338,7 +338,7 @@ test-g02: $(BUILD_DIR)/test_g02 ## Run the standalone G02-x86 mock and thunk dif
 # regime selection, and the dual-backend smoke set. Uses the host
 # toolchain (never the cross CC).
 U3_TEST_SRCS := tests/unit/test_u3_sites.c src/dbt/aot/aot.c \
-        src/vm/vm32.c src/vm/vm_file.c src/rt32/rt32_vm.c src/rt32/rt32_vm_mmap.c \
+        src/vm/vm32.c src/vm/vm_shared.c src/vm/vm_file.c src/rt32/rt32_vm.c src/rt32/rt32_vm_mmap.c \
         src/os/backend_linux.c src/os/backend_linux_sys.c \
         src/os/backend_darwin.c src/os/backend_darwin_io.c \
         src/os/backend_darwin_net.c src/os/backend_darwin_epoll.c

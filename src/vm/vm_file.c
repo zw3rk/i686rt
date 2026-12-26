@@ -18,6 +18,7 @@
 #include "os/host_errno.h"
 #include "vm/vm_file.h"
 #include "vm/vm32.h"
+#include "vm/vm_shared.h"
 #include "i686rt.h"
 
 #include <errno.h>
@@ -181,6 +182,7 @@ uint8_t i686_vm_file_prot(uint32_t gva)
     if (s_ready == 0) {
         return 0u;
     }
+    if (i686_vm_file_flags(gva) & I686_PAGE_EOF) return 0;
     return __atomic_load_n(&s_prot[page_index(gva)], __ATOMIC_ACQUIRE);
 }
 
@@ -289,27 +291,16 @@ int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
     return 0;
 }
 
-uint32_t i686_vm_file_shrink_cut(uint32_t map_start, size_t map_len,
-                                 uint64_t map_file_offset,
-                                 uint64_t shrink_size)
+/* VM lock held. fstat also covers growth from a pwrite past EOF.
+ * Use the actual file size even when a staging hook models a short read. */
+static void update_extent(i686_ctx_t *ctx, const file_map_t *m, const struct stat *st)
 {
-    uint64_t map_end = (uint64_t)map_start + (uint64_t)map_len;
-    uint64_t cut;
-    if (map_len == 0u) {
-        return map_start;
-    }
-    if (shrink_size >= map_file_offset + (uint64_t)map_len) {
-        return (uint32_t)map_end; /* shrink at/past EOF of the map */
-    }
-    if (shrink_size <= map_file_offset) {
-        return map_start; /* whole map beyond EOF */
-    }
-    cut = (uint64_t)map_start + (((shrink_size - map_file_offset) +
-                                  0xFFFULL) & ~0xFFFULL);
-    if (cut > map_end) {
-        cut = map_end;
-    }
-    return (uint32_t)cut;
+    if (!ctx || ctx->vm_regime != I686_VM_REGIME_A2 ||
+        !S_ISREG(st->st_mode) || st->st_size < 0) return;
+    i686_vm32_subpage_lock();
+    i686_vm_file_set_extent(m->gva, m->len, m->file_offset, (uint64_t)st->st_size);
+    (void)i686_vm32_widen_prot(ctx, m->gva, (uint64_t)m->gva + m->len);
+    i686_vm32_subpage_unlock();
 }
 
 /* Invalidate one 4 KiB page's translations when it carried EXEC. */
@@ -768,6 +759,7 @@ size_t i686_vm_file_note_pwrite(i686_ctx_t *ctx, int fd,
                 s_maps[i].kind != 2u)) { /* file image only */
             continue;
         }
+        if (have_st) update_extent(ctx, &s_maps[i], &st);
         rfd = (s_maps[i].owned_fd >= 0) ? s_maps[i].owned_fd : fd;
         m_start = s_maps[i].file_offset;
         m_end = m_start + (uint64_t)s_maps[i].len;
@@ -870,8 +862,9 @@ size_t i686_vm_file_note_ftruncate(i686_ctx_t *ctx, int fd,
     for (uint32_t i = 0; i < I686_FILE_MAX_MAPS; ++i) {
         file_map_t *m = &s_maps[i];
         if (!m->used || !map_matches_fd(m, fd, have_st, &st) ||
-            (m->kind != I686_BACKING_PRIVATE_FILE && m->kind != I686_BACKING_SHARED_FILE) ||
-            new_size >= m->file_offset + m->len) continue;
+            (m->kind != I686_BACKING_PRIVATE_FILE && m->kind != I686_BACKING_SHARED_FILE)) continue;
+        if (have_st) update_extent(ctx, m, &st);
+        if (new_size >= m->file_offset + m->len) continue;
         /* A split can leave a staged edge on a much larger native VMA.
          * Never zero the native part through its old shared binding. */
         if (m->staged) {

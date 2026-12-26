@@ -8,8 +8,11 @@
 #define _GNU_SOURCE
 #include "os/host_errno.h"
 #include "rt32_vm_internal.h"
+#include "vm/vm_shared.h"
+#include <sys/stat.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,7 +29,8 @@ int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
 {
     uint64_t hi = cover_lo + cover_len;
     uint64_t a = va;
-    while (a < end && !(i686_vm_file_flags((uint32_t)a) & I686_PAGE_HOST_SHARED_FILE))
+    while (a < end && !(i686_vm_file_flags((uint32_t)a) &
+                        (I686_PAGE_HOST_SHARED | I686_PAGE_EOF)))
         a += I686_PAGE_SIZE;
     if (a == end) return 0;
 
@@ -36,7 +40,7 @@ int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
     size_t off = 0;
     for (a = cover_lo; a < hi;) {
         if (a == va) { a = end; continue; }
-        if (i686_vm_file_flags((uint32_t)a) & 0x80u)
+        if ((i686_vm_file_flags((uint32_t)a) & (0x80u | I686_PAGE_EOF)) == 0x80u)
             memcpy(buf + off, (uint8_t *)cover + (a - cover_lo), I686_PAGE_SIZE);
         off += I686_PAGE_SIZE;
         a += I686_PAGE_SIZE;
@@ -51,7 +55,7 @@ int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
     if (hi > end) memcpy((uint8_t *)cover + (end - cover_lo),
                          buf + (va - cover_lo), (size_t)(hi - end));
     free(buf);
-    i686_vm_file_flags_clear((uint32_t)cover_lo, cover_len, I686_PAGE_HOST_SHARED_FILE);
+    i686_vm_file_flags_clear((uint32_t)cover_lo, cover_len, I686_PAGE_HOST_SHARED);
     i686_vm_file_flags_add((uint32_t)cover_lo, cover_len, I686_PAGE_DETACHED);
     return 0;
 }
@@ -60,8 +64,19 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                                 uint32_t prot, uint32_t flags, int fd,
                                 uint32_t pgoffset)
 {
-    if (!ctx || len == 0U || (flags & 0x03U) == 0U || (flags & 0x03U) == 0x03U) {
+    /* Linux MAP_TYPE is a field, not independent SHARED/PRIVATE bits.
+     * MAP_SHARED_VALIDATE requires a file and rejects unknown extensions
+     * (including MAP_SYNC on backings without synchronous DAX support). */
+    uint32_t type = flags & 0x0fu;
+    if (!ctx || len == 0U || type == 0 || type > 3 ||
+        (type == 3 && (flags & RT32_MAP_ANONYMOUS))) {
         return (uint32_t)(-EINVAL);
+    }
+
+    if (type == 3) {
+        const uint32_t supported = 3u | RT32_MAP_FIXED | RT32_MAP_FIXED_NOREPLACE;
+        if (flags & ~supported) return (uint32_t)i686_host_error(EOPNOTSUPP);
+        flags = (flags & ~0x0fu) | 1u;
     }
 
     uint64_t aligned_len = rt32_page_align_up((uint64_t)len);
@@ -122,6 +137,11 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     if (!is_anon && fd < 0 && staged) {
         return (uint32_t)(-EBADF);
     }
+    if (staged && !is_anon && is_shared && (prot & PROT_WRITE)) {
+        int mode = fcntl(fd, F_GETFL);
+        if (mode < 0) return (uint32_t)i686_host_error(errno);
+        if ((mode & O_ACCMODE) != O_RDWR) return (uint32_t)-EACCES;
+    }
     if (rt32_vm_can_record_locked(target_va, target_end) != 0) {
         return (uint32_t)(-ENOMEM);
     }
@@ -129,6 +149,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                                   want_track) != 0) {
         return (uint32_t)(-ENOMEM);
     }
+    bool subpage = ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u;
     if (staged) {
         int rc;
         i686_vm32_subpage_lock();
@@ -142,22 +163,28 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     } else {
         void *host_target = i686_guest_ptr(ctx, target_va);
         off_t host_off    = (off_t)file_off;
+        if (subpage) i686_vm32_subpage_lock();
         void *res = mmap(host_target, (size_t)aligned_len, host_prot,
                          host_flags | MAP_FIXED, is_anon ? -1 : fd,
                          is_anon ? 0 : host_off);
         if (res == MAP_FAILED) {
-            return (uint32_t)(i686_host_error(errno));
+            int rc = i686_host_error(errno);
+            if (subpage) i686_vm32_subpage_unlock();
+            return (uint32_t)rc;
         }
+        if (subpage) i686_shared_commit(NULL, target_va, target_end);
     }
 
     i686_vm_file_flags_clear(target_va, aligned_len,
-                             I686_PAGE_HOST_SHARED_FILE | I686_PAGE_DETACHED);
-    if (!staged && is_shared && !is_anon)
-        i686_vm_file_flags_add(target_va, aligned_len, I686_PAGE_HOST_SHARED_FILE);
+                             I686_PAGE_HOST_SHARED | I686_PAGE_DETACHED | I686_PAGE_EOF);
+    if (!staged && is_shared)
+        i686_vm_file_flags_add(target_va, aligned_len, is_anon ?
+                               I686_PAGE_HOST_SHARED_ANON : I686_PAGE_HOST_SHARED_FILE);
 
     if (rt32_vm_record_region_locked(target_va, target_end,
                                      prot & 0x7U, flags, "[mmap]") != 0) {
         if (!staged) {
+            if (subpage) i686_vm32_subpage_unlock();
             (void)rt32_vm_reserve_prot_none(ctx, target_va,
                                             (uint32_t)aligned_len);
         } else {
@@ -170,6 +197,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
         (void)rt32_vm_unmap_regions_locked(target_va, target_end);
         rt32_vm_file_sync_prot_locked(target_va, target_end);
         if (!staged) {
+            if (subpage) i686_vm32_subpage_unlock();
             (void)rt32_vm_reserve_prot_none(ctx, target_va,
                                             (uint32_t)aligned_len);
         } else {
@@ -187,6 +215,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
             (void)rt32_vm_unmap_regions_locked(target_va, target_end);
             rt32_vm_file_sync_prot_locked(target_va, target_end);
             if (!staged) {
+                if (subpage) i686_vm32_subpage_unlock();
                 (void)rt32_vm_reserve_prot_none(ctx, target_va,
                                                 (uint32_t)aligned_len);
             } else {
@@ -196,8 +225,14 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
             return (uint32_t)(-ENOMEM);
         }
     }
+    if (subpage && want_track) {
+        struct stat st;
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            i686_vm_file_set_extent(target_va, aligned_len, file_off, (uint64_t)st.st_size);
+        }
+    }
     rt32_vm_widen_protect_a2(ctx, target_va, target_end);
-    if (staged) {
+    if (subpage) {
         i686_vm32_subpage_unlock();
     }
     if (update_cursor) {
@@ -256,6 +291,18 @@ static int vm_mprotect_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     bool subpage = ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u;
     int rc = 0;
     if (subpage) {
+        if (prot & PROT_WRITE) {
+            for (uint64_t a = addr; a < end64; a += I686_PAGE_SIZE) {
+                int fd;
+                uint8_t kind;
+                if (!(i686_vm_file_flags((uint32_t)a) & I686_PAGE_ALIAS) ||
+                    i686_vm_file_lookup_map((uint32_t)a, &fd, NULL, &kind, NULL) ||
+                    kind != I686_BACKING_SHARED_FILE) continue;
+                int mode = fcntl(fd, F_GETFL);
+                if (mode < 0) return i686_host_error(errno);
+                if ((mode & O_ACCMODE) != O_RDWR) return -EACCES;
+            }
+        }
         i686_vm32_subpage_lock();
         rc = i686_vm32_cover(ctx, addr, end64, (int)prot);
     } else if (mprotect(i686_guest_ptr(ctx, addr), (size_t)aligned_len,
@@ -343,8 +390,16 @@ static int vm_munmap_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len)
     if (rt32_vm_unmap_regions_locked(start, end) != 0) {
         return -ENOMEM;
     }
+    bool subpage = ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u;
+    if (subpage) {
+        i686_vm32_subpage_lock();
+        i686_shared_commit(NULL, start, end);
+    } else {
+        i686_vm_file_flags_clear(start, aligned_len, I686_PAGE_HOST_SHARED);
+    }
     rt32_vm_file_sync_prot_locked(start, end);
     (void)i686_vm32_widen_prot(ctx, start, end);
+    if (subpage) i686_vm32_subpage_unlock();
     if (g_vm_mmap_cursor == end && start >= RT32_MMAP_BASE_32) {
         g_vm_mmap_cursor = start;
     }

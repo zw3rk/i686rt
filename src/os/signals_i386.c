@@ -40,6 +40,9 @@ static long sig_host_gettid(void)
 #include "os/threads.h"
 #include "os/wake_signal.h"
 #include "os/vdso.h"
+#include "vm/vm32.h"
+#include "vm/vm_file.h"
+#include <sys/stat.h>
 
 /* The host bridge below uses sa_sigaction + SA_SIGINFO throughout
  * (matching interp.c and backend_linux.c): portable across Darwin,
@@ -238,9 +241,14 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
             info[2] = (uint32_t)-6; /* Linux SI_TKILL */
             info[3] = (uint32_t)sender;
             info[4] = (uint32_t)(sender >> 32);
-        } else if (sig == 11 || sig == 8) {
+        } else if (sig == 11 || sig == 7) {
+            /* The arena itself is reserved even over guest holes, so
+             * host si_code cannot distinguish MAPERR from ACCERR. */
+            info[2] = (sig == 7 || (i686_vm_file_flags(sc.cr2) & 0x80u)) ?
+                      2u : 1u; /* BUS_ADRERR / SEGV_ACCERR or SEGV_MAPERR */
+            info[3] = sc.cr2;
+        } else if (sig == 8) {
             info[2] = 1;
-            if (sig == 11) info[3] = sc.cr2;
         }
         memcpy(rt.siginfo, info, sizeof info);
         if (i686_copy_to_guest(ctx, frame_va, &rt, sizeof(rt)) != 0) return -1;
@@ -528,10 +536,36 @@ int i686_sigtrace_on(void)
     return s_on;
 }
 
+/* Darwin reports protection failures as SIGBUS too. Classify the
+ * guest mapping, including EOF on a file truncated by another process.
+ * The i386 signal numbers are independent of host signal numbering. */
+static int guest_memory_signal(uint32_t va, int hsig)
+{
+    uint8_t flags = i686_vm_file_flags(va);
+    if ((flags & (I686_PAGE_EOF | 0x80u)) == (I686_PAGE_EOF | 0x80u))
+        return 7;
+    if (hsig != SIGBUS) return 11;
+#ifdef __APPLE__
+    extern void rt32_vm_lock_acquire(void);
+    extern void rt32_vm_lock_release(void);
+    int fd;
+    uint64_t off;
+    struct stat st;
+    rt32_vm_lock_acquire();
+    bool eof = !i686_vm_file_lookup_map(i686_page_down(va), &fd, &off, NULL, NULL) &&
+               !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+               off >= (uint64_t)st.st_size;
+    rt32_vm_lock_release();
+    return eof ? 7 : 11;
+#else
+    return 7;
+#endif
+}
+
 /* Sync-fault delivery hook for the engine exit switch.
  * Classification (C3f): a fault that rode the host-fault checkpoint
  * carries its real host signal (i686_fault_sig) — SIGFPE -> 8,
- * SIGILL -> 4, SIGSEGV/SIGBUS -> 11 — which no longer depends on
+ * SIGILL -> 4, memory faults -> 7 or 11 — which no longer depends on
  * possibly-stale ctx->exit_arg (the DBT writes exit_arg = 0 on every
  * BRANCH exit, so a plain guest page fault used to arrive as an
  * unhandleable divide error at a stale EIP).  Faults synthesized
@@ -551,9 +585,8 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
             sig = 8;
         } else if (hsig == 4 /*SIGILL*/) {
             sig = 4;
-        } else if (hsig == 11 /*SIGSEGV*/ || hsig == SIGBUS /* 7 on Linux,
-                                                           10 on Darwin */) {
-            sig = 11;
+        } else if (hsig == SIGSEGV || hsig == SIGBUS) {
+            sig = guest_memory_signal(ctx->fault_addr, hsig);
         } else {
             sig = (ctx->exit_arg == 0U) ? 8 : 11; /* legacy convention */
         }
@@ -573,6 +606,7 @@ int i686_deliver_sync(i686_ctx_t *ctx, int reason)
             ga.handler == 0U || ga.handler == 1U) {
             return -1;
         }
+        if (sig == 7) ctx->exit_arg = 14;
         if (sig == 11) {
             /* INTO, BOUND and segment faults (#GP 13 / #NP 11 / #SS 12)
              * carry their trapno in exit_arg and the error code in

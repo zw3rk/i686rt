@@ -44,6 +44,10 @@ typedef enum {
 /* Physical host binding survives logical A2 munmap until the cover is replaced. */
 #define I686_PAGE_HOST_SHARED_FILE 0x04u
 #define I686_PAGE_DETACHED 0x08u
+#define I686_PAGE_HOST_SHARED_ANON 0x10u
+#define I686_PAGE_HOST_SHARED (I686_PAGE_HOST_SHARED_FILE | I686_PAGE_HOST_SHARED_ANON)
+#define I686_PAGE_ALIAS 0x20u
+#define I686_PAGE_EOF 0x40u
 
 /* 32-byte Soft-TLB entry ABI descriptor (UNIFICATION-PLAN 4.3.1). */
 typedef struct {
@@ -102,6 +106,13 @@ int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end);
  * proposed = -1 reuses the current mirror throughout. */
 int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint64_t end, int proposed);
 int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end);
+
+/* Stable shared futex identity. Caller holds the subpage lock while
+ * resolving mixed-page aliases. Private mappings return NULL. */
+void *i686_vm32_shared_word(i686_ctx_t *ctx, uint32_t va);
+/* VM lock held. Includes unaligned staged mappings. */
+int i686_vm32_shared_file(uint32_t va, uint64_t *device, uint64_t *inode,
+                          uint64_t *offset);
 
 struct timespec;
 long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,

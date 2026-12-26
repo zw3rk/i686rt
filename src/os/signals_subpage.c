@@ -32,7 +32,8 @@ static int host_cover_satisfies(uint32_t start, uint32_t end, uint8_t need)
 {
     uint32_t gva;
     for (gva = start; gva < end; gva += 0x1000u) {
-        if ((i686_vm_file_prot(gva) & need) != need) {
+        if ((i686_vm_file_flags(gva) & I686_PAGE_ALIAS) ||
+            (i686_vm_file_prot(gva) & need) != need) {
             return 0;
         }
 #ifndef I686RT_NO_DBT
@@ -624,7 +625,6 @@ int i686_spurious_allow(i686_ctx_t *ctx, uint32_t ga)
     return matched;
 }
 
-/* Open the host covers of every validated span in acc. */
 static int open_acc_covers(i686_ctx_t *ctx, const subpage_access_t *acc,
                            uint32_t hps)
 {

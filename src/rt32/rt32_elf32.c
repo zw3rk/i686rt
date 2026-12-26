@@ -456,10 +456,12 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
 
         rt32_elf_info_t interp_info;
         uint32_t interp_base = (ctx->brk_base > 0x3F000000U) ? ctx->brk_base : 0x3F000000U;
+        errno = 0;
         int irc = load_elf32_image(ctx, ifd, interp_base, out_info->interp_path, &interp_info);
+        int err = errno;
         close(ifd);
         if (irc != 0 || interp_info.interp_path[0]) {
-            return -ENOEXEC;
+            return irc && err == ENOMEM ? -ENOMEM : -80; /* i386 ELIBBAD */
         }
         out_info->interp_base = interp_info.load_bias;
         ctx->interp_base      = interp_info.load_bias;

@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "os/host_errno.h"
 #include "rt32_vm_internal.h"
+#include "vm/vm_shared.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -107,13 +108,18 @@ int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
         free(tmp);
         return rc;
     }
-    rc = rt32_vm_a2_detach_shared_cover(target_va, end, cover, cover_len,
-                                        cover_lo);
+    struct i686_shared_alias *pending = NULL;
+    rc = i686_shared_prepare(&pending, ctx, target_va, end, is_shared,
+                             is_anon ? -1 : fd, file_off);
+    if (!rc)
+        rc = rt32_vm_a2_detach_shared_cover(target_va, end, cover, cover_len, cover_lo);
     if (rc != 0) {
+        i686_shared_cancel(pending);
         free(tmp);
         (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
         return rc;
     }
+    i686_shared_commit(pending, target_va, end);
     if (is_anon) {
         memset(i686_guest_ptr(ctx, target_va), 0, len);
         i686_vm_file_set_state(target_va, len, 0u);
@@ -727,6 +733,7 @@ int rt32_vm_reset_for_exec(i686_ctx_t *ctx)
     int rc = i686_vm_file_untrack_map(0U, RT32_WINDOW_SIZE);
     i686_vm_file_set_state(0, RT32_WINDOW_SIZE, I686_PAGE_ANON);
     i686_vm_file_set_prot(0, RT32_WINDOW_SIZE, 0);
+    i686_shared_commit(NULL, 0, RT32_WINDOW_SIZE);
     i686_vm_file_flags_clear(0, RT32_WINDOW_SIZE, UINT8_MAX);
     vm_bump_epoch();
     rt32_vm_sync_to_ctx(ctx);
