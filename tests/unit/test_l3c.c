@@ -22,28 +22,6 @@
  * way (HLT / continued-syscall finals), never for TRAP/UNDEF terminals
  * whose arg encodings intentionally differ (insn length vs opcode id).
  *
- * ESCALATION NOTE (frozen-file defect, coordinator): src/trampoline.S
- * loads guest ECX into w1 (zero-extending x1) BEFORE `blr x1`, so the
- * block pointer argument is destroyed — a32rt's original spills it
- * first (`mov x17, x1` before the ldp).  Until trampoline.S is fixed,
- * this driver relays the code pointer through guest ECX: the JIT
- * buffer is mmapped at a fixed address below 4 GiB, ECX is set to that
- * address around the call, and restored afterwards (blocks in these
- * tests never read or write ECX; the CMOVcc cases therefore target
- * EBX).  Delete the relay (search "x1 relay") once the trampoline is
- * patched.
- *
- * Compile (cross, inside nix shell pkgsCross.aarch64-multiplatform-musl;
- * -Isrc/rt32 because the frozen dbt/emit.h includes rt32_a64_emit.h by
- * bare name; link every interp/os/rt32 module like the main build):
- *   aarch64-unknown-linux-musl-gcc -std=c11 -D_POSIX_C_SOURCE=200809L \
- *     -Wall -Wextra -Werror=vla -pedantic -O2 -Isrc -Isrc/rt32 -Iinclude \
- *     -static -o _build/test_l3c tests/unit/test_l3c.c \
- *     src/dbt/translate.c src/dbt/emit_stubs.c src/dbt/emit_branch.c \
- *     src/dbt/emit_string.c src/trampoline.S src/x86/decode.c \
- *     src/interp modules, src/os modules, src/rt32 modules
- * Run: docker run --rm --platform linux/arm64 -v "$PWD/_build":/w \
- *     alpine:3.20 /w/test_l3c   -> last line "L3C OK"
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -63,6 +41,7 @@ extern size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip,
                                  uint8_t *code, size_t cap);
 extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                                    void *cur_entry, const void *epoch_ptr);
+#include "test_l3_jit.h"
 extern long i686_handle_syscall(i686_ctx_t *ctx);
 extern int i686_syscall_is_exit(long nr);
 
@@ -81,13 +60,8 @@ static int g_checks;
 /* ---- fake machine: guest window + JIT code buffer ----------------- */
 
 static uint8_t *g_win;    /* guest window base (guest va 0 .. 0x20000) */
-static uint8_t *g_jit;    /* RWX buffer for translated blocks          */
 static size_t g_jit_cap = 65536U;
 static volatile uint64_t g_epoch = 1U;
-
-/* Fixed low mapping so the code pointer fits in a W register (x1 relay
- * workaround for the frozen trampoline; see header note). */
-#define T_JIT_ADDR 0x40000000U
 
 #define T_STACK_TOP 0x18000U
 #define T_EF_PF_AF (~(I686_EF_PF | I686_EF_AF))
@@ -108,6 +82,8 @@ static void t_ctx_init(i686_ctx_t *ctx, uint32_t eip, uint32_t eflags)
     ctx->eip = eip;
     ctx->eflags = eflags;
     ctx->gpr[I686_REG_ESP] = T_STACK_TOP;
+    ctx->seg_sel[I686_SEG_CS] = 0x23;
+    ctx->seg_sel[I686_SEG_DS] = ctx->seg_sel[I686_SEG_ES] = ctx->seg_sel[I686_SEG_SS] = 0x2b;
     ctx->guest_base = (uint64_t)(uintptr_t)g_win;
     ctx->lazy_op = I686_FOP_NONE;
     /* Flat 32-bit model (R7-11): the real runtime establishes
@@ -127,28 +103,17 @@ static void t_dbt_run(i686_ctx_t *ctx)
         size_t len;
 
         i686_flags_materialize(ctx);
+        uint8_t *g_jit = test_jit_begin(g_jit_cap);
         len = i686_dbt_translate(ctx, ctx->eip, g_jit, g_jit_cap);
         if (len == 0U) {
+            rt_host_jit_free(g_jit, g_jit_cap);
             /* Whole first insn declined/undecodable and the stub exit
              * emitted nothing: mirror the terminal UNDEF. */
             ctx->exit_reason = I686_EXIT_UNDEF;
             ctx->exit_arg = 0U;
             return;
         }
-        __builtin___clear_cache((char *)g_jit, (char *)g_jit + len);
-        {
-            /* x1 relay (see header note): pass the block pointer via
-             * guest ECX because the trampoline clobbers x1 with w1
-             * before blr.  Restore ECX unless the block wrote it. */
-            uint32_t ecx = ctx->gpr[I686_REG_ECX];
-            ctx->gpr[I686_REG_ECX] = (uint32_t)(uintptr_t)g_jit;
-            (void)i686_jit_run_block(ctx, (const void *)g_jit, NULL,
-                                     (const void *)&g_epoch);
-            if (ctx->gpr[I686_REG_ECX] ==
-                (uint32_t)(uintptr_t)g_jit) {
-                ctx->gpr[I686_REG_ECX] = ecx;
-            }
-        }
+        test_jit_run(ctx, g_jit, g_jit_cap, (const void *)&g_epoch);
         if (ctx->exit_reason == I686_EXIT_BRANCH) {
             ctx->eip = ctx->exit_dest; /* resume at the branch target */
             continue;
@@ -198,10 +163,13 @@ typedef struct {
 static void t_run_case(const t_case_t *c)
 {
     i686_ctx_t a, b;
-    uint8_t snap[0x100];
+    uint8_t snap[0x100], stack[16];
+    uint8_t *stack_base = g_win + T_STACK_TOP - 8U;
     unsigned i;
 
     /* DBT run. */
+    memset(stack_base, 0x5a, sizeof stack);
+    memset(g_win + c->slot, 0xcc, sizeof snap);
     t_ctx_init(&a, c->slot, c->eflags);
     memcpy(a.gpr, c->gpr, sizeof(a.gpr));
     a.gpr[I686_REG_ESP] = T_STACK_TOP;
@@ -212,7 +180,8 @@ static void t_run_case(const t_case_t *c)
     t_dbt_run(&a);
     /* Guest-memory parity probe: the case's 256-byte slot after the
      * DBT run must equal its state after the oracle run (covers the
-     * MOVS/STOS stores and the CALL return-address push data). */
+     * MOVS/STOS stores). CALL/RET touch a separate stack window. */
+    memcpy(stack, stack_base, sizeof stack);
     memcpy(snap, g_win + c->slot, sizeof(snap));
 
     /* Observe architectural flags on both sides: the oracle path
@@ -223,6 +192,8 @@ static void t_run_case(const t_case_t *c)
     i686_flags_materialize(&a);
 
     /* Interpreter oracle on an identical clone. */
+    memset(stack_base, 0x5a, sizeof stack);
+    memset(g_win + c->slot, 0xcc, sizeof snap);
     t_ctx_init(&b, c->slot, c->eflags);
     memcpy(b.gpr, c->gpr, sizeof(b.gpr));
     b.gpr[I686_REG_ESP] = T_STACK_TOP;
@@ -254,6 +225,14 @@ static void t_run_case(const t_case_t *c)
     }
     CHECK((a.eflags & c->ef_mask) == (b.eflags & c->ef_mask));
     CHECK(memcmp(snap, g_win + c->slot, sizeof(snap)) == 0);
+    CHECK(memcmp(stack, stack_base, sizeof stack) == 0);
+    if (!strncmp(c->name, "movsw_", 6)) {
+        uint32_t delta = (c->eflags & I686_EF_DF) ? (uint32_t)-2 : 2;
+        CHECK(a.gpr[I686_REG_ESI] == c->slot + 0x40U + delta);
+        CHECK(a.gpr[I686_REG_EDI] == c->slot + 0x60U + delta);
+        CHECK(snap[0x60] == 0x11 && snap[0x61] == 0xcd &&
+              snap[0x62] == 0xcc && snap[0x63] == 0xcc);
+    }
     /* FAULT exit_arg conventions differ by API by design and predate
      * this suite: the DBT leg's interp_step preserves the handler's
      * trap number (13 for HLT/#GP), while interp_run stamps the
@@ -351,16 +330,14 @@ int main(void)
     static const uint8_t b_nop_wait[] = {0x90, 0x9B, 0xF4};
     static const uint8_t b_bad[] = {0x0F, 0x0E, 0xF4};
     static const uint8_t b_movsb[] = {0xA4, 0xF4};
-    static const uint8_t b_movsw[] = {0xA5, 0xF4};
+    static const uint8_t b_movsw[] = {0x66, 0xA5, 0xF4};
     static const uint8_t b_stosb[] = {0xAA, 0xF4};
     static const uint8_t b_stosw[] = {0xAB, 0xF4};
     static const uint8_t b_lodsb[] = {0xAC, 0xF4};
     static const uint8_t b_cmps_jz[] = {0xA6, 0x74, 0x01, 0xF4, 0xCC};
     static const uint8_t b_scas_jnz[] = {0xAE, 0x75, 0x01, 0xF4, 0xCC};
     /* R14-1: cmp eax,1 / setp bl / add edx,edx — the SETcc parity bit
-     * must come from the post-cmp descriptor, not a stale one.  The
-     * trailing add avoids ECX, which the miniature engine uses as the
-     * x1-relay scratch register. */
+     * must come from the post-cmp descriptor, not a stale one. */
     static const uint8_t b_setp[] = {0x83, 0xF8, 0x01, 0x0F, 0x9A, 0xD3,
                                      0x01, 0xD2, 0xF4};
     static const uint8_t b_setnp[] = {0x83, 0xF8, 0x01, 0x0F, 0x9B, 0xD3,
@@ -402,11 +379,7 @@ int main(void)
 
     g_win = mmap(NULL, 0x20000U, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    g_jit = mmap((void *)(uintptr_t)T_JIT_ADDR, g_jit_cap,
-                 PROT_READ | PROT_WRITE | PROT_EXEC,
-                 MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_win == MAP_FAILED || g_jit == MAP_FAILED ||
-        (uintptr_t)g_jit != T_JIT_ADDR) {
+    if (g_win == MAP_FAILED) {
         fprintf(stderr, "L3C FAIL: mmap\n");
         return 1;
     }
@@ -599,8 +572,7 @@ int main(void)
         }
     }
 
-    /* CMOVcc 32-bit and 16-bit, both directions.  Destination is EBX
-     * (not ECX) because of the trampoline x1 relay — see header. */
+    /* CMOVcc 32-bit and 16-bit, both directions. */
     {
         static const uint8_t b_cmov32[] = {0x0F, 0x44, 0xD8, 0xF4};
         static const uint8_t b_cmov16[] = {0x66, 0x0F, 0x44, 0xD8, 0xF4};

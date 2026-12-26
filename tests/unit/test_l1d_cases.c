@@ -435,7 +435,7 @@ void test_int_trap(void)
     ctx.eip = 0x1000U;
     in.imm = 0x21U;
     CHECK(run(I686_OP_INT_Ib, &ctx, &in) == (int)I686_EXIT_UNDEF);
-    CHECK(ctx.exit_arg == 0x21U);
+    CHECK(ctx.gpr[I686_REG_ESP] == 0U); /* no interrupt frame pushed */
     CHECK(ctx.eip == 0x1000U);
 
     /* int3: trap 3, eip past the one-byte trap */
@@ -462,7 +462,9 @@ void test_int_trap(void)
     in.len = 1U;
     reset_ctx();
     ctx.eip = 0x1000U;
-    CHECK(run(I686_OP_IRET, &ctx, &in) == (int)I686_EXIT_UNDEF);
+    /* A null return CS in the zeroed stack frame raises #GP(0). */
+    CHECK(run(I686_OP_IRET, &ctx, &in) == (int)I686_EXIT_FAULT);
+    CHECK(ctx.exit_arg == 13U && !ctx.exit_dest && !ctx.gpr[I686_REG_ESP]);
     CHECK(ctx.eip == 0x1000U);
 
     in = mk_insn(I686_OP_UD2);
@@ -472,13 +474,13 @@ void test_int_trap(void)
     CHECK(run(I686_OP_UD2, &ctx, &in) == (int)I686_EXIT_UNDEF);
     CHECK(ctx.eip == 0x1000U);
 
-    /* HLT stops with eip advanced */
+    /* HLT at CPL3 faults at the opcode. */
     in = mk_insn(I686_OP_HLT);
     in.len = 1U;
     reset_ctx();
     ctx.eip = 0x1000U;
-    CHECK(run(I686_OP_HLT, &ctx, &in) == (int)I686_EXIT_HLT);
-    CHECK(ctx.eip == 0x1001U);
+    CHECK(run(I686_OP_HLT, &ctx, &in) == (int)I686_EXIT_FAULT);
+    CHECK(ctx.exit_arg == 13U && ctx.exit_dest == 0U && ctx.eip == 0x1000U);
 
     /* WAIT / NOP: plain continuation */
     in = mk_insn(I686_OP_WAIT);

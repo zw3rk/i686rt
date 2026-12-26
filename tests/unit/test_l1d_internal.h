@@ -28,7 +28,7 @@
 extern uint8_t window[0x10000U];
 extern i686_ctx_t ctx;
 extern int failures;
-extern i686_interp_fn test_handlers[TEST_MAX_OPS];
+extern i686_interp_fn *const test_handlers;
 
 void reset_ctx(void);
 uint32_t tload32(uint32_t va);

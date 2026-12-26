@@ -75,10 +75,10 @@ echo "difftest: runner=$runner guest=$1" >&2
 # Two engine runs of the same guest.  I686RT_* plumbing (WINDOW, SYSROOT,
 # CACHE, X87, ...) passes through from the environment to both runs.
 set +e
-I686RT_ENGINE=interp I686RT_TRACE=1 I686RT_DIFFPAD=x "$runner" -- "$@" \
+I686RT_ENGINE=interp I686RT_TRACE=1 I686RT_DIFFPAD=x timeout -k 5s 120s "$runner" -- "$@" \
     >"$tmp/stdout.interp" 2>"$tmp/trace.interp"
 rc_interp=$?
-I686RT_ENGINE=dbt I686RT_TRACE=1 I686RT_DIFFPAD=xxxx "$runner" -- "$@" \
+I686RT_ENGINE=dbt I686RT_TRACE=1 I686RT_DIFFPAD=xxxx timeout -k 5s 120s "$runner" -- "$@" \
     >"$tmp/stdout.dbt" 2>"$tmp/trace.dbt"
 rc_dbt=$?
 set -e
@@ -95,8 +95,8 @@ status=$?
 set -e
 
 if [ "$status" -eq 0 ]; then
-    if [ "$rc_interp" -ne "$rc_dbt" ]; then
-        echo "DIFFTEST: DIVERGENCE guest exit status: interp=$rc_interp dbt=$rc_dbt"
+    if [ "$rc_interp" -ne 0 ] || [ "$rc_dbt" -ne 0 ]; then
+        echo "DIFFTEST: FAILED guest exit status: interp=$rc_interp dbt=$rc_dbt"
         echo "difftest: captures kept in $tmp" >&2
         exit 1
     fi

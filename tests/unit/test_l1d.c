@@ -6,22 +6,13 @@
  *
  * Drives the h_branch.c / h_bit.c handlers directly against hand-built
  * x86_insn_t values over a fake 64 KiB guest window (guest VA N maps to
- * window[N]).  Every symbol those translation units import from
- * coordinator-owned files is provided here:
- *   - i686_interp_register (interp.c) — captured into a local table;
- *   - x86_reg_read/write, x86_rm_read/write, x86_ea_compute (decode.c) —
- *     test-side implementations of the frozen signatures;
- *   - i686_flags_* (flags.c) — TEST-ONLY duplicate of the SPEC D6 flag
- *     equations (O = S^S', S = msb, Z = res==0, C per op kind,
- *     A = (a^b^res)&0x10, P = parity); production flags.c lands with the
- *     coordinator at S1.
+ * window[N]).  Inspect the production handler registry directly.
  *
  * Prints "L1D OK" and exits 0 when every check passes.
  */
 
+#include "interp/interp.c"
 #include "test_l1d_internal.h"
-
-
 
 /* ------------------------------------------------------------------ */
 /* Fake guest window + driver state                                    */
@@ -36,6 +27,9 @@ void reset_ctx(void)
 {
     (void)memset(&ctx, 0, sizeof ctx);
     (void)memset(window, 0, sizeof window);
+    ctx.seg_sel[I686_SEG_CS] = 0x23;
+    ctx.seg_sel[I686_SEG_DS] = ctx.seg_sel[I686_SEG_ES] = ctx.seg_sel[I686_SEG_SS] = 0x2b;
+    ctx.cs_d = ctx.ss_b = 1;
     ctx.guest_base = (uint64_t)(uintptr_t)&window[0];
     ctx.lazy_op = I686_FOP_NONE;
 }
@@ -61,19 +55,12 @@ void tstore32(uint32_t va, uint32_t v)
 }
 
 /* ------------------------------------------------------------------ */
-/* Test-side i686_interp_register (stand-in for src/interp/interp.c)   */
-/* ------------------------------------------------------------------ */
-
-i686_interp_fn test_handlers[TEST_MAX_OPS];
-
-void i686_interp_register(uint16_t op, i686_interp_fn fn)
-{
-    test_handlers[op] = fn;
-}
+i686_interp_fn *const test_handlers = s_registry;
 
 int run(uint16_t op, i686_ctx_t *c, const x86_insn_t *in)
 {
     CHECK(op < TEST_MAX_OPS);
+    if (op >= TEST_MAX_OPS) return -1;
     CHECK(test_handlers[op] != NULL);
     if (test_handlers[op] == NULL) {
         return -1;
@@ -82,7 +69,7 @@ int run(uint16_t op, i686_ctx_t *c, const x86_insn_t *in)
 }
 
 /* ------------------------------------------------------------------ */
-/* TEST-ONLY duplicate of src/interp/flags.c (SPEC D6 equations).      */
+/* Independent expected flag values. */
 /* ------------------------------------------------------------------ */
 
 unsigned test_parity(uint8_t v)
@@ -94,11 +81,6 @@ unsigned test_parity(uint8_t v)
         ones += (v >> i) & 1U;
     }
     return (ones % 2U == 0U) ? 1U : 0U; /* PF set = even parity */
-}
-
-uint8_t i686_flags_parity(uint8_t v)
-{
-    return (uint8_t)test_parity(v);
 }
 
 void test_set_arith(i686_ctx_t *c, unsigned cf, unsigned pf, unsigned af,
@@ -128,180 +110,6 @@ void test_set_arith(i686_ctx_t *c, unsigned cf, unsigned pf, unsigned af,
     c->lazy_op = I686_FOP_NONE;
 }
 
-void i686_flags_materialize(i686_ctx_t *c)
-{
-    uint32_t op = c->lazy_op;
-    uint32_t res = c->lazy_res;
-    uint32_t a = c->lazy_src1;
-    uint32_t b = c->lazy_src2;
-    unsigned cf = 0U, pf = 0U, af = 0U, zf = 0U, sf = 0U, of = 0U;
-
-    if (op == I686_FOP_NONE) {
-        return; /* eflags already authoritative */
-    }
-
-    pf = test_parity((uint8_t)res);
-    zf = (res == 0U) ? 1U : 0U;
-    sf = (res >> 31U) & 1U;
-
-    switch (op) {
-    case I686_FOP_ADD:
-    case I686_FOP_ADC: {
-        uint64_t s = (uint64_t)a + b +
-                     ((op == I686_FOP_ADC) ? (uint64_t)(c->lazy_cf_in & 1U) : 0ULL);
-
-        cf = (s >> 32U) != 0ULL ? 1U : 0U;
-        of = (((a ^ res) & (b ^ res)) & 0x80000000U) != 0U ? 1U : 0U;
-        af = (((a ^ b) ^ res) & 0x10U) != 0U ? 1U : 0U;
-        break;
-    }
-    case I686_FOP_SUB:
-    case I686_FOP_SBB: {
-        uint64_t d = (uint64_t)a - b -
-                     ((op == I686_FOP_SBB) ? (uint64_t)(c->lazy_cf_in & 1U) : 0ULL);
-
-        cf = (d >> 63U) != 0ULL ? 1U : 0U; /* borrow out of bit 32 */
-        of = (((a ^ b) & (a ^ res)) & 0x80000000U) != 0U ? 1U : 0U;
-        af = (((a ^ b) ^ res) & 0x10U) != 0U ? 1U : 0U;
-        break;
-    }
-    case I686_FOP_LOGIC:
-        cf = 0U;
-        of = 0U;
-        af = 0U; /* undefined for logic; deterministic here */
-        break;
-    case I686_FOP_INC: /* ADD a,1; CF preserved */
-        cf = (c->eflags & I686_EF_CF) != 0U ? 1U : 0U;
-        of = (((a ^ res) & (1U ^ res)) & 0x80000000U) != 0U ? 1U : 0U;
-        af = (((a ^ 1U) ^ res) & 0x10U) != 0U ? 1U : 0U;
-        break;
-    case I686_FOP_DEC: /* SUB a,1; CF preserved */
-        cf = (c->eflags & I686_EF_CF) != 0U ? 1U : 0U;
-        of = (((a ^ 1U) & (a ^ res)) & 0x80000000U) != 0U ? 1U : 0U;
-        af = (((a ^ 1U) ^ res) & 0x10U) != 0U ? 1U : 0U;
-        break;
-    case I686_FOP_NEG: /* res = 0 - a */
-        cf = (a != 0U) ? 1U : 0U;
-        of = (a == 0x80000000U) ? 1U : 0U;
-        af = ((a & 0xFU) != 0U) ? 1U : 0U;
-        break;
-    default:
-        break;
-    }
-
-    test_set_arith(c, cf, pf, af, zf, sf, of);
-}
-
-uint32_t i686_flags_read(i686_ctx_t *c)
-{
-    i686_flags_materialize(c);
-    return c->eflags;
-}
-
-uint8_t i686_flags_cc(i686_ctx_t *c, uint8_t cond)
-{
-    uint32_t fl = i686_flags_read(c);
-    bool sf = (fl & I686_EF_SF) != 0U;
-    bool of = (fl & I686_EF_OF) != 0U;
-    bool zf = (fl & I686_EF_ZF) != 0U;
-    bool cf = (fl & I686_EF_CF) != 0U;
-    bool pf = (fl & I686_EF_PF) != 0U;
-
-    switch (cond & 0xFU) {
-    case 0U:  return (uint8_t)of;             /* O       */
-    case 1U:  return (uint8_t)!of;            /* NO      */
-    case 2U:  return (uint8_t)cf;             /* B       */
-    case 3U:  return (uint8_t)!cf;            /* AE      */
-    case 4U:  return (uint8_t)zf;             /* E       */
-    case 5U:  return (uint8_t)!zf;            /* NE      */
-    case 6U:  return (uint8_t)(cf || zf);     /* BE      */
-    case 7U:  return (uint8_t)(!cf && !zf);   /* A       */
-    case 8U:  return (uint8_t)sf;             /* S       */
-    case 9U:  return (uint8_t)!sf;            /* NS      */
-    case 10U: return (uint8_t)pf;             /* P       */
-    case 11U: return (uint8_t)!pf;            /* PO      */
-    case 12U: return (uint8_t)(sf != of);     /* L       */
-    case 13U: return (uint8_t)(sf == of);     /* GE      */
-    case 14U: return (uint8_t)(zf || (sf != of)); /* LE  */
-    default:  return (uint8_t)(!zf && (sf == of)); /* G  */
-    }
-}
-
-void i686_flags_logiczx(i686_ctx_t *c, uint32_t res, unsigned width)
-{
-    uint32_t mask = (width == 32U) ? 0xFFFFFFFFU
-                   : (width == 16U) ? 0xFFFFU
-                                    : 0xFFU;
-    uint32_t v = res & mask;
-    uint32_t fl;
-
-    i686_flags_materialize(c); /* fold any pending lazy state first */
-    fl = c->eflags & ~(I686_EF_CF | I686_EF_OF | I686_EF_ZF | I686_EF_SF |
-                       I686_EF_PF);
-    if (v == 0U) {
-        fl |= I686_EF_ZF;
-    }
-    if ((v & (1U << (width - 1U))) != 0U) {
-        fl |= I686_EF_SF;
-    }
-    if (test_parity((uint8_t)v) != 0U) {
-        fl |= I686_EF_PF;
-    }
-    c->eflags = fl;
-    c->lazy_op = I686_FOP_NONE;
-}
-
-/* ------------------------------------------------------------------ */
-/* Test-side operand accessors                                        */
-/* ------------------------------------------------------------------ */
-
-uint32_t x86_reg_read(const i686_ctx_t *c, uint8_t reg, unsigned width)
-{
-    uint32_t full = c->gpr[reg & 7U];
-
-    if (width == 8U) {
-        return (reg < 4U) ? (full & 0xFFU) : ((full >> 8U) & 0xFFU);
-    }
-    if (width == 16U) {
-        return full & 0xFFFFU;
-    }
-    return full;
-}
-
-void x86_reg_write(i686_ctx_t *c, uint8_t reg, unsigned width, uint32_t val)
-{
-    if (width == 8U) {
-        uint8_t b = (uint8_t)val;
-
-        if (reg < 4U) {
-            c->gpr[reg] = (c->gpr[reg] & ~0xFFU) | b;
-        } else {
-            c->gpr[reg - 4U] = (c->gpr[reg - 4U] & ~0xFF00U) | ((uint32_t)b << 8U);
-        }
-    } else if (width == 16U) {
-        c->gpr[reg] = (c->gpr[reg] & 0xFFFF0000U) | (val & 0xFFFFU);
-    } else {
-        c->gpr[reg] = val;
-    }
-}
-
-uint32_t x86_ea_compute(i686_ctx_t *c, const x86_insn_t *insn)
-{
-    uint32_t ea;
-
-    if (insn->ea_has == 0U) {
-        return 0U;
-    }
-    ea = insn->ea_disp;
-    if (insn->ea_base != 0xFFU) {
-        ea += c->gpr[insn->ea_base];
-    }
-    if (insn->ea_index != 0xFFU) {
-        ea += c->gpr[insn->ea_index] << insn->ea_scale;
-    }
-    return ea;
-}
-
 uint32_t test_rm_load(const i686_ctx_t *c, uint32_t va, unsigned width)
 {
     const uint8_t *p = (const uint8_t *)i686_guest_ptr(c, va);
@@ -314,31 +122,6 @@ uint32_t test_rm_load(const i686_ctx_t *c, uint32_t va, unsigned width)
     return v;
 }
 
-uint32_t x86_rm_read(i686_ctx_t *c, const x86_insn_t *insn, unsigned width)
-{
-    if (insn->modrm_mod == 3U) {
-        return x86_reg_read(c, insn->modrm_rm, width);
-    }
-    return test_rm_load(c, x86_ea_compute(c, insn), width);
-}
-
-void x86_rm_write(i686_ctx_t *c, const x86_insn_t *insn, unsigned width, uint32_t val)
-{
-    if (insn->modrm_mod == 3U) {
-        x86_reg_write(c, insn->modrm_rm, width, val);
-        return;
-    }
-    {
-        uint8_t *p = (uint8_t *)i686_guest_ptr(c, x86_ea_compute(c, insn));
-        unsigned i;
-
-        for (i = 0U; i < width / 8U; i++) {
-            p[i] = (uint8_t)(val >> (8U * i));
-        }
-    }
-}
-
-/* ------------------------------------------------------------------ */
 /* Hand-built instruction helpers                                     */
 /* ------------------------------------------------------------------ */
 
@@ -595,15 +378,15 @@ static void test_loop_jcxz(void)
     CHECK(run(I686_OP_LOOPNZ_Jb, &ctx, &in) == I686_INTERP_CONTINUE);
     CHECK(ctx.eip == next);
 
-    /* 16-bit operand size counts CX, not ECX */
+    /* 16-bit address size counts CX, not ECX */
     reset_ctx();
     ctx.eip = 0x1000U;
     ctx.gpr[I686_REG_ECX] = 0x00010001U;
     in = mk_insn(I686_OP_LOOP_Jb);
-    in.len = 3U; /* 66 E2 cb */
+    in.len = 3U; /* 67 E2 cb */
     in.imm = 0xF8U;
     in.imm_size = 1U;
-    in.pfx_opsize = 1U;
+    in.pfx_addrsize = 1U;
     CHECK(run(I686_OP_LOOP_Jb, &ctx, &in) == I686_INTERP_CONTINUE);
     CHECK((ctx.gpr[I686_REG_ECX] & 0xFFFFU) == 0U); /* CX hit zero */
     CHECK(ctx.eip == 0x1000U + 3U);
@@ -625,8 +408,8 @@ static void test_loop_jcxz(void)
     CHECK(run(I686_OP_JCXZ_Jb, &ctx, &in) == I686_INTERP_CONTINUE);
     CHECK(ctx.eip == 0x1002U);
 
-    in.len = 3U; /* 66 E3 cb */
-    in.pfx_opsize = 1U;
+    in.len = 3U; /* 67 E3 cb */
+    in.pfx_addrsize = 1U;
     reset_ctx();
     ctx.eip = 0x1000U;
     ctx.gpr[I686_REG_ECX] = 0x00010000U; /* CX == 0 while ECX != 0 */
@@ -709,9 +492,9 @@ static void test_setcc_cmovcc(void)
 
 int main(void)
 {
-    (void)memset(test_handlers, 0, sizeof test_handlers);
+    _Static_assert(TEST_MAX_OPS == I686_REGISTRY_MAX, "registry size");
     reset_ctx();
-    i686_interp_branch_init(); /* registers h_branch.c + h_bit.c ops */
+    i686_interp_init_all();
 
     test_registration();
     test_jmp();

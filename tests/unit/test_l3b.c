@@ -8,38 +8,17 @@
  * DBT result against the interpreter oracle on a cloned context, per
  * tests/unit/dbt_driver.c and docs/lanes/phase-3.md card L3b.  Each
  * case is placed at the TAIL of the code page so translate.c ends the
- * block right after it (page-end BRANCH exit); the following poison
- * page (0xD8, undecodable) stops the interpreter oracle at the same
- * EIP.  Covers MOV reg/mem all widths (incl. AH..BH and 16-bit
+ * block right after it (page-end BRANCH exit); the interpreter steps once
+ * and must arrive at the same EIP.  Covers MOV reg/mem all widths (incl. AH..BH and 16-bit
  * preservation), MOV immediates, MOVZX/MOVSX, XCHG, PUSH/POP (incl.
  * ESP corner cases and the imm8 sign-extension), BSWAP, LEA, plus the
  * v1 declines (PUSHA/POPA/ENTER/LEAVE, XCHG mem) via the D2 UNDEF exit.
  *
- * Build (cross, inside nix shell
- *   nixpkgs#pkgsCross.aarch64-multiplatform-musl.stdenv.cc,
- *   CC=aarch64-unknown-linux-musl-gcc):
- *   $CC -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror=vla \
- *       -pedantic -O2 -Iinclude -Isrc -Isrc/rt32 -o _build/test_l3b \
- *       tests/unit/test_l3b.c tests/unit/ea_for_test.c \
- *       src/dbt/emit_mov.c src/dbt/emit_stubs.c src/dbt/translate.c \
- *       src/x86/decode.c src/interp src/rt32 src/os (all .c files) \
- *       src/trampoline.S -Wl,--allow-multiple-definition -static
- * (ea_for_test.c comes BEFORE emit_stubs.c so its frozen-contract
- * i686_emit_ea/i686_emit_exit override the do-nothing stubs.)
- *
- * Run in the arm64 docker VM:
- *   docker run --rm --platform linux/arm64 -v "$PWD":/w alpine:3.20 \
- *       /w/_build/test_l3b        # final line: L3B OK
+ * Build and run on arm64 Darwin or Linux with make test-l3b.
  */
 
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1 /* MAP_ANONYMOUS on musl/glibc */
-
-#ifndef MAP_ANONYMOUS
-/* strict-POSIX Darwin hides MAP_ANON too; the value is only needed for
- * host-side syntax checks (the lane check runs on Linux/arm64). */
-#define MAP_ANONYMOUS 0x1000
-#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -57,6 +36,7 @@ extern size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip,
                                  uint8_t *code, size_t cap);
 extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                                    void *cur_entry, const void *epoch_ptr);
+#include "test_l3_jit.h"
 
 static int g_fail;
 static int g_checks;
@@ -87,11 +67,9 @@ static int g_checks;
 #define DATA_PAGE  0x1000U   /* MOV r/m data area                          */
 #define STACK_PAGE 0x2000U   /* PUSH/POP area (ESP 0x2800)                 */
 #define CODE_PAGE  0x11000U  /* cases placed at the page tail              */
-#define END_VA     0x12000U  /* first byte past the code page (poison)     */
-#define POISON_END 0x13000U
+#define END_VA     0x12000U  /* first byte past the code page     */
 #define CODE_CAP   4096U     /* JIT scratch buffer bytes                   */
 
-#define POISON_BYTE 0xD8U    /* x87: INVALID -> decode fails (D2)          */
 
 typedef struct {
     const char *name;
@@ -187,7 +165,6 @@ static const case_t k_cases[] = {
 
 static uint8_t *g_slab_a; /* DBT run      */
 static uint8_t *g_slab_b; /* interp oracle */
-static uint8_t *g_code;   /* RWX JIT scratch */
 
 static uint8_t *slab_map(void)
 {
@@ -206,12 +183,14 @@ static void slab_fill(uint8_t *base)
     for (uint32_t va = 0U; va < SLAB_SIZE; va++) {
         base[va] = (uint8_t)(va * 31U + 7U);
     }
-    memset(base + END_VA, POISON_BYTE, POISON_END - END_VA);
 }
 
 static void ctx_init(i686_ctx_t *ctx, uint8_t *slab)
 {
     memset(ctx, 0, sizeof(*ctx));
+    ctx->seg_sel[I686_SEG_CS] = 0x23;
+    ctx->seg_sel[I686_SEG_DS] = ctx->seg_sel[I686_SEG_ES] = ctx->seg_sel[I686_SEG_SS] = 0x2b;
+    ctx->cs_d = ctx->ss_b = 1;
     ctx->guest_base = (uint64_t)(uintptr_t)slab;
     ctx->eip = 0U;
     ctx->eflags = 0x00000246U;
@@ -223,8 +202,6 @@ static void ctx_init(i686_ctx_t *ctx, uint8_t *slab)
     ctx->gpr[I686_REG_EBP] = 0x00002900U;
     ctx->gpr[I686_REG_ESI] = 0x00000010U; /* EA index default            */
     ctx->gpr[I686_REG_EDI] = 0x00C0FFEEU;
-    ctx->seg_sel[I686_SEG_DS] = 0x0023U;
-    ctx->seg_sel[I686_SEG_SS] = 0x002BU;
 }
 
 static void apply_ovr(i686_ctx_t *ctx, const case_t *c)
@@ -263,13 +240,6 @@ int main(void)
     DBG("start");
     g_slab_a = slab_map();
     g_slab_b = slab_map();
-    g_code = (uint8_t *)mmap(NULL, CODE_CAP,
-                             PROT_READ | PROT_WRITE | PROT_EXEC,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_code == MAP_FAILED) {
-        perror("mmap code");
-        return 1;
-    }
     slab_fill(g_slab_a);
     slab_fill(g_slab_b);
 
@@ -295,6 +265,7 @@ int main(void)
         ctx_a.eip = eip;
 
         DBG("case %zu (%s) eip=%08x", i, c->name, eip);
+        uint8_t *g_code = test_jit_begin(CODE_CAP);
         emitted = i686_dbt_translate(&ctx_a, eip, g_code, CODE_CAP);
         DBG("translate -> %zu bytes", emitted);
 #ifdef TEST_DEBUG
@@ -305,12 +276,10 @@ int main(void)
 #endif
         CHECK(emitted > 0U);
         if (emitted == 0U) {
+            rt_host_jit_free(g_code, CODE_CAP);
             continue;
         }
-        __builtin___clear_cache((char *)g_code,
-                                (char *)g_code + emitted);
-        DBG("icache flushed; entering block");
-        (void)i686_jit_run_block(&ctx_a, g_code, NULL, NULL);
+        test_jit_run(&ctx_a, g_code, CODE_CAP, NULL);
         DBG("block returned reason=%u eip=%08x", ctx_a.exit_reason,
             ctx_a.eip);
 
@@ -334,12 +303,11 @@ int main(void)
             continue;
         }
 
-        /* Interpreter oracle on the clone: executes the insn, then stops
-         * undecodable at the poison page with EIP == END_VA. */
+        /* Require exactly one successful instruction on the clone. */
         ctx_init(&ctx_b, g_slab_b);
         apply_ovr(&ctx_b, c);
         ctx_b.eip = eip;
-        (void)i686_interp_run(&ctx_b);
+        CHECK(i686_interp_step(&ctx_b) == I686_INTERP_CONTINUE);
         DBG("oracle done eip=%08x", ctx_b.eip);
         CHECK(ctx_b.eip == END_VA);
 

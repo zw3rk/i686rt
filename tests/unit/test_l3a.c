@@ -15,8 +15,7 @@
  * pc), which also proves the case's instructions were actually emitted,
  * not silently declined.
  *
- * Compiles and runs on aarch64 Linux only (the DBT emits and executes
- * A64; run inside the arm64 docker VM per docs/lanes/phase-3.md).
+ * Runs on arm64 Darwin and Linux. TLS overrides require D2 fallback.
  * Expected final line: L3A OK.
  */
 
@@ -47,6 +46,7 @@ extern size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
                                  size_t cap);
 extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                                    void *cur_entry, const void *epoch_ptr);
+#include "test_l3_jit.h"
 
 #define WIN_FULL  0x100000000ULL /* [G, G+4GiB) window like the runtime  */
 #define WIN_SMALL 0x1000000UL    /* fallback when overcommit refuses     */
@@ -59,7 +59,6 @@ extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
 static uint8_t  *g_win;
 static uint64_t  g_win_size;
 static int       g_win_full; /* 4 GiB window mapped (wrap case possible) */
-static uint8_t  *g_code;     /* RWX code buffer for translated blocks    */
 static uint32_t  g_epoch;
 static int       g_pass;
 static int       g_fail;
@@ -101,11 +100,32 @@ static void prime(const case_t *c)
 static void ctx_setup(i686_ctx_t *c, const case_t *k)
 {
     memset(c, 0, sizeof(*c));
+    c->seg_sel[I686_SEG_CS] = 0x23;
+    c->seg_sel[I686_SEG_DS] = c->seg_sel[I686_SEG_ES] = c->seg_sel[I686_SEG_SS] = 0x2b;
+    c->cs_d = c->ss_b = 1;
     c->guest_base = (uint64_t)(uintptr_t)g_win;
     c->eip = k->eip;
     memcpy(c->gpr, k->gpr, sizeof(c->gpr));
     c->eflags = k->eflags | 0x2U; /* bit 1 reserved-reads-as-1 */
-    c->seg_base[I686_SEG_FS] = k->fs_base;
+    c->seg_sel[I686_SEG_FS] = 0x33;
+    c->gdt_tls_slots[0] = c->seg_base[I686_SEG_FS] = k->fs_base;
+}
+
+/* interp_run substitutes the opcode for the trap number. Step through
+ * the sentinel so the test can check the architectural #GP(0) too. */
+static int through_hlt(i686_ctx_t *ctx)
+{
+    for (unsigned i = 0; i < 32; ++i) {
+        int rc = i686_interp_step(ctx);
+        if (rc != I686_INTERP_CONTINUE) return rc;
+    }
+    return -1;
+}
+
+static int sentinel_fault(int rc, const i686_ctx_t *ctx, const case_t *k)
+{
+    return rc == I686_EXIT_FAULT && ctx->exit_arg == 13 && !ctx->exit_dest &&
+           ctx->eip == k->eip + k->clen;
 }
 
 /* Drive translate + run; on UNDEF finish with the interpreter (the same
@@ -117,12 +137,13 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
     unsigned iter;
 
     for (iter = 0U; iter < 32U; iter++) {
+        uint8_t *g_code = test_jit_begin(CODE_CAP);
         size_t len = i686_dbt_translate(c, c->eip, g_code, CODE_CAP);
         if (len == 0U) {
+            rt_host_jit_free(g_code, CODE_CAP);
             return -1;
         }
-        (void)i686_jit_run_block(c, (const void *)g_code, NULL,
-                                 (const void *)&g_epoch);
+        test_jit_run(c, g_code, CODE_CAP, &g_epoch);
         if (iter == 0U) {
             *first_reason = c->exit_reason;
             *first_arg = c->exit_arg;
@@ -134,7 +155,7 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
         }
         if (c->exit_reason == I686_EXIT_UNDEF) {
             c->eip = c->exit_dest;
-            return i686_interp_run(c);
+            return through_hlt(c);
         }
         return (int)c->exit_reason;
     }
@@ -153,7 +174,7 @@ static void run_case(const char *name, const case_t *k)
     prime(k);
     ctx_setup(&c, k);
     rc = dbt_engine(&c, &fr, &fa, &fd);
-    if (rc != I686_EXIT_HLT) {
+    if (!sentinel_fault(rc, &c, k)) {
         printf("FAIL %s: dbt engine rc=%d (first exit %u/%u ->%08x)\n", name,
                rc, fr, fa, fd);
         g_fail++;
@@ -161,7 +182,10 @@ static void run_case(const char *name, const case_t *k)
     }
     /* Every instruction before the sentinel must have been emitted: the
      * first block ends declining exactly the 1-byte HLT... */
-    if (k->eip == PAGE_EIP) {
+    if (k->fs_base) {
+        CHECK(fr == I686_EXIT_UNDEF && fa == 0U && fd == k->eip);
+        CHECK(c.gpr[I686_REG_EAX] == 0x55667788U + 0x111U);
+    } else if (k->eip == PAGE_EIP) {
         /* ...or, at the page boundary, with a BRANCH to the next page. */
         CHECK(fr == I686_EXIT_BRANCH && fd == 0x2000U && fa == 0U);
     } else {
@@ -171,8 +195,8 @@ static void run_case(const char *name, const case_t *k)
 
     prime(k);
     ctx_setup(&ref, k);
-    rc = i686_interp_run(&ref);
-    if (rc != I686_EXIT_HLT) {
+    rc = through_hlt(&ref);
+    if (!sentinel_fault(rc, &ref, k)) {
         printf("FAIL %s: reference rc=%d\n", name, rc);
         g_fail++;
         return;
@@ -206,9 +230,7 @@ int main(void)
         g_win_size = WIN_FULL;
         g_win_full = 1;
     }
-    g_code = mmap(NULL, CODE_CAP, PROT_READ | PROT_WRITE | PROT_EXEC,
-                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_win == MAP_FAILED || g_code == MAP_FAILED) {
+    if (g_win == MAP_FAILED) {
         printf("L3A FAILED: mmap window/code\n");
         return 1;
     }
