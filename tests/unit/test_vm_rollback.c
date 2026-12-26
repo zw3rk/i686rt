@@ -12,12 +12,17 @@
 
 enum { SOURCE = 0x1000000, DEST = 0x2000000, SIZE = 16384 };
 static i686_ctx_t cpu;
-static int fail_protect, fail_record, source_prot, failures;
+static int fail_protect, fail_record, fail_restore, source_prot, failures;
 
 static int protect(void *addr, size_t len, int prot)
 {
     if (addr == i686_guest_ptr(&cpu, DEST) && prot == PROT_NONE && fail_protect) {
         fail_protect = 0;
+        errno = EACCES;
+        return -1;
+    }
+    if (addr == i686_guest_ptr(&cpu, SOURCE) && prot == PROT_NONE && fail_restore) {
+        fail_restore = 0;
         errno = EACCES;
         return -1;
     }
@@ -49,13 +54,15 @@ int main(void)
     if (i686_vm32_init(&cpu, UINT64_MAX)) return 2;
     /* Use host-aligned spans to exercise the direct copy path even on Darwin. */
     cpu.vm_regime = I686_VM_REGIME_A1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (rt32_vm_mmap2(&cpu, SOURCE, SIZE, 0, 0x32, -1, 0) != SOURCE) return 2;
         source_prot = -1;
         fail_protect = !i;
-        fail_record = i;
-        CHECK(rt32_vm_mremap(&cpu, SOURCE, SIZE, SIZE, 3, DEST) == (uint32_t)-ENOMEM);
-        CHECK(!fail_protect && !fail_record);
+        fail_record = i == 1;
+        fail_restore = i == 2;
+        CHECK(rt32_vm_mremap(&cpu, SOURCE, SIZE, SIZE, 3, DEST) ==
+              (uint32_t)(i == 2 ? -EACCES : -ENOMEM));
+        CHECK(!fail_protect && !fail_record && !fail_restore);
         CHECK(source_prot == PROT_NONE);
         CHECK(i686_vm_file_prot(SOURCE) == 0);
     }

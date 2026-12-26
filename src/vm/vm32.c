@@ -476,7 +476,7 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
             }
         }
         (void)pthread_mutex_unlock(&s_futex_mtx);
-        return (cmd == 4u) ? (woken + requeued) : woken;
+        return woken + requeued;
     }
     default:
         return i686_host_error(ENOSYS);

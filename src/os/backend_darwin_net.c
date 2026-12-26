@@ -65,6 +65,7 @@ typedef struct {
 
 typedef struct {
     int kq;
+    _Atomic uint32_t lock;
     unsigned cursor;
     i686_epoll_slot_t slots[I686_EPOLL_MAX];
 } i686_epoll_set_t;
@@ -361,12 +362,9 @@ static int epoll_filter(int kq, int fd, i686_epoll_slot_t *slot,
     return i686_host_error(errno);
 }
 
-int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
-                          const void *linux_epoll_event)
+static int epoll_update(i686_epoll_set_t *set, int op, int fd,
+                        const i686_host_epoll_event_t *ev)
 {
-    i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
-    const i686_host_epoll_event_t *ev = linux_epoll_event;
-    if (!set || (op != I686_EPOLL_CTL_DEL && !ev)) return -EINVAL;
     i686_epoll_slot_t *slot = epoll_find(set, fd);
     if (op == I686_EPOLL_CTL_ADD) {
         if (slot) return -EEXIST;
@@ -400,6 +398,18 @@ int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
     return 0;
 }
 
+int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
+                          const void *linux_epoll_event)
+{
+    i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
+    const i686_host_epoll_event_t *ev = linux_epoll_event;
+    if (!set || (op != I686_EPOLL_CTL_DEL && !ev)) return -EINVAL;
+    i686_spin_lock(&set->lock);
+    int rc = epoll_update(set, op, fd, ev);
+    i686_spin_unlock(&set->lock);
+    return rc;
+}
+
 int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
                             int maxevents, int timeout_ms,
                             const uint64_t *linux_sigmask,
@@ -431,6 +441,8 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
     if (n < 0) {
         return (int64_t)i686_host_error(errno);
     }
+    /* Never hold the registration lock across a blocking kevent. */
+    i686_spin_lock(&set->lock);
     for (i = 0; i < n; i++) {
         i686_epoll_slot_t *slot = (i686_epoll_slot_t *)evts[i].udata;
         uint32_t re = 0u;
@@ -461,6 +473,7 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
         out[got++].data.u64 = set->slots[index].data;
         set->cursor = (index + 1) % I686_EPOLL_MAX;
     }
+    i686_spin_unlock(&set->lock);
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;
     }

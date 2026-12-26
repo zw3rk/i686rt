@@ -425,6 +425,35 @@ static void t_backend_futex_threaded(void)
         CHECK(!pthread_join(th[i], NULL) && w[i].result == 0, "waiter woke successfully");
 }
 
+static void *guest_waiter(void *arg)
+{
+    i686_ctx_t *ctx = arg;
+    struct timespec ts = {3, 0};
+    long rc = i686_vm32_futex(ctx, 4096, 0, 100, &ts, 0, 0, 0);
+    return rc ? arg : NULL;
+}
+
+static void t_guest_requeue(void)
+{
+    static i686_ctx_t ctx;
+    _Atomic uint32_t word = 100;
+    ctx.guest_base = (uintptr_t)&word - 4096;
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, guest_waiter, &ctx);
+    CHECK(!error, "guest waiter spawned");
+    if (error) return;
+    struct timespec nap = {0, 1000000L};
+    long count = 0;
+    for (unsigned i = 0; !count && i < 1000; ++i) {
+        count = i686_vm32_futex(&ctx, 4096, 3, 0, NULL, 1, 8192, 0);
+        if (!count) nanosleep(&nap, NULL);
+    }
+    CHECK(count == 1, "guest REQUEUE counts moved waiters");
+    CHECK(i686_vm32_futex_wake(&ctx, 8192, 1, UINT32_MAX) == 1, "guest wake after move");
+    void *result;
+    CHECK(!pthread_join(thread, &result) && !result, "guest waiter returned success");
+}
+
 static void t_backend_epoll(void)
 {
     int64_t epfd = rt_host_epoll_create1(0);
@@ -494,6 +523,7 @@ int main(void)
     t_backend_sync();
     t_backend_futex();
     t_backend_futex_threaded();
+    t_guest_requeue();
     t_backend_epoll();
     if (s_fail == 0 && s_gap == 0) {
         printf("U3-I686 OK (0 FAIL, 0 GAP)\n");

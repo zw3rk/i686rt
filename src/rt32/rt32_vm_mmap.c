@@ -628,6 +628,11 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                     error = errno;
             }
             if (error) {
+                /* A host failure can leave only a prefix changed. Restore
+                 * the whole span, falling back to the per-page mirror. */
+                if (mprotect(src, old_aligned, original))
+                    (void)i686_vm32_widen_prot(ctx, old_addr,
+                                               old_addr + (uint32_t)old_aligned);
                 (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
                 if (hold_fd >= 0) (void)close(hold_fd);
                 rt32_vm_sync_to_ctx(ctx);
