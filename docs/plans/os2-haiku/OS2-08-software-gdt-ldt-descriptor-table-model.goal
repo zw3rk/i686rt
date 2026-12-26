@@ -1,7 +1,7 @@
 # OS2-08 — Software GDT/LDT Descriptor Table Model
 
 Project: OS/2 & Haiku CPU slice for hyper-linux.app
-Status: proposed; implementation and tests not yet performed
+Status: CPU path implemented and tested with the [Phase 0A mock](README.md#phase-0a-verification)
 Owner: `i686rt` (Lane `i686-seg16`)
 Dependencies: `G02-x86`
 
@@ -19,9 +19,9 @@ and add optional O(1) OS/2 512 MB tiled-selector synthesis
   (`src/interp/seg.c`); existing `0..31` reserve is Wine policy for the
   Linux personality and stays the default there.
 - Add: external-personality mode unreserving LDT `0..31` (never for
-  Linux); `LAR`/`LSL`/`VERR`/`VERW` handlers (`0F 02`/`0F 03` and the
-  `0F 00`/`0F 01` groups are table-excluded in `src/x86/insn_tab.h`
-  today); O(1) tiled-selector synthesis with LDT auto-population and
+  Linux). The decoder dispatches `LAR`/`LSL`/`VERR`/`VERW` through
+  `0F 02`, `0F 03` and `0F 00` in `src/x86/decode.c`.
+  Keep O(1) tiled-selector synthesis with LDT auto-population and
   `0:32`/`16:16` aliasing checks.
 - Fast descriptor-cache lookup stays in `i686rt` CPU state; allocator
   policy (`DosFlatToSel`/`DosSelToFlat` semantics) stays in `hl`.
@@ -44,7 +44,7 @@ must bounds-check before LDT auto-population.
 
 ## Closeout checklist
 
-- [ ] Implementation reviewed and committed
-- [ ] Focused tests and regressions executed with recorded results
-- [ ] Integration behavior verified in `hl` where applicable
-- [ ] Limitations, unsupported cases and security concerns documented
+- [x] CPU implementation reviewed and committed
+- [x] Focused CPU and mock regressions recorded in the [verification notes](README.md#phase-0a-verification)
+- [ ] Verify live integration in `hl` at the separate host milestone
+- [x] CPU limitations and boundary checks documented

@@ -57,6 +57,38 @@ interpreter-only.
 Use `sh tests/parity_suite.sh` on Darwin with the existing Linux fixtures.
 It runs `make check build-darwin` in one invocation so the U3 checks run once.
 
+## Phase 0A verification
+
+The CPU audit covered `i686rt` through `4948c3c` and the shared contract
+in `rt-series` at `c7db150`. The bridge mock and its hand-encoded x86
+programs live in `tests/unit/test_g02.c`, `g02_cpu.h` and `g02_sse.h`.
+These fixtures exercise the production decoder, interpreter and AArch64
+dispatcher. The 100,000 calls use synthetic nested 386 and 286 gates.
+The DBT runs the flat prefix and hands off non-flat execution to the
+interpreter. Each iteration compares GPRs, flags, EIP, code width and ESP.
+
+| Bounded command | Observed result |
+|---|---|
+| `make -j4 _build/i686rt-darwin test-x87` | Darwin arm64 linked. Both x87 modes ran against the production core. 603 checks passed, `L5C OK`. |
+| `make test-x87-cli` | `X87-CLI OK` with the prebuilt i386 `tests/hello.c` fixture. Both explicit modes override the environment. |
+| `make -j4 test-g02` | `100000 thunk round-trips, ESP drift 0, DIFFTEST: EQUAL` and `G02-I686 OK`. |
+| `make check-line-limits check` | All C, header and assembly sources fit 900 lines. `U3-I686 OK (0 FAIL, 0 GAP)` and `DBT-ACTIVE OK`. |
+| `make -B -j4 BUILD_DIR=_build/g02-linux CC=gcc i686rt-slim` | Alpine 3.22 AArch64 static PIE. Both entry forms exited 1 with `I686RT_HOST=none`. |
+| `make -C ../rt-series check check-catalogue` | Header equality, ABI layout, line limits, benchmark smoke, 38 documents and 32 uniform guest file checks passed. |
+
+The mock covers per-thread TLS, host-selected resume addresses, descriptor
+refresh, bounded gate arguments, interrupts, invalid replies, image teardown
+and precise faults. It checks `FCOMPP` against both x87 storage modes,
+including TOP, tags and an unmasked stack fault. Linux keeps the SSE
+alignment behavior in SPEC D10. The external bridge reports alignment
+faults before committing stores. The two headers are byte-identical.
+The shared contract check now compares them whenever both trees are present.
+
+Live device integration, compiler-generated Watcom/VisualAge thunks and
+a native `x86_gcc2` CLI remain separate checks. No guest OS service
+implementation is linked into this harness. A successful mock run does
+not qualify a guest loader or a host provider.
+
 ## Goal Cards Touching `i686rt`
 
 | Goal | File | `i686rt` Scope |

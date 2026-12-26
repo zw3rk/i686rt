@@ -5,6 +5,28 @@ D1–D3 cite `f1e6610566384ce81b582f0a4ef117a80f7f1b19`, where that wording is s
 Further entries are appended only after a second read agrees. This file is not a claim that the rest of the tree is clean.
 Each entry below was checked by a second read that was given the location and a question, not the first conclusion.
 
+## Phase 0A CPU and bridge disposition
+
+Entries below describe the revisions named in each report. On unified
+`master`, `4948c3c` resolves D28 (explicit precision takes precedence),
+D59 (infinity divided by zero), D60 (integer conversion boundaries) and
+D61 (invalid register destinations for memory-only stores). The restored
+x87 suite checks D66 against occupied physical slots 6 and 7, giving an
+abridged tag of `0xc0`. The implementation already used that polarity.
+
+Comparing the two translator lanes identified the missing `DE D9`
+double pop from `1e7abfc`. The unified tests also cover host-directed
+EIP changes, initial FS, GS and service vectors. See the
+[verification record](docs/plans/os2-haiku/README.md#phase-0a-verification).
+
+The marker scan included source, tests, plans and archived reports in both
+repositories. Interpreter fallbacks for untranslated operations, illegal
+instruction diagnostics, unsupported Linux syscall probes and the vm86 IRQ
+returns in SPEC §7 retain their defined behavior. Platform-dependent skips
+include unavailable guest windows and unsupported thread facilities.
+Historical campaign results and archived checklists remain dated evidence.
+The Phase 0A matrix does not requalify the Linux syscall corpus.
+
 ## D1. comment
 
 - Repo: `i686rt`
@@ -1042,7 +1064,7 @@ setup deaths; residual fails are body-level (fcntl lease family fails
 on overlayfs, fork stress under interpreter speed, fcntl31/32 ENOSYS
 class) and routed to SPEC §7.
 
-## C1. correctness/coverage — eight unimplemented syscalls (OPEN, P0)
+### C1 original report (P0, resolved above)
 
 Per-syscall detail (i386 numbers, kernel ABI, known consumers):
 

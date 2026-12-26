@@ -1,7 +1,7 @@
 # G02-x86 — Cross-Repo Execution Contract
 
 Project: OS/2 & Haiku CPU slice for hyper-linux.app
-Status: proposed; implementation and tests not yet performed
+Status: CPU path implemented and tested with the [Phase 0A mock](README.md#phase-0a-verification)
 Owner: cross-repo (`i686rt` + `hl`)
 Dependencies: none (gates `OS2-07`, `OS2-08`, `OS2-10`, `OS2-11`, `HKU-34`)
 
@@ -42,7 +42,7 @@ guest kernel expectations stay in `hl`. Never route `EM_386` through
 
 ## Closeout checklist
 
-- [ ] Implementation reviewed and committed
-- [ ] Focused tests and regressions executed with recorded results
-- [ ] Integration behavior verified in `hl` where applicable
-- [ ] Limitations, unsupported cases and security concerns documented
+- [x] CPU implementation reviewed and committed
+- [x] Focused CPU and mock regressions recorded in the [verification notes](README.md#phase-0a-verification)
+- [ ] Verify live integration in `hl` at the separate host milestone
+- [x] CPU limitations and boundary checks documented
