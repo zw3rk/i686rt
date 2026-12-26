@@ -25,7 +25,6 @@ extern void i686_fault_arm(sigjmp_buf *);
 extern void i686_fault_disarm(void);
 extern uint64_t i686_fault_addr(void);
 extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint32_t *);
-extern void i686_vm32_exec_leave(void);
 #ifndef I686RT_NO_DBT
 extern void i686_dbt_invalidate_range(i686_ctx_t *, uint32_t, uint32_t);
 extern void i686_dbt_flush_all(void);
@@ -148,6 +147,11 @@ int i686_bridge_thread(i686_ctx_t *child, const i686_ctx_t *parent,
     b->tid = tid;
     memcpy(child, parent, sizeof(*child));
     child->bridge = b;
+    /* An absent base means a null selector. Inherited descriptors must
+     * not let a later MOV Sreg recover another thread's TLS. */
+    memset(child->gdt_tls_slots, 0, sizeof(child->gdt_tls_slots));
+    memset(child->tls_desc, 0, sizeof(child->tls_desc));
+    __atomic_store_n(&child->pending_signals, 0, __ATOMIC_SEQ_CST);
     memset(child->ibtc, 0, sizeof(child->ibtc));
     memset(child->ras, 0, sizeof(child->ras));
     child->ras_top = 0;
@@ -168,7 +172,10 @@ void i686_bridge_close(i686_ctx_t *ctx)
 #endif
     free(ctx->bridge);
     ctx->bridge = NULL;
-    if (!child) free(ctx->ldt);
+    if (!child) {
+        rt32_vm_forget_image(ctx);
+        free(ctx->ldt);
+    }
     ctx->ldt = NULL;
     ctx->ldt_entries = 0;
     i686_seg_exec_reset_tls(ctx);
@@ -232,6 +239,10 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
     }
     memset(ctx->gpr, 0, sizeof(ctx->gpr));
     memset(ctx->xmm, 0, sizeof(ctx->xmm));
+    memset(ctx->x87_st, 0, sizeof(ctx->x87_st));
+    ctx->fop = 0;
+    ctx->fpu_ip = ctx->fpu_dp = 0;
+    __atomic_store_n(&ctx->pending_signals, 0, __ATOMIC_SEQ_CST);
     ctx->eip = boot.entry_eip;
     ctx->gpr[I686_REG_ESP] = boot.entry_esp;
     ctx->eflags = user_flags(boot.entry_eflags);
@@ -430,6 +441,15 @@ static int step(i686_ctx_t *ctx, bool allow_dbt)
     return r;
 }
 
+static int exchange_trap(i686_ctx_t *ctx)
+{
+    struct i686_bridge *b = ctx->bridge;
+    if (request(ctx, A32H_X86_TRAP, &b->trap) ||
+        b->trap.arch != A32H_ARCH_I686 || b->trap.tid != b->tid ||
+        b->trap.cpu_state_ptr != (uintptr_t)&b->cpu) return -1;
+    return 0;
+}
+
 int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
 {
     if (!ctx || !ctx->bridge || !status) return -1;
@@ -441,7 +461,10 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     t->tid = b->tid;
     t->cpu_state_ptr = (uintptr_t)&b->cpu;
     while (!t->exit_reason) {
-        if (ctx->pending_signals) {
+        /* Consume the stop before the callback. A new request raised
+         * while the host handles this one survives until the next run. */
+        if (__atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) &&
+            __atomic_exchange_n(&ctx->pending_signals, 0, __ATOMIC_SEQ_CST)) {
             t->exit_reason = A32H_DEXIT_INTERRUPT;
             break;
         }
@@ -467,8 +490,7 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     if (t->x86_trapno != 14) t->fault_kind = 0;
     snapshot(ctx);
     uint32_t next = b->cpu.next_eip;
-    if (request(ctx, A32H_X86_TRAP, t) || t->arch != A32H_ARCH_I686 ||
-        t->tid != b->tid || t->cpu_state_ptr != (uintptr_t)&b->cpu) return -1;
+    if (exchange_trap(ctx)) return -1;
     uint32_t action = t->reply_action;
     if (action & ~(A32H_DACT_EXIT_PROCESS | A32H_DACT_EXIT_THREAD | A32H_DACT_FLUSH_ICACHE |
                    A32H_DACT_SYNC_VM_PROT | A32H_DACT_DELIVER_SIGNAL | A32H_DACT_SYNC_LDT))
@@ -477,19 +499,20 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
         *status = t->exit_status;
         return 1;
     }
+    /* Validate both ranges before performing any requested updates. */
+    if ((action & A32H_DACT_FLUSH_ICACHE) &&
+        (!t->flush_len || (uint64_t)t->flush_va + t->flush_len > (1ULL << 32)))
+        return -1;
+    if ((action & A32H_DACT_SYNC_VM_PROT) &&
+        (!t->prot_len || t->prot_va > UINT32_MAX - t->prot_len ||
+         t->prot_flags > 7 || ((t->prot_va | t->prot_len) & 4095u))) return -1;
     if ((action & A32H_DACT_SYNC_LDT) && i686_bridge_sync_ldt(ctx)) return -1;
-    if (action & A32H_DACT_SYNC_VM_PROT) {
-        if (!t->prot_len || t->prot_va > UINT32_MAX - t->prot_len ||
-            t->prot_flags > 7 || ((t->prot_va | t->prot_len) & 4095u) ||
-            rt32_vm_mprotect(ctx, t->prot_va, t->prot_len, t->prot_flags)) return -1;
-    }
-    if (action & A32H_DACT_FLUSH_ICACHE) {
-        if (!t->flush_len || (uint64_t)t->flush_va + t->flush_len > (1ULL << 32))
-            return -1;
+    if ((action & A32H_DACT_SYNC_VM_PROT) &&
+        rt32_vm_mprotect(ctx, t->prot_va, t->prot_len, t->prot_flags)) return -1;
 #ifndef I686RT_NO_DBT
+    if (action & A32H_DACT_FLUSH_ICACHE)
         i686_dbt_invalidate_range(ctx, t->flush_va, t->flush_va + t->flush_len);
 #endif
-    }
     return resume(ctx, next);
 }
 
@@ -503,7 +526,7 @@ int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
         .exit_status = status, .cpu_state_ptr = (uintptr_t)&b->cpu
     };
     snapshot(ctx);
-    return request(ctx, A32H_X86_TRAP, &b->trap);
+    return exchange_trap(ctx);
 }
 
 static int device(void *opaque, uint32_t arch, unsigned long op, void *arg)

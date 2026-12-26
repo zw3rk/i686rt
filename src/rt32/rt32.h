@@ -42,6 +42,7 @@ void rt32_host_probe(i686_ctx_t *ctx);
 int      rt32_vm_init(i686_ctx_t *ctx, uint64_t requested_window);
 int      rt32_vm_record_region(i686_ctx_t *ctx, uint32_t start, uint32_t end,
                               uint32_t prot, uint32_t flags, const char *name);
+void     rt32_vm_forget_image(i686_ctx_t *ctx); /* forget [guest] VMAs, keep host mappings */
 uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk);
 void rt32_vm_reset_for_exec(i686_ctx_t *ctx);
 uint32_t rt32_vm_mmap2(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot,

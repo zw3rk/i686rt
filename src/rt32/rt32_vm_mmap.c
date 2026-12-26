@@ -250,6 +250,25 @@ int rt32_vm_mprotect(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot
     return rc;
 }
 
+/* The host owns the mappings. Drop just our BOOT records and their
+ * per-page protection mirrors, including any splits made by SYNC_VM_PROT.
+ * The root's sorted snapshot remains stable until the final sync. */
+void rt32_vm_forget_image(i686_ctx_t *ctx)
+{
+    if (!ctx) return;
+    rt32_vm_lock_acquire();
+    rt32_vm_sync_to_ctx(ctx);
+    for (size_t i = 0; i < ctx->region_count; i++) {
+        const i686_region_t *r = &ctx->regions[i];
+        if (strcmp(r->name, "[guest]")) continue;
+        /* Removing a whole region cannot require another VMA slot. */
+        if (!rt32_vm_unmap_regions_locked(r->start, r->end))
+            rt32_vm_file_sync_prot_locked(r->start, r->end);
+    }
+    rt32_vm_sync_to_ctx(ctx);
+    rt32_vm_lock_release();
+}
+
 static int vm_munmap_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len)
 {
     if (!ctx || (addr & (I686_PAGE_SIZE - 1U)) != 0U || len == 0U) {

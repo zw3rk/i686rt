@@ -30,7 +30,8 @@ typedef struct {
     uint32_t features, redirect, new_fs, new_gs, action, flush;
     a32h_x86_trap_t trap;
     a32h_x86_cpu_state_t cpu;
-    bool invalid, clear, null_tls;
+    bool invalid, clear, null_tls, omit_last, bad_ptr, edit_state;
+    uint32_t dirty, prot;
 } mock_t;
 
 static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
@@ -44,7 +45,7 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
         v[0] = (a32h_darwin_vmap_t){CODE, 0x20000, 5, 0};
         v[1] = (a32h_darwin_vmap_t){0x40000, 0x40000, 3, 0};
         v[2] = (a32h_darwin_vmap_t){0x80000, 0x10000, 1, 0};
-        b->vmap_count = 3;
+        b->vmap_count = m->omit_last ? 2 : 3;
         b->x86_features = m->features;
         b->entry_eip = CODE;
         b->entry_esp = SP;
@@ -108,6 +109,20 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
     m->trap = *t;
     m->cpu = *s;
     if (m->redirect) s->eip = m->redirect;
+    if (m->bad_ptr) t->cpu_state_ptr++;
+    if (m->edit_state) {
+        s->state_flags |= m->dirty;
+        s->fcw = 0x077f;
+        s->fsw = 7u << 11;
+        s->ftw = 0x3fff;
+        s->fop = 0x123;
+        memset(s->st, 0, sizeof(s->st));
+        s->st[0][7] = 0x80; /* ST(0) = 1.0, physical register 7 */
+        s->st[0][8] = 0xff;
+        s->st[0][9] = 0x3f;
+        s->mxcsr = 0x3f80;
+        memset(s->xmm[7], 0x5a, 16);
+    }
     if (m->null_tls) {
         s->seg_sel[I686_SEG_FS] = 0;
         s->seg_sel[I686_SEG_GS] = 3; /* null with RPL 3 */
@@ -116,6 +131,9 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
     if (m->new_gs) s->tls_gs_base = m->new_gs;
     s->eflags |= I686_EF_IOPL | I686_EF_VM;
     t->reply_action = m->action;
+    t->prot_va = 0x40000;
+    t->prot_len = 0x4000;
+    t->prot_flags = m->prot;
     t->flush_va = m->flush;
     t->flush_len = 16;
     t->exit_status = 37;
@@ -581,6 +599,72 @@ static void aot(i686_ctx_t *c, uint8_t *saved)
     c->aot_personality_hash--;
 }
 
+/* A stop is consumed once. Host edits apply to the requested register
+ * file only, and the next exit must show the reloaded architectural state. */
+static void replies(i686_ctx_t *c, i686_ctx_t *child, mock_t *m)
+{
+    const uint32_t pc = CODE + 0x18000;
+    int32_t status = -1;
+    PUT(c, pc, 0xcc,0xcc,0xcc,0xcc);
+    __atomic_store_n(&c->pending_signals, 1, __ATOMIC_SEQ_CST);
+    CHECK(!i686_bridge_thread(child, c, 44, 0, 0));
+    CHECK(!__atomic_load_n(&child->pending_signals, __ATOMIC_SEQ_CST));
+    CHECK(i686_seg_load(child, I686_SEG_FS, 0x33) == I686_SEG_F_NP);
+    CHECK(i686_seg_load(child, I686_SEG_GS, 0x3b) == I686_SEG_F_NP);
+    i686_bridge_close(child);
+    CHECK(c->seg_base[I686_SEG_FS] == FS && c->seg_base[I686_SEG_GS] == GS);
+
+    m->redirect = pc;
+    m->action = A32H_DACT_DELIVER_SIGNAL;
+    m->edit_state = true;
+    m->dirty = A32H_DSTATE_FP_DIRTY;
+    run(c, m, CODE, A32H_DEXIT_INTERRUPT);
+    CHECK(c->eip == pc);
+    m->redirect = m->action = 0;
+    m->dirty = A32H_DSTATE_VEC_DIRTY;
+    CHECK(!i686_bridge_run(c, &status) && m->trap.exit_reason == A32H_DEXIT_BKPT);
+    CHECK(m->cpu.eip == pc + 1 && m->cpu.fcw == 0x077f && m->cpu.fsw == (7u << 11));
+    CHECK(m->cpu.ftw == 0x3fff && m->cpu.fop == 0x123 && m->cpu.st[0][7] == 0x80 &&
+          m->cpu.st[0][8] == 0xff && m->cpu.st[0][9] == 0x3f);
+    CHECK(m->cpu.mxcsr == 0x1f80 && m->cpu.xmm[7][15] == 0);
+    m->edit_state = false;
+    CHECK(!i686_bridge_run(c, &status) && m->trap.exit_reason == A32H_DEXIT_BKPT);
+    CHECK(m->cpu.mxcsr == 0x3f80 && m->cpu.xmm[7][15] == 0x5a);
+
+    m->bad_ptr = true;
+    CHECK(i686_bridge_run(c, &status) < 0);
+    CHECK(i686_bridge_thread_exit(c, 0) < 0);
+    m->bad_ptr = false;
+    m->action = A32H_DACT_SYNC_VM_PROT | A32H_DACT_FLUSH_ICACHE;
+    m->prot = 1;
+    m->flush = UINT32_MAX - 7;
+    CHECK(i686_bridge_run(c, &status) < 0);
+    /* Reject the overflowing flush before it can change protections. */
+    PUT(c, pc, 0xa3,0,0,4,0,0xcc); /* MOV [0x40000], EAX; INT3 */
+    m->action = A32H_DACT_SYNC_VM_PROT;
+    run(c, m, pc, A32H_DEXIT_BKPT);
+    m->prot = 3;
+    run(c, m, pc, A32H_DEXIT_FAULT);
+    CHECK(m->trap.x86_trapno == 14 && m->trap.x86_errcode == 7 &&
+          m->trap.fault_va == 0x40000 && c->eip == pc);
+    m->action = 0;
+    CHECK(!i686_bridge_run(c, &status) && m->trap.exit_reason == A32H_DEXIT_BKPT);
+}
+
+static void reboot(i686_ctx_t *c)
+{
+    mock_t m = {.features = A32H_X86_FEAT_HAIKU_INT63, .omit_last = true};
+    const uint32_t pc = CODE + 0x18000;
+    CHECK(!i686_bridge_boot(c, handler, &m));
+    /* The host mapping survives. The previous image's BOOT permissions
+     * must not make a page absent from this BOOT readable. */
+    PUT(c, pc, 0xa1,0,0,8,0,0xcc);
+    run(c, &m, pc, A32H_DEXIT_FAULT);
+    CHECK(m.trap.x86_trapno == 14 && m.trap.fault_va == 0x80000 && !m.trap.fault_is_prot);
+    CHECK(m.cpu.fop == 0 && m.cpu.ftw == 0xffff && m.cpu.st[7][7] == 0);
+    i686_bridge_close(c);
+}
+
 int main(int argc, char **argv)
 {
     static i686_ctx_t cpu, peer;
@@ -592,6 +676,11 @@ int main(int argc, char **argv)
     CHECK(peer.ldt && ((i686_segstate_t *)peer.ldt)->ldt_bm[0] == UINT32_MAX);
     free(peer.ldt);
     memset(&peer, 0, sizeof(peer));
+    mock_t setup = {.features = A32H_X86_FEAT_HAIKU_INT63};
+    CHECK(!i686_bridge_boot(&cpu, handler, &setup));
+    replies(&cpu, &peer, &setup);
+    i686_bridge_close(&cpu);
+    reboot(&cpu);
     for (unsigned i = 0; i < 2; i++) {
         mock_t m = {.features = i ? A32H_X86_FEAT_HAIKU_INT63 :
                     A32H_X86_FEAT_OS2_TRAP_GATE | A32H_X86_FEAT_OS2_TILED_512M};
@@ -613,11 +702,11 @@ int main(int argc, char **argv)
         }
         tls(&cpu, &peer, &m, i ? 0x63 : 0x81);
         int32_t status = 0;
-        cpu.pending_signals = 1;
+        __atomic_store_n(&cpu.pending_signals, 1, __ATOMIC_SEQ_CST);
         m.action = A32H_DACT_EXIT_THREAD;
         CHECK(i686_bridge_run(&cpu, &status) == 1 && status == 37);
         CHECK(m.trap.exit_reason == A32H_DEXIT_INTERRUPT);
-        cpu.pending_signals = 0;
+        CHECK(!__atomic_load_n(&cpu.pending_signals, __ATOMIC_SEQ_CST));
         CHECK(!i686_bridge_thread_exit(&peer, 37));
         CHECK(m.trap.exit_reason == A32H_DEXIT_THREAD_EXIT && m.trap.tid == 43);
         i686_bridge_close(&peer);
