@@ -30,6 +30,7 @@ long syscall(long, ...);
 #include "os/vfork.h"
 #include "os/clone_vm.h"
 #include "os/clone_tls.h"
+#include "os/clone_resources.h"
 #include <time.h>
 
 static uint32_t clone_host_gettid(void)
@@ -216,6 +217,7 @@ int i686_thread_get_robust(uint32_t tid, uint32_t *head, uint32_t *len)
 }
 
 struct clone_arg {
+    struct clone_resources resources;
     i686_ctx_t *ctx;          /* child's private ctx copy (heap) */
     uint32_t parent_tid_va;   /* PARENT_SETTID word (musl's self->tid) */
     uint32_t child_tid_va;    /* CHILD_SETTID word (glibc's tid slot) */
@@ -431,6 +433,8 @@ static void *thread_entry(void *arg)
 {
     struct clone_arg *ca = arg;
     i686_ctx_t *ctx = ca->ctx;
+    struct clone_resources resources = ca->resources;
+    i686_resources_enter(resources);
     uint32_t child_tid_va = ca->child_tid_va;
     uint32_t tid;
 
@@ -477,6 +481,7 @@ static void *thread_entry(void *arg)
     if (i686_thread_registry_self_tid(ctx))
         status = i686_thread_exit(ctx, status, false);
     s_thread_ctx = NULL;
+    i686_resources_release(resources);
     free(ctx);
     if (leader) _exit(status);
     return NULL;
@@ -604,12 +609,15 @@ static int64_t r_clone(i686_ctx_t *ctx)
     }
     if (!(flags & I686_CLONE_THREAD)) {
         pid_t pid;
+        int rc = i686_resources_prepare(flags);
+        if (rc) return rc;
         if (flags & I686_CLONE_VFORK)
             pid = i686_vfork_start(ctx, (flags & I686_CLONE_VM) != 0);
         else if (flags & I686_CLONE_VM)
             pid = i686_clone_vm(ctx);
         else
             pid = fork();
+        i686_resources_parent();
         if (pid < 0) return i686_host_error(errno);
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
@@ -707,14 +715,17 @@ static int64_t r_clone(i686_ctx_t *ctx)
     }
 #endif
     {
-        int crc;
-        crc = pthread_create(&th, NULL, thread_entry, ca);
+        int crc = i686_resources_thread(&ca->resources, flags);
+        if (!crc && pthread_create(&th, NULL, thread_entry, ca)) {
+            i686_resources_release(ca->resources);
+            crc = -ENOMEM;
+        }
         if (crc != 0) {
             thread_registry_unreserve();
             (void)pthread_mutex_destroy(&ca->mtx);
             (void)pthread_cond_destroy(&ca->cond);
             free(child); free(ca);
-            return -ENOMEM;
+            return crc;
         }
     }
     (void)pthread_mutex_lock(&ca->mtx);
@@ -770,6 +781,7 @@ static void fork_child(void)
     i686_clone_vm_fork_finish(i686_current_ctx(), true);
     rt32_vm_fork_child();
     i686_vm32_fork_child();
+    i686_resources_child();
     /* The signal-action mutex may be held by a dead thread; reinitialize
      * it like the other runtime-owned mutexes (I686-R4-6). */
     i686_gsig_fork_child();

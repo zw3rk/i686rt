@@ -396,7 +396,7 @@ test-exec-vm: $(BUILD_DIR)/test_exec_vm ## Exercise exec replacement, VM and sys
 	timeout --kill-after=5s 30s ./$<
 
 THREAD_RUNTIME := $(filter-out %/os/clone.o,$(G02_RUNTIME))
-$(BUILD_DIR)/test_threads: tests/unit/test_threads.c src/os/clone.c $(THREAD_RUNTIME) $(HDRS)
+$(BUILD_DIR)/test_threads: tests/unit/test_threads.c tests/unit/thread_resources.h src/os/clone.c $(THREAD_RUNTIME) $(HDRS)
 	$(HOST_CC) $(CFLAGS) $(REQUIRED_CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(THREAD_RUNTIME) -pthread -lm -o $@
 
 test-threads: $(BUILD_DIR)/test_threads ## Exercise clone, exit, wait4 and robust futex ownership

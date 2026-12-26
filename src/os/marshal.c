@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "marshal.h"
+#include "os/clone_resources.h"
 #include "vm/vm32.h"
 #include "vm/vm_file.h"
 
@@ -259,5 +260,5 @@ int64_t i686_sys_dispatch(i686_ctx_t *ctx, long nr)
     if (nr < 0 || (unsigned long)nr >= I686_SYS_MAX || s_sys[nr] == NULL) {
         return -38; /* -ENOSYS */
     }
-    return s_sys[nr](ctx);
+    return i686_resources_call(ctx, nr, s_sys[nr]);
 }

@@ -82,7 +82,8 @@ enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG,
                 SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64,
                 ORIGIN, HANDLER, PSELECT, PREWAIT, ALARM, RESTART, RESTART_READ, RESTART_WRITE,
                 RESTART_WAIT, AUTO_STACK, NEST_STACK, EXEC_ROBUST,
-                BAD_CLONE, VM_CLONE, SHARED_FUTEX, FILE_FUTEX };
+                BAD_CLONE, VM_CLONE, SHARED_FUTEX, FILE_FUTEX, SHARE_FILES,
+                SHARE_FS, PRIVATE_FILES, PRIVATE_FS, NULL_TLS, PROCESS_TLS };
 static enum scenario which;
 
 #define REQUIRE(expr) do { if (!(expr)) { \
@@ -99,8 +100,11 @@ static long invoke(i686_ctx_t *ctx, long nr, uint32_t b, uint32_t c,
     return (long)i686_sys_dispatch(ctx, nr);
 }
 
+#include "thread_resources.h"
+
 int child_program(i686_ctx_t *ctx)
 {
+    if (which == PRIVATE_FILES || which == PRIVATE_FS) change_resources(ctx);
     switch (which) {
     case LEADER:
         /* Wait for raw leader exit, then replace its status via exit_group. */
@@ -182,11 +186,14 @@ static void check_fork_tid(void)
     int status;
     uint32_t flags = I686_CLONE_CHILD_CLEARTID | I686_CLONE_CHILD_SETTID |
                      I686_CLONE_PARENT_SETTID | 17U;
+    i686_thread_set_robust(&leader, 0x2000, 12);
     leader.gpr[I686_REG_EDI] = 0x1020;
     long pid = invoke(&leader, which == FORK_TID ? I686__NR_fork : I686__NR_clone,
                       flags, 0x6000, 0x1024, 0);
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        REQUIRE(!invoke(&leader, I686__NR_get_robust_list, 0, 0x2010, 0x2014, 0));
+        REQUIRE(!window[2052] && window[2053] == 12);
         REQUIRE(leader.clear_child_tid == (which == FORK_TID ? 0U : 0x1020U));
         if (which == CLONE_TID) REQUIRE(leader.gpr[I686_REG_ESP] == 0x6000);
         if (which == CLONE_TID) REQUIRE(window[1032] == (uint32_t)getpid());
@@ -710,6 +717,12 @@ static void run_case(void)
     }
 #endif
     switch (which) {
+    case SHARE_FILES: case SHARE_FS: case PRIVATE_FILES: case PRIVATE_FS:
+        check_resources(flags);
+        return;
+    case NULL_TLS: case PROCESS_TLS:
+        check_tls_clone(flags);
+        return;
     case BAD_CLONE: {
         uint32_t bad[] = { flags | 0x10000000U, flags | 0x20000000U,
                            I686_CLONE_FS | 0x20000U, I686_CLONE_FS | 0x10000000U,
@@ -800,7 +813,7 @@ static void run_case(void)
             rc = invoke(&leader, I686__NR_get_robust_list, (uint32_t)tid,
                         0x2010, 0x2014, 0);
             REQUIRE(rc == -ESRCH ||
-                    (rc == 0 && window[2052] == 0 && window[2053] == 0));
+                    (rc == 0 && window[2052] == 0 && window[2053] == 12));
         }
         REQUIRE(pthread_join(worker, NULL) == 0);
         REQUIRE(invoke(&leader, I686__NR_tkill, (uint32_t)tid, 0, 0, 0) == -ESRCH);
@@ -828,11 +841,12 @@ int main(void)
         "SI_TKILL", "handler state", "pselect6 wake race", "pending futex",
         "alarm EINTR", "alarm SA_RESTART", "read restart", "write restart",
         "wait4 restart", "autodisarm", "nested altstack", "exec robust",
-        "invalid clone", "shared VM clone", "process shared futex", "file alias futex"
+        "invalid clone", "shared VM clone", "process shared futex", "file alias futex",
+        "shared fds", "shared fs", "private fds", "private fs", "null TLS", "process TLS"
     };
     int failures = 0;
     /* Keep terminal syscalls and registry state isolated per scenario. */
-    for (which = GROUP; which <= FILE_FUTEX; ++which) {
+    for (which = GROUP; which <= PROCESS_TLS; ++which) {
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
