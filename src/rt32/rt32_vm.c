@@ -94,29 +94,44 @@ int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
     uint64_t cover_hi = (end + h - 1u) & ~(h - 1u);
     void *cover = (void *)(uintptr_t)(ctx->guest_base + cover_lo);
     size_t cover_len = (size_t)(cover_hi - cover_lo);
+    uint8_t *tmp = NULL;
     int rc;
     /* Caller holds VM lock + subpage lock (R3-2, VM outer). */
     if (mprotect(cover, cover_len, PROT_READ | PROT_WRITE) != 0) {
         return i686_host_error(errno);
+    }
+    /* Stage file bytes aside first, so a read failure leaves the old
+     * cover (and the file behind a shared mapping) untouched. */
+    if (!is_anon) {
+        tmp = calloc(1, len);
+        if (tmp == NULL) {
+            (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
+            return -ENOMEM;
+        }
+        rc = i686_vm_file_stage(tmp, len, fd, file_off);
+        if (rc != 0) {
+            free(tmp);
+            (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
+            return rc;
+        }
+    }
+    rc = rt32_vm_a2_detach_shared_cover(target_va, end, cover, cover_len,
+                                        cover_lo);
+    if (rc != 0) {
+        free(tmp);
+        (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
+        return rc;
     }
     if (is_anon) {
         memset(i686_guest_ptr(ctx, target_va), 0, len);
         i686_vm_file_set_state(target_va, len, 0u);
         return 0;
     }
-    if (!is_shared) {
-        rc = i686_vm_file_map_private(ctx->guest_base, target_va, len,
-                                      fd, file_off);
-    } else {
-        rc = i686_vm_file_stage(i686_guest_ptr(ctx, target_va), len, fd, file_off);
-        if (rc == 0) {
-            i686_vm_file_set_state(target_va, len, 0u);
-        }
-    }
-    if (rc != 0) {
-        (void)i686_vm32_widen_prot(ctx, target_va, (uint32_t)end);
-    }
-    return rc;
+    memcpy(i686_guest_ptr(ctx, target_va), tmp, len);
+    free(tmp);
+    i686_vm_file_set_state(target_va, len,
+                           is_shared ? 0u : I686_PAGE_COW_CLEAN);
+    return 0;
 }
 
 void rt32_vm_sync_from_ctx(i686_ctx_t *ctx)

@@ -68,6 +68,8 @@ bool rt32_vm_a2_staged_needed(const i686_ctx_t *ctx, uint32_t va, uint64_t len,
 int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
                                    uint32_t len, int fd, uint64_t file_off,
                                    bool is_anon, bool is_shared);
+int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
+                                   size_t cover_len, uint64_t cover_lo);
 void rt32_vm_file_sync_prot_locked(uint32_t start, uint64_t end);
 int rt32_vm_can_unmap_locked(uint32_t s, uint64_t e);
 int rt32_vm_can_record_locked(uint32_t start, uint64_t end);

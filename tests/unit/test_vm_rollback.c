@@ -84,6 +84,46 @@ int main(void)
     }
     close(fds[0]);
     close(fds[1]);
+    /* A2 sub-page replacement of a writable MAP_SHARED file page must
+     * detach the host cover first: zeroing the replaced sub-page must
+     * not write through to the file, and neighbours keep their bytes. */
+    {
+        char tmpl[] = "/tmp/i686rt_vmrb_XXXXXX";
+        int tfd = mkstemp(tmpl);
+        if (tfd < 0) return 2;
+        (void)unlink(tmpl);
+        uint8_t want[SIZE];
+        for (size_t k = 0; k < SIZE; ++k) want[k] = (uint8_t)(0xa0u + (k >> 12));
+        size_t done = 0;
+        while (done < SIZE) {
+            ssize_t w = pwrite(tfd, want + done, SIZE - done, (off_t)done);
+            if (w <= 0) return 2;
+            done += (size_t)w;
+        }
+        cpu.vm_regime = I686_VM_REGIME_A1;
+        if (rt32_vm_mmap2(&cpu, DEST, SIZE, 3, 0x11, tfd, 0) != DEST) return 2;
+        uint8_t *g = i686_guest_ptr(&cpu, DEST);
+        CHECK(memcmp(g, want, SIZE) == 0);
+        cpu.vm_regime = I686_VM_REGIME_A2;
+        cpu.vm_host_page = SIZE;
+        /* Failed staged file replacement leaves file and pages intact. */
+        if (pipe(fds)) return 2;
+        CHECK((int32_t)rt32_vm_mmap2(&cpu, DEST + 8192, 4096, 3, 0x12, fds[0], 0) < 0);
+        close(fds[0]);
+        close(fds[1]);
+        CHECK(memcmp(g, want, SIZE) == 0);
+        CHECK(rt32_vm_mmap2(&cpu, DEST + 4096, 4096, 3, 0x32, -1, 0) == DEST + 4096);
+        uint8_t got[4096];
+        CHECK(pread(tfd, got, sizeof got, 4096) == (ssize_t)sizeof got &&
+              memcmp(got, want + 4096, sizeof got) == 0);
+        size_t z = 0;
+        while (z < 4096 && g[4096 + z] == 0) ++z;
+        CHECK(z == 4096);
+        CHECK(memcmp(g, want, 4096) == 0 &&
+              memcmp(g + 8192, want + 8192, SIZE - 8192) == 0);
+        CHECK(i686_vm_file_prot(DEST) == 3 && i686_vm_file_prot(DEST + 8192) == 3);
+        close(tfd);
+    }
     if (!failures) puts("VM-ROLLBACK OK");
     return failures != 0;
 }

@@ -13,9 +13,68 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* Detach a writable shared-file cover before any staged write touches
+ * it: save the edge neighbours outside [va, end), replace the whole
+ * host cover with a private anonymous mapping, then restore them.
+ * Backing is swapped only for non-staged MAP_SHARED file pages in the
+ * target range, so other neighbours keep their existing mapping. */
+int rt32_vm_a2_detach_shared_cover(uint32_t va, uint64_t end, void *cover,
+                                   size_t cover_len, uint64_t cover_lo)
+{
+    uint8_t kind = 0u, staged = 0u, *head_buf = NULL, *tail_buf = NULL;
+    size_t head_len = (size_t)((uint64_t)va - cover_lo);
+    size_t tail_off = (size_t)(end - cover_lo);
+    size_t tail_len = cover_len - tail_off;
+    uint64_t a;
+    bool need = false;
+    for (a = va; a < end; a += I686_PAGE_SIZE) {
+        if (i686_vm_file_lookup_map((uint32_t)a, NULL, NULL, &kind,
+                                    &staged) == 0 &&
+            kind == I686_BACKING_SHARED_FILE && staged == 0u) {
+            need = true;
+            break;
+        }
+    }
+    if (!need) {
+        return 0;
+    }
+    if (head_len > 0U) {
+        head_buf = malloc(head_len);
+        if (head_buf == NULL) {
+            return -ENOMEM;
+        }
+        memcpy(head_buf, cover, head_len);
+    }
+    if (tail_len > 0U) {
+        tail_buf = malloc(tail_len);
+        if (tail_buf == NULL) {
+            free(head_buf);
+            return -ENOMEM;
+        }
+        memcpy(tail_buf, (uint8_t *)cover + tail_off, tail_len);
+    }
+    if (mmap(cover, cover_len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        int rc = i686_host_error(errno);
+        free(head_buf);
+        free(tail_buf);
+        return rc;
+    }
+    if (head_len > 0U) {
+        memcpy(cover, head_buf, head_len);
+    }
+    if (tail_len > 0U) {
+        memcpy((uint8_t *)cover + tail_off, tail_buf, tail_len);
+    }
+    free(head_buf);
+    free(tail_buf);
+    return 0;
+}
 
 static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                                 uint32_t prot, uint32_t flags, int fd,
