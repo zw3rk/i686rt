@@ -167,6 +167,9 @@ static void t_setup_backward(i686_ctx_t *ctx, uint32_t slot)
     CHECK(g_win[ctx->eip] == 0xeb || g_win[ctx->eip] == 0xe9);
 }
 
+static void t_setup_cmps_eq(i686_ctx_t *, uint32_t);
+static void t_setup_cmps_ne(i686_ctx_t *, uint32_t);
+
 static void t_run_case(const t_case_t *c)
 {
     i686_ctx_t a, b;
@@ -217,6 +220,14 @@ static void t_run_case(const t_case_t *c)
                 a.exit_reason, b.exit_reason);
     }
     CHECK(a.eip == b.eip);
+    if (c->setup == t_setup_cmps_eq) {
+        /* JZ takes the trap path. INT3 reports EIP past the breakpoint. */
+        CHECK(a.eip == c->slot + 5U && a.exit_reason == I686_EXIT_TRAP);
+        CHECK(a.eflags & I686_EF_ZF);
+    } else if (c->setup == t_setup_cmps_ne) {
+        CHECK(a.eip == c->slot + 3U && a.exit_reason == I686_EXIT_FAULT);
+        CHECK(!(a.eflags & I686_EF_ZF));
+    }
     if (c->setup == t_setup_backward) {
         CHECK(a.eip == c->slot && b.eip == c->slot);
         CHECK(a.exit_reason == I686_EXIT_FAULT && a.exit_arg == 13);
@@ -294,7 +305,7 @@ static void t_setup_cmps_ne(i686_ctx_t *ctx, uint32_t slot)
 {
     (void)ctx;
     t_w32(slot + 0x40U, 0x41C0FFEEU);
-    t_w32(slot + 0x60U, 0x42C0FFEEU);
+    t_w32(slot + 0x60U, 0x41C0FFEFU);
 }
 
 static void t_setup_scas(i686_ctx_t *ctx, uint32_t slot)

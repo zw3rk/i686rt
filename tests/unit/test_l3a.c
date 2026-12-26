@@ -162,7 +162,12 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
     return -1;
 }
 
-static void run_case(const char *name, const case_t *k)
+typedef struct {
+    uint32_t gpr[8];
+    uint32_t flags;
+} outcome_t;
+
+static outcome_t run_case(const char *name, const case_t *k)
 {
     i686_ctx_t c;
     i686_ctx_t ref;
@@ -180,7 +185,7 @@ static void run_case(const char *name, const case_t *k)
         printf("FAIL %s: dbt engine rc=%d (first exit %u/%u ->%08x)\n", name,
                rc, fr, fa, fd);
         g_fail++;
-        return;
+        return (outcome_t){0};
     }
     /* Every instruction before the sentinel must have been emitted: the
      * first block ends declining exactly the 1-byte HLT... */
@@ -204,7 +209,7 @@ static void run_case(const char *name, const case_t *k)
             printf("FAIL %s: data snapshot too large (%zu bytes)\n", name,
                    mem_len);
             g_fail++;
-            return;
+            return (outcome_t){0};
         }
         memcpy(mem_snap, &g_win[k->data_va], mem_len);
     }
@@ -215,7 +220,7 @@ static void run_case(const char *name, const case_t *k)
     if (!sentinel_fault(rc, &ref, k)) {
         printf("FAIL %s: reference rc=%d\n", name, rc);
         g_fail++;
-        return;
+        return (outcome_t){0};
     }
 
     ok = i686_flags_read(&c) == i686_flags_read(&ref) && c.eip == ref.eip;
@@ -239,6 +244,9 @@ static void run_case(const char *name, const case_t *k)
                ref.gpr[1], ref.gpr[2], ref.gpr[3]);
     }
     CHECK(ok);
+    outcome_t result = {.flags = i686_flags_read(&c)};
+    memcpy(result.gpr, c.gpr, sizeof result.gpr);
+    return result;
 }
 
 int main(void)
@@ -265,9 +273,12 @@ int main(void)
     {
         static const uint8_t code[] = {0x01, 0xCB};
         case_t k = {code, sizeof code, CASE_EIP,
-                    {0U, 0U, 0U, 0x7FFFFFFFU, 0U, 0U, 0U, 0U},
+                    {[I686_REG_EBX] = 0x7FFFFFFFU, [I686_REG_ECX] = 1U},
                     0U, 0U, NULL, 0U, 0U};
-        run_case("add ebx,ecx (ovf)", &k);
+        outcome_t out = run_case("add ebx,ecx (ovf)", &k);
+        CHECK(out.gpr[I686_REG_EBX] == 0x80000000U);
+        CHECK((out.flags & (I686_EF_OF | I686_EF_SF | I686_EF_CF)) ==
+              (I686_EF_OF | I686_EF_SF));
     }
     /* 2. add eax,imm32 — unsigned carry out of bit 31 (CF fused). */
     {
@@ -320,9 +331,12 @@ int main(void)
     {
         static const uint8_t code[] = {0x00, 0xD8, 0x08, 0xFC, 0xA8, 0x80};
         case_t k = {code, sizeof code, CASE_EIP,
-                    {0x123400C0U, 0x56780050U, 0U, 0U, 0U, 0U, 0U, 0U},
+                    {[I686_REG_EAX] = 0x123405C0U, [I686_REG_EBX] = 0x5678A050U},
                     0U, 0U, NULL, 0U, 0U};
-        run_case("add al,bl; or ah,bh; test al,0x80", &k);
+        outcome_t out = run_case("add al,bl; or ah,bh; test al,0x80", &k);
+        CHECK(out.gpr[I686_REG_EAX] == 0x1234A510U);
+        CHECK(out.gpr[I686_REG_EBX] == 0x5678A050U);
+        CHECK(out.flags & I686_EF_ZF);
     }
     /* 8. 16-bit ops via 66: carry out of bit 15, imm8 sign-extended. */
     {
@@ -349,18 +363,31 @@ int main(void)
                                        0x69, 0x33, 0x34, 0x12, 0x00, 0x00};
         static const uint32_t data[] = {3U};
         case_t k = {code, sizeof code, CASE_EIP,
-                    {0U, 0U, 7U, 3U, 0U, 0U, 0U, 0U},
+                    {[I686_REG_ECX] = 7U, [I686_REG_EBX] = 3U},
                     0U, 0U, data, 1U, 21U};
-        run_case("imul 2/3-op + mem", &k);
+        outcome_t out = run_case("imul 2/3-op + mem", &k);
+        CHECK(out.gpr[I686_REG_EBX] == 21U);
+        CHECK(out.gpr[I686_REG_EAX] == 2100U);
+        CHECK(out.gpr[I686_REG_ESI] == 3U * 0x1234U);
     }
     /* 11. imul eax,ebx overflow (CF=OF=1, result truncated) and a
      *     16-bit imul with the same rule. */
     {
         static const uint8_t code[] = {0x0F, 0xAF, 0xC3, 0x66, 0x0F, 0xAF, 0xD9};
         case_t k = {code, sizeof code, CASE_EIP,
-                    {0x40000000U, 0U, 0x300U, 4U, 0U, 0U, 0U, 0U},
+                    {[I686_REG_EAX] = 0x40000000U, [I686_REG_EBX] = 4U,
+                     [I686_REG_ECX] = 0x3000U},
                     0U, 0U, NULL, 0U, 0U};
-        run_case("imul ovf 32/16", &k);
+        /* Observe the first product before the 16-bit IMUL replaces flags. */
+        k.clen = 3U;
+        outcome_t out = run_case("imul ovf 32", &k);
+        CHECK(out.gpr[I686_REG_EAX] == 0U);
+        CHECK((out.flags & (I686_EF_CF | I686_EF_OF)) == (I686_EF_CF | I686_EF_OF));
+        k.clen = sizeof code;
+        out = run_case("imul ovf 32/16", &k);
+        CHECK(out.gpr[I686_REG_EAX] == 0U);
+        CHECK(out.gpr[I686_REG_EBX] == 0xC000U);
+        CHECK((out.flags & (I686_EF_CF | I686_EF_OF)) == (I686_EF_CF | I686_EF_OF));
     }
     /* 12. shl eax,4; shr ebx,1 (OF=MSB src); sar ecx,31; shl al,9
      *     (cnt > width: CF=0, res=0); 66 shr ax,1. */
@@ -369,9 +396,13 @@ int main(void)
                                        0xC1, 0xF9, 0x1F, 0xC0, 0xE0, 0x09,
                                        0x66, 0xD1, 0xE8};
         case_t k = {code, sizeof code, CASE_EIP,
-                    {0x12345678U, 0x80000001U, 0xF0000001U, 0U, 0U, 0U, 0U, 0U},
+                    {[I686_REG_EAX] = 0x12345678U, [I686_REG_EBX] = 0x80000001U,
+                     [I686_REG_ECX] = 0xF0000001U},
                     0U, 0U, NULL, 0U, 0U};
-        run_case("shl/shr/sar imm", &k);
+        outcome_t out = run_case("shl/shr/sar imm", &k);
+        CHECK(out.gpr[I686_REG_EAX] == 0x23453380U);
+        CHECK(out.gpr[I686_REG_EBX] == 0x40000000U);
+        CHECK(out.gpr[I686_REG_ECX] == UINT32_MAX);
     }
     /* 13. add eax,[ebx+esi*4+0x40] — SIB scale+index+disp8 EA. */
     {
