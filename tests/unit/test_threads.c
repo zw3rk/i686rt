@@ -613,7 +613,10 @@ static void shared_memory(void)
     if (which == FILE_FUTEX) {
         char name[] = "_build/shared-futex-XXXXXX";
         int fd = mkstemp(name);
-        REQUIRE(fd >= 0 && !unlink(name) && !ftruncate(fd, 0x4000));
+        REQUIRE(fd >= 0);
+        int sized = ftruncate(fd, 0x4000);
+        REQUIRE(!unlink(name));
+        REQUIRE(!sized);
         REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x4000, 3, 0x11, fd, 0) == 0x10000);
         REQUIRE(rt32_vm_mmap2(&leader, 0x20000, 0x4000, 3, 0x11, fd, 0) == 0x20000);
         REQUIRE(!close(fd));
