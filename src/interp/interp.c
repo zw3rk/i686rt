@@ -479,19 +479,11 @@ int i686_interp_step(i686_ctx_t *ctx)
 
     i686_vm32_exec_enter(ctx);
     if (x86_decode(ctx, ctx->eip, &insn) != 0) {
-        uint32_t b;
         i686_vm32_exec_leave();
         ctx->exit_reason = I686_EXIT_UNDEF;
         ctx->exit_arg = 0;
         if (ctx->bridge) return I686_EXIT_UNDEF;
         diag("undecodable instruction", ctx, 0);
-        (void)fprintf(stderr, "BYTES %08x:", ctx->eip);
-        for (b = 0U; b < 16U; b++) {
-            (void)fprintf(stderr, " %02x",
-                          *(const volatile uint8_t *)i686_guest_ptr(ctx,
-                                                                    ctx->eip + b));
-        }
-        (void)fprintf(stderr, "\n");
         return I686_EXIT_UNDEF;
     }
     if (insn.pfx_lock != 0U && !x86_lock_legal(&insn)) {
@@ -676,7 +668,6 @@ run_loop:
         s_saved_lazy_width = ctx->lazy_width;
         i686_vm32_exec_enter(ctx);
         if (x86_decode(ctx, ctx->eip, &insn) != 0) {
-            uint32_t b;
             i686_vm32_exec_leave();
             ctx->exit_reason = I686_EXIT_UNDEF;
             ctx->exit_arg = 0;
@@ -689,13 +680,6 @@ run_loop:
                 }
             }
             diag("undecodable instruction", ctx, 0);
-            (void)fprintf(stderr, "BYTES %08x:", ctx->eip);
-            for (b = 0U; b < 16U; b++) {
-                (void)fprintf(stderr, " %02x",
-                              *(const volatile uint8_t *)i686_guest_ptr(ctx,
-                                                                        ctx->eip + b));
-            }
-            (void)fprintf(stderr, "\n");
             return I686_EXIT_UNDEF;
         }
         if (insn.pfx_lock != 0U && !x86_lock_legal(&insn)) {
