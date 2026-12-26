@@ -341,7 +341,7 @@ U3_TEST_SRCS := tests/unit/test_u3_sites.c src/dbt/aot/aot.c \
         src/vm/vm32.c src/vm/vm_shared.c src/vm/vm_file.c src/rt32/rt32_vm.c src/rt32/rt32_vm_mmap.c \
         src/os/backend_linux.c src/os/backend_linux_sys.c \
         src/os/backend_darwin.c src/os/backend_darwin_io.c \
-        src/os/backend_darwin_net.c src/os/backend_darwin_epoll.c
+        src/os/backend_darwin_net.c src/os/backend_darwin_epoll.c src/os/darwin_futex.c
 
 test-u3: ## Build and run the Wave U3 host check (must print U3-I686 OK)
 	@mkdir -p $(BUILD_DIR)

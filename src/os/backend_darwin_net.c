@@ -18,7 +18,7 @@
 #include "os/host_errno.h"
 #include "os/backend.h"
 #include "os/backend_futex_time.h"
-#include "os/sys_misc_epoll.h"
+#include "os/darwin_futex.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -368,6 +368,9 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *addr, const rt_futex_key_t *
         int err = futex_deadline(timeout, is_abs_timeout, clk, &deadline);
         if (err) return err;
     }
+    if (key && key->kind != RT_FUTEX_KEY_PRIVATE)
+        return i686_shared_wait(addr, NULL, key, value, bitset, clk,
+                                timeout ? &deadline : NULL, ws, expected_seq);
     struct darwin_waiter w = {.key = futex_key(addr, key), .mask = bitset};
     i686_spin_lock(&queue_lock);
     if (atomic_load(addr) != value) {
@@ -409,6 +412,8 @@ static int64_t wake_or_move(_Atomic uint32_t *addr, rt_futex_key_t from,
                             int moves, const uint32_t *cmp)
 {
     if (!mask || wakes < 0 || moves < 0) return -EINVAL;
+    if (from.kind != RT_FUTEX_KEY_PRIVATE)
+        return i686_shared_wake(addr, NULL, &from, mask, wakes, to, moves, cmp);
     int64_t count = 0;
     i686_spin_lock(&queue_lock);
     if (cmp && atomic_load(addr) != *cmp) {

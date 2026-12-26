@@ -40,6 +40,12 @@
 #include <sys/mman.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#include "os/darwin_futex.h"
+#include "rt32/rt32_vm_internal.h"
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include "os/backend.h"
 #include "os/backend_futex_time.h"
 #include "os/wake_signal.h"
@@ -370,7 +376,71 @@ static int vm32_futex_load_u32(i686_ctx_t *ctx, uint32_t gva, uint32_t *out)
     return 0;
 }
 
-long i686_vm32_futex_wake(i686_ctx_t *ctx, uint32_t uaddr, uint32_t max_wake,
+#ifdef __APPLE__
+/* A shared file can have multiple guest mappings. Anonymous mappings
+ * retain the same Mach object and byte offset across fork and remap. */
+static int shared_key(i686_ctx_t *ctx, uint32_t va, rt_futex_key_t *key)
+{
+    if (!ctx || !ctx->vm_host_page) return 0;
+    *key = (rt_futex_key_t){.kind = RT_FUTEX_KEY_SHARED_FILE};
+    rt32_vm_lock_acquire();
+    int shared = i686_vm32_shared_file(va, &key->mount_id, &key->owner_id,
+                                        &key->offset);
+    if (!shared) {
+        i686_vm32_subpage_lock();
+        uintptr_t word = (uintptr_t)i686_vm32_shared_word(ctx, va);
+        if (word) {
+            mach_vm_address_t start = word;
+            mach_vm_size_t size;
+            natural_t depth = 0;
+            vm_region_submap_info_data_64_t info;
+            mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
+            kern_return_t rc = mach_vm_region_recurse(mach_task_self(), &start,
+                &size, &depth, (vm_region_recurse_info_t)&info, &n);
+            if (rc == KERN_SUCCESS && start <= word && !info.is_submap) {
+                key->kind = RT_FUTEX_KEY_SHARED_ANON;
+                key->owner_id = info.object_id;
+                key->offset = info.offset + word - start;
+                shared = 1;
+            } else shared = -EFAULT;
+        }
+        i686_vm32_subpage_unlock();
+    }
+    rt32_vm_lock_release();
+    return shared;
+}
+
+static long shared_futex(i686_ctx_t *ctx, uint32_t va, uint32_t op,
+                         uint32_t val, const struct timespec *timeout,
+                         uint32_t val2, uint32_t va2, uint32_t val3,
+                         const rt_futex_key_t *key)
+{
+    i686_futex_guest_t guest = {ctx, va, vm32_futex_load_u32};
+    uint32_t cmd = op & 127U;
+    if (cmd == 0 || cmd == 9) {
+        clockid_t clk = op & 256U ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+        struct timespec end;
+        if (timeout) {
+            int rc = futex_deadline(timeout, cmd == 9, clk, &end);
+            if (rc) return rc;
+        }
+        return i686_shared_wait(NULL, &guest, key, val, cmd == 9 ? val3 : UINT32_MAX,
+                                clk, timeout ? &end : NULL, NULL, 0);
+    }
+    if (cmd == 1 || cmd == 10)
+        return i686_shared_wake(NULL, &guest, key, cmd == 10 ? val3 : UINT32_MAX,
+                                (int)val, NULL, 0, NULL);
+    if (cmd == 3 || cmd == 4) {
+        rt_futex_key_t to;
+        if (shared_key(ctx, va2, &to) <= 0) return -EINVAL;
+        return i686_shared_wake(NULL, &guest, key, UINT32_MAX, (int)val, &to,
+                                (int)val2, cmd == 4 ? &val3 : NULL);
+    }
+    return i686_host_error(ENOSYS);
+}
+#endif
+
+static long local_wake(i686_ctx_t *ctx, uint32_t uaddr, uint32_t max_wake,
                           uint32_t bitset)
 {
     unsigned i;
@@ -394,6 +464,19 @@ long i686_vm32_futex_wake(i686_ctx_t *ctx, uint32_t uaddr, uint32_t max_wake,
     }
     (void)pthread_mutex_unlock(&s_futex_mtx);
     return woken;
+}
+
+/* Robust lists do not say whether FUTEX_PRIVATE_FLAG was used. */
+long i686_vm32_futex_wake(i686_ctx_t *ctx, uint32_t va, uint32_t count, uint32_t mask)
+{
+#ifdef __APPLE__
+    rt_futex_key_t key;
+    if (shared_key(ctx, va, &key) > 0) {
+        long rc = i686_shared_wake(NULL, NULL, &key, mask, (int)count, NULL, 0, NULL);
+        if (rc) return rc;
+    }
+#endif
+    return local_wake(ctx, va, count, mask);
 }
 
 /* The backend can own locks and private waiter records. Retain one
@@ -429,6 +512,16 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
                      uint32_t val2, uint32_t uaddr2, uint32_t val3)
 {
     uint32_t cmd = op & 0x7Fu;
+#ifdef __APPLE__
+    if (uaddr & 3U) return -EINVAL;
+    if (!(op & 128U)) {
+        rt_futex_key_t key;
+        int shared = shared_key(ctx, uaddr, &key);
+        if (shared < 0) return shared;
+        if (shared) return shared_futex(ctx, uaddr, op, val, timeout,
+                                        val2, uaddr2, val3, &key);
+    }
+#endif
     switch (cmd) {
     case 0u:   /* FUTEX_WAIT */
     case 9u: { /* FUTEX_WAIT_BITSET */
@@ -484,7 +577,7 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
     }
     case 1u:  /* FUTEX_WAKE */
     case 10u: /* FUTEX_WAKE_BITSET */
-        return i686_vm32_futex_wake(ctx, uaddr, val,
+        return local_wake(ctx, uaddr, val,
                                     (cmd == 10u) ? val3 : 0xFFFFFFFFu);
     case 3u:   /* FUTEX_REQUEUE */
     case 4u: { /* FUTEX_CMP_REQUEUE */

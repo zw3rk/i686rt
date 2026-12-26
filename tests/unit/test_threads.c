@@ -82,7 +82,7 @@ enum scenario { GROUP, LEADER, GUARD, ALTSTACK, RECLAIM, ROBUST, RACE, NOHANG,
                 SIG_FRAME, RT_FRAME, NODEFER, PWAIT, PI32, PI64,
                 ORIGIN, HANDLER, PSELECT, PREWAIT, ALARM, RESTART, RESTART_READ, RESTART_WRITE,
                 RESTART_WAIT, AUTO_STACK, NEST_STACK, EXEC_ROBUST,
-                BAD_CLONE, VM_CLONE, SHARED_FUTEX };
+                BAD_CLONE, VM_CLONE, SHARED_FUTEX, FILE_FUTEX };
 static enum scenario which;
 
 #define REQUIRE(expr) do { if (!(expr)) { \
@@ -610,8 +610,17 @@ static void shared_memory(void)
 {
     leader.region_count = 0;
     REQUIRE(!i686_vm32_init(&leader, UINT64_MAX));
-    uint32_t flags = which == SHARED_FUTEX ? 0x31 : 0x32;
-    REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x4000, 3, flags, -1, 0) == 0x10000);
+    if (which == FILE_FUTEX) {
+        char name[] = "_build/shared-futex-XXXXXX";
+        int fd = mkstemp(name);
+        REQUIRE(fd >= 0 && !unlink(name) && !ftruncate(fd, 0x4000));
+        REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x4000, 3, 0x11, fd, 0) == 0x10000);
+        REQUIRE(rt32_vm_mmap2(&leader, 0x20000, 0x4000, 3, 0x11, fd, 0) == 0x20000);
+        REQUIRE(!close(fd));
+    } else {
+        uint32_t flags = which == SHARED_FUTEX ? 0x31 : 0x32;
+        REQUIRE(rt32_vm_mmap2(&leader, 0x10000, 0x4000, 3, flags, -1, 0) == 0x10000);
+    }
     _Atomic uint32_t *data = i686_guest_ptr(&leader, 0x10000);
     uint32_t *timeout = i686_guest_ptr(&leader, 0x10100);
     timeout[0] = 1;
@@ -621,7 +630,10 @@ static void shared_memory(void)
     if (!pid) {
         alarm(3);
         atomic_store(data, 42);
-        if (which == SHARED_FUTEX)
+        if (which == FILE_FUTEX) {
+            leader.gpr[I686_REG_EBP] = 1;
+            REQUIRE(!invoke(&leader, I686__NR_futex, 0x10004, 9, 0, 0));
+        } else if (which == SHARED_FUTEX)
             REQUIRE(!invoke(&leader, I686__NR_futex, 0x10004, 0, 0, 0x10100));
         else {
             while (atomic_load(data) != 43) (void)sched_yield();
@@ -633,7 +645,22 @@ static void shared_memory(void)
     for (int i = 0; i < 500 && atomic_load(data) != 42; ++i) nanosleep(&delay, NULL);
     bool visible = atomic_load(data) == 42;
     long woke = 0;
-    if (which == SHARED_FUTEX) {
+    if (which == FILE_FUTEX) {
+        /* Requeue proves admission before testing the private and bitset
+         * exclusions. The waker knows only the second file mapping. */
+        leader.gpr[I686_REG_EDI] = 0x20008;
+        long moved = 0;
+        for (int i = 0; i < 500 && !moved; ++i) {
+            moved = invoke(&leader, I686__NR_futex, 0x20004, 3, 0, 1);
+            if (!moved) nanosleep(&delay, NULL);
+        }
+        REQUIRE(moved == 1);
+        REQUIRE(!invoke(&leader, I686__NR_futex, 0x20008, 129, 1, 0));
+        leader.gpr[I686_REG_EBP] = 2;
+        REQUIRE(!invoke(&leader, I686__NR_futex, 0x20008, 10, 1, 0));
+        leader.gpr[I686_REG_EBP] = 1;
+        woke = invoke(&leader, I686__NR_futex, 0x20008, 10, 1, 0);
+    } else if (which == SHARED_FUTEX) {
         for (int i = 0; i < 500 && !woke; ++i) {
             woke = invoke(&leader, I686__NR_futex, 0x10004, 1, 1, 0);
             if (!woke) nanosleep(&delay, NULL);
@@ -643,7 +670,7 @@ static void shared_memory(void)
     int status;
     REQUIRE(waitpid((pid_t)pid, &status, 0) == pid);
     REQUIRE(visible && WIFEXITED(status) && WEXITSTATUS(status) == 7);
-    REQUIRE(which == SHARED_FUTEX ? woke == 1 : atomic_load(data) == 44);
+    REQUIRE(which != VM_CLONE ? woke == 1 : atomic_load(data) == 44);
     if (which == VM_CLONE) {
         pid_t ordinary = fork();
         REQUIRE(ordinary >= 0);
@@ -681,13 +708,15 @@ static void run_case(void)
 #endif
     switch (which) {
     case BAD_CLONE: {
-        uint32_t bad[] = { I686_CLONE_VM | I686_CLONE_THREAD, I686_CLONE_THREAD,
+        uint32_t bad[] = { flags | 0x10000000U, flags | 0x20000000U,
+                           I686_CLONE_FS | 0x20000U, I686_CLONE_FS | 0x10000000U,
+                           I686_CLONE_VM | I686_CLONE_THREAD, I686_CLONE_THREAD,
                            I686_CLONE_SIGHAND, I686_CLONE_THREAD | I686_CLONE_SIGHAND };
         for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
             REQUIRE(invoke(&leader, I686__NR_clone, bad[i], 0, 0, 0) == -EINVAL);
         return;
     }
-    case VM_CLONE: case SHARED_FUTEX:
+    case VM_CLONE: case SHARED_FUTEX: case FILE_FUTEX:
         shared_memory();
         return;
     case EXEC_ROBUST:
@@ -796,11 +825,11 @@ int main(void)
         "SI_TKILL", "handler state", "pselect6 wake race", "pending futex",
         "alarm EINTR", "alarm SA_RESTART", "read restart", "write restart",
         "wait4 restart", "autodisarm", "nested altstack", "exec robust",
-        "invalid clone", "shared VM clone", "process shared futex"
+        "invalid clone", "shared VM clone", "process shared futex", "file alias futex"
     };
     int failures = 0;
     /* Keep terminal syscalls and registry state isolated per scenario. */
-    for (which = GROUP; which <= SHARED_FUTEX; ++which) {
+    for (which = GROUP; which <= FILE_FUTEX; ++which) {
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
