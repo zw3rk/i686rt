@@ -304,22 +304,30 @@ if [ "$_t0" != "0" ] && [ "$_t1" != "0" ]; then _ms=$((_t1 - _t0)); fi
 parity_row "host" "darwin" "lane-files" "check" "$_st" "$_ms" "$_det"
 
 # --- guest execution parity (darwin legs) ---
-if [ -x "$ROOT/_build/hello" ]; then
+require_guest() {
+    if [ -x "${3:-$ROOT/_build/$2}" ]; then
+        return 0
+    fi
+    parity_row "i686" "$1" "$2" "check" "GAP" "0" "missing guest $2"
+    return 1
+}
+
+if require_guest darwin hello; then
     run_engine "i686" "darwin" "hello" "interp" "$ROOT/_build/hello" "hello"
     run_engine "i686" "darwin" "hello" "dbt" "$ROOT/_build/hello" "hello"
     run_difftest "i686" "darwin" "hello" "$ROOT/_build/hello"
 fi
-if [ -x "$ROOT/_build/test_p1_isa" ]; then
+if require_guest darwin test_p1_isa; then
     run_engine "i686" "darwin" "test_p1_isa" "interp" "$ROOT/_build/test_p1_isa" "test_p1_isa"
     run_engine "i686" "darwin" "test_p1_isa" "dbt" "$ROOT/_build/test_p1_isa" "test_p1_isa"
     run_difftest "i686" "darwin" "test_p1_isa" "$ROOT/_build/test_p1_isa"
 fi
-if [ -x "$ROOT/_build/test_h1_smc" ]; then
+if require_guest darwin test_h1_smc; then
     run_engine "i686" "darwin" "test_h1_smc" "interp" "$ROOT/_build/test_h1_smc" "test_h1_smc"
     run_engine "i686" "darwin" "test_h1_smc" "dbt" "$ROOT/_build/test_h1_smc" "test_h1_smc"
     run_difftest "i686" "darwin" "test_h1_smc" "$ROOT/_build/test_h1_smc"
 fi
-if [ -x "$ROOT/_build/test_p5_fpu_sse" ]; then
+if require_guest darwin test_p5_fpu_sse; then
     run_p5 "i686" "darwin" "interp"
     run_p5 "i686" "darwin" "interp" "--x87-80"
     run_p5 "i686" "darwin" "dbt"
@@ -330,7 +338,7 @@ if [ -x "$ROOT/_build/test_p5_fpu_sse" ]; then
 fi
 # --- Wave C2 uniform categories (darwin legs) ---
 # p2_libc: static libc guest (printf/qsort/malloc/fileio).
-if [ -x "$ROOT/_build/test_p2_libc" ]; then
+if require_guest darwin test_p2_libc; then
     run_engine "i686" "darwin" "test_p2_libc" "interp" "$ROOT/_build/test_p2_libc" "test_p2_libc"
     run_engine "i686" "darwin" "test_p2_libc" "dbt" "$ROOT/_build/test_p2_libc" "test_p2_libc"
     run_difftest "i686" "darwin" "test_p2_libc" "$ROOT/_build/test_p2_libc"
@@ -341,7 +349,7 @@ fi
 # EQUAL cannot gate it.  (I686RT_TRACE_NO_T keeps per-insn T lines out
 # of long-loop traces; the ITIMER_REAL bridge in sys_time.c keeps the
 # guest alarm(1) alive under slow/traced execution.)
-if [ -x "$ROOT/_build/p3_torture" ]; then
+if require_guest darwin p3_torture; then
     run_engine "i686" "darwin" "p3_torture" "interp" "$ROOT/_build/p3_torture" "p3_torture"
     run_engine "i686" "darwin" "p3_torture" "dbt" "$ROOT/_build/p3_torture" "p3_torture"
     run_diffout "i686" "darwin" "p3_torture" "$ROOT/_build/p3_torture"
@@ -352,7 +360,7 @@ fi
 # too and belongs to Lane C2-1).  Trace difftest is stdout+rc parity:
 # the testthread teardown order is thread-timing nondeterministic
 # (proven dbt-vs-dbt divergence), so trace EQUAL cannot gate it.
-if [ -x "$ROOT/_build/tcg_smoke" ]; then
+if require_guest darwin tcg_smoke; then
     run_engine "i686" "darwin" "tcg_smoke" "interp" "$ROOT/_build/tcg_smoke" "tcg_smoke" "4096"
     run_engine "i686" "darwin" "tcg_smoke" "dbt" "$ROOT/_build/tcg_smoke" "tcg_smoke" "4096"
     run_diffout "i686" "darwin" "tcg_smoke" "$ROOT/_build/tcg_smoke" "4096"
@@ -361,7 +369,7 @@ fi
 # stdout+rc parity (catalogue: difftest where single-thread/supported):
 # the thread signal/futex interleave is timing-nondeterministic (proven
 # same-engine divergence), so trace EQUAL cannot gate it.
-if [ -x "$ROOT/_build/test_p4_threads_signals" ]; then
+if require_guest darwin test_p4_threads_signals; then
     run_engine "i686" "darwin" "test_p4_threads_signals" "interp" "$ROOT/_build/test_p4_threads_signals" "test_p4_threads_signals"
     run_engine "i686" "darwin" "test_p4_threads_signals" "dbt" "$ROOT/_build/test_p4_threads_signals" "test_p4_threads_signals"
     run_diffout "i686" "darwin" "test_p4_threads_signals" "$ROOT/_build/test_p4_threads_signals"
@@ -378,12 +386,12 @@ fi
 # h4_cxx: C++17 exceptions/RTTI/threads guest.  Trace difftest is
 # stdout+rc parity: the cxx thread futex order is timing-nondeterministic
 # (proven dbt-vs-dbt divergence), so trace EQUAL cannot gate it.
-if [ -x "$ROOT/_build/test_h4_cxx" ]; then
+if require_guest darwin test_h4_cxx; then
     run_engine "i686" "darwin" "test_h4_cxx" "interp" "$ROOT/_build/test_h4_cxx" "test_h4_cxx"
     run_engine "i686" "darwin" "test_h4_cxx" "dbt" "$ROOT/_build/test_h4_cxx" "test_h4_cxx"
     run_diffout "i686" "darwin" "test_h4_cxx" "$ROOT/_build/test_h4_cxx"
 fi
-if [ -x "$BENCH_I686" ]; then
+if require_guest darwin bench-i686-smoke "$BENCH_I686"; then
     run_engine "i686" "darwin" "bench-i686-smoke" "interp" "$BENCH_I686" "bench-i686-smoke" "--smoke"
     run_engine "i686" "darwin" "bench-i686-smoke" "dbt" "$BENCH_I686" "bench-i686-smoke" "--smoke"
     # Bench difftest via CRC parity (the trace harness diverges on timing
@@ -409,17 +417,17 @@ if [ "$DO_HL" -eq 1 ]; then
     if [ ! -x "$HL_BIN" ] || [ ! -x "$RT_LINUX" ]; then
         parity_row "i686" "hl" "hl-leg" "dbt" "GAP" "0" "missing hl or linux translator"
     else
-        if [ -x "$ROOT/_build/hello" ]; then
+        if require_guest hl hello; then
             run_engine "i686" "hl" "hello" "interp" "$ROOT/_build/hello" "hello"
             run_engine "i686" "hl" "hello" "dbt" "$ROOT/_build/hello" "hello"
             run_difftest "i686" "hl" "hello" "$ROOT/_build/hello"
         fi
-        if [ -x "$ROOT/_build/test_p1_isa" ]; then
+        if require_guest hl test_p1_isa; then
             run_engine "i686" "hl" "test_p1_isa" "interp" "$ROOT/_build/test_p1_isa" "test_p1_isa"
             run_engine "i686" "hl" "test_p1_isa" "dbt" "$ROOT/_build/test_p1_isa" "test_p1_isa"
             run_difftest "i686" "hl" "test_p1_isa" "$ROOT/_build/test_p1_isa"
         fi
-        if [ -x "$BENCH_I686" ]; then
+        if require_guest hl bench-i686-smoke "$BENCH_I686"; then
             run_engine "i686" "hl" "bench-i686-smoke" "interp" "$BENCH_I686" "bench-i686-smoke" "--smoke"
             run_engine "i686" "hl" "bench-i686-smoke" "dbt" "$BENCH_I686" "bench-i686-smoke" "--smoke"
         fi

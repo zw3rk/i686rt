@@ -12,7 +12,8 @@ cat > "$d/runner" <<'RUN'
 case "$*" in
     *busybox-i686*) if [ "${RC2:-}" = 1 ]; then echo "$OUTPUT"; exit "$STATUS"; fi
                     echo ok; exit 0 ;;
-    *test_p5_fpu_sse*) case "$1" in
+    *test_p5_fpu_sse*) printf '%s\n' "$1" >> "$TMPDIR/modes" || exit 78
+        case "$1" in
         --x87-64) grep -E '^(CASE |DONE)' tests/golden/p5.txt ;;
         --x87-80) grep -E '^(CASE |DONE)' tests/golden/p5_x87_80.txt ;;
         *) exit 78 ;;
@@ -48,7 +49,10 @@ if ! "$MAKE" -n --no-print-directory BUILD_DIR="$d" HL_BIN="$d/runner" test-p4-h
      grep -Fq 'tests/test_p4_glibc.c'; then
     echo 'missing P4 dynamic glibc fixture rule'; failed=1
 fi
-if ! run test-p5-lima >"$d/log" 2>&1; then
+printf '%s\n' --x87-64 --x87-80 > "$d/expected-modes"
+if ! run test-p5-lima >"$d/log" 2>&1 ||
+   ! LC_ALL=C sort "$d/modes" > "$d/actual-modes" ||
+   ! cmp -s "$d/expected-modes" "$d/actual-modes"; then
     echo 'P5 must explicitly select both x87 modes'; failed=1
 fi
 for target in test-p2-lima test-p2-busybox-oracle; do
@@ -62,7 +66,10 @@ for target in test-p2-lima test-p2-busybox-oracle; do
         echo "$target accepted missing ok"; failed=1
     fi
 done
-for target in test-p1-lima test-p1-hl test-p4-hl test-p3-lima; do
+if ! run -n test-p1-fixture | grep -Fq 'tools/run_i386.sh alpine:3.20'; then
+    echo 'missing bounded P1 oracle'; failed=1
+fi
+for target in test-p1-fixture test-p1-lima test-p1-hl test-p4-hl test-p3-lima; do
     OUTPUT=PASS STATUS=0 run "$target" >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
     if OUTPUT=PASS STATUS=7 run "$target" >"$d/log" 2>&1; then
         echo "$target accepted failing exit"; failed=1
@@ -83,5 +90,33 @@ for flag in -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -pedantic -Wall -Wextra -Werr
         *" $flag "*) ;;
         *) echo "missing $flag with user CFLAGS"; failed=1 ;;
     esac
+done
+sh tests/run_c2_fixtures.sh --list > "$d/standalone"
+if grep -Fxq c2_rt32_pthread_cancel_repro "$d/standalone" ||
+   ! grep -Fxq c2_futex_pi "$d/standalone"; then
+    echo "incorrect C2 standalone fixture discovery"; failed=1
+fi
+# Drive the guest section against an empty build without calling a translator
+# or requiring other repositories. Every required input must leave a GAP row.
+sed -n '/^# --- guest execution parity/,/^# --- AOT cache/p' tests/parity_suite.sh > "$d/guests.sh"
+(
+    ROOT=$TMPDIR
+    DO_HL=1
+    BENCH_I686=$ROOT/missing-bench
+    HL_BIN=$ROOT/runner
+    RT_LINUX=$ROOT/runner
+    parity_row() { printf '%s %s %s\n' "$2" "$3" "$5"; }
+    . "$ROOT/guests.sh"
+) > "$d/rows"
+for guest in hello test_p1_isa test_h1_smc test_p5_fpu_sse test_p2_libc p3_torture \
+             tcg_smoke test_p4_threads_signals test_p5_dyn test_h4_cxx bench-i686-smoke; do
+    if ! grep -Fxq "darwin $guest GAP" "$d/rows"; then
+        echo "missing Darwin GAP for $guest"; failed=1
+    fi
+done
+for guest in hello test_p1_isa bench-i686-smoke; do
+    if ! grep -Fxq "hl $guest GAP" "$d/rows"; then
+        echo "missing hl GAP for $guest"; failed=1
+    fi
 done
 exit "$failed"

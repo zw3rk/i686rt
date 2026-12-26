@@ -15,8 +15,8 @@
 # every pass/fail/timeout/error (only containers owned by this script
 # are touched).
 #
-# Usage: tests/run_c2_fixtures.sh [fixture-name ...]
-#   (no arguments = all tests/c2_*.c fixtures)
+# Usage: tests/run_c2_fixtures.sh [--list | fixture-name ...]
+#   (no arguments = all standalone fixtures, --list prints their names)
 #
 # Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
 # SPDX-License-Identifier: Apache-2.0
@@ -30,6 +30,21 @@ IMAGE=alpine:3.20
 CCPKG="gcc musl-dev"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# The preserved libc-test reproducer needs test.h and the libc-test
+# support library. Its actual test is driven by run_c2_libctest.sh.
+standalone_fixtures() {
+    for src in "$ROOT"/tests/c2_*.c; do
+        case ${src##*/} in c2_rt32_pthread_cancel_repro.c) continue ;; esac
+        name=${src##*/}
+        printf '%s\n' "${name%.c}"
+    done
+}
+
+if [ "${1:-}" = --list ]; then
+    standalone_fixtures
+    exit 0
+fi
+FIXTURES=${*:-$(standalone_fixtures)}
 BUILD=$ROOT/_build
 OUT=$BUILD/c2-fixtures
 CID=$OUT/cids
@@ -72,17 +87,12 @@ run_bounded() {
 }
 
 # --- 1. build all requested fixtures in ONE bounded 386 container -----
-FIXTURES=${*:-}
-if [ -z "$FIXTURES" ]; then
-    FIXTURES=$(cd "$ROOT/tests" && LC_ALL=C ls c2_*.c | sed 's/\.c$//')
-fi
-
 clean_build() { c2_clean c2-fix-build; }
 trap 'clean_build; true' EXIT
 clean_build
 build_cmd="apk add -q $CCPKG >/dev/null"
 for f in $FIXTURES; do
-    build_cmd="$build_cmd && cc -std=gnu11 -O1 -static -o /w/_build/c2-fixtures/$f /w/tests/$f.c"
+    build_cmd="$build_cmd && cc -pipe -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror=vla -pedantic -O1 -static -o /w/_build/c2-fixtures/$f /w/tests/$f.c"
 done
 echo "c2-fixtures: building $FIXTURES (linux/386 oracle, static musl)"
 rm -f "$CID/c2-fix-build.cid"

@@ -241,25 +241,30 @@ static void t3_waiter_wake(void)
 
 /* ---- 4. CMP_REQUEUE: val2 (nr_requeue) rides i386 arg4 ---- */
 
-static volatile long t4_rc;
 static void *t4_body(void *arg)
 {
-    (void)arg;
-    t4_rc = fx(&w_cond, FUTEX_WAIT | FUTEX_PRIVATE, 0, NULL, NULL, 0);
+    long *rc = arg;
+    struct fx_ts timeout;
+    rel_ts(&timeout, 5000);
+    *rc = fx(&w_cond, FUTEX_WAIT | FUTEX_PRIVATE, 0, &timeout, NULL, 0);
     return NULL;
 }
 
 static void t4_cmp_requeue(void)
 {
-    struct fx_ts wake_ts;
+    long results[2] = {-1, -1};
     long r;
 
     w_cond = 0u;
     w_cond2 = 0u;
-    rel_ts(&wake_ts, 5000); /* each waiter's own escape bound */
     pthread_t th[2];
     for (int i = 0; i < 2; i++) {
-        pthread_create(&th[i], NULL, t4_body, NULL);
+        int rc = pthread_create(&th[i], NULL, t4_body, &results[i]);
+        if (rc != 0) {
+            fail("cmp_requeue create", rc, 0);
+            if (i && pthread_join(th[0], NULL) != 0) _exit(1);
+            return;
+        }
     }
     struct timespec ms50 = { 0, 50 * 1000 * 1000 };
     nanosleep(&ms50, NULL);
@@ -278,10 +283,13 @@ static void t4_cmp_requeue(void)
         fail("cmp_requeue wake on target", r, 1);
     }
     for (int i = 0; i < 2; i++) {
-        pthread_join(th[i], NULL);
-    }
-    if (t4_rc != 0) {
-        fail("cmp_requeue waiter rc", t4_rc, 0);
+        int rc = pthread_join(th[i], NULL);
+        if (rc != 0) {
+            fail("cmp_requeue join", rc, 0);
+            _exit(1); /* The waiter may still own a pointer into results. */
+        }
+        if (results[i] != 0)
+            fail(i ? "cmp_requeue waiter 1" : "cmp_requeue waiter 0", results[i], 0);
     }
 }
 

@@ -9,9 +9,8 @@
  * libc-test is MIT licensed (Copyright (c) 2005-2013 libc-test AUTHORS,
  * see COPYRIGHT in the libc-test tree).
  *
- * Build (linux/386 oracle, alpine gcc, static musl):
- *   cc -std=gnu11 -O1 -static -o pthread_cancel-static.exe \
- *        tests/c2_rt32_pthread_cancel_repro.c
+ * Requires the libc-test headers and support objects. Run the original
+ * in its source tree with tests/run_c2_libctest.sh functional/pthread_cancel.
  * Fails under i686rt (guest call/ret to eip=0) once the translator gets
  * past the C2 cancel/futex defects; sequence in the evidence doc.
  */

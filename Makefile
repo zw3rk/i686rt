@@ -118,7 +118,8 @@ $(BUILD_DIR)/test_p1_isa: tests/test_p1_isa.c tests/test_p1_isa_cases.c tests/te
 	tools/build_fixture.sh $< $@
 
 test-p1-fixture: fixtures ## Run test_p1_isa under the native i386 docker oracle (must print PASS)
-	docker run --rm --platform linux/386 -v "$(CURDIR)/$(BUILD_DIR)":/w alpine:3.20 /w/test_p1_isa
+	@set -eu; out=$$(tools/run_i386.sh alpine:3.20 "$(BUILD_DIR)/test_p1_isa"); \
+	printf '%s\n' "$$out"; printf '%s\n' "$$out" | grep -Fxq PASS
 
 # Capture stdout separately so a successful grep cannot hide a guest failure.
 define run-pass
