@@ -54,6 +54,16 @@ static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct descriptor *fds;
 static struct epoll_set *sets;
 
+static void lock_descriptors(void) { (void)pthread_mutex_lock(&fd_lock); }
+static void unlock_descriptors(void) { (void)pthread_mutex_unlock(&fd_lock); }
+
+static pthread_once_t fork_once = PTHREAD_ONCE_INIT;
+static int fork_error;
+static void install_fork_handlers(void)
+{
+    fork_error = pthread_atfork(lock_descriptors, unlock_descriptors, unlock_descriptors);
+}
+
 static struct descriptor **lookup(int fd)
 {
     struct descriptor **p = &fds;
@@ -112,11 +122,61 @@ static void drop_alias(int fd)
     free(d);
 }
 
+static int install(struct epoll_set *set, struct watch *w, int pin, uint32_t mask)
+{
+    for (unsigned bit = EP_IN; bit <= EP_OUT; bit *= 4) {
+        if (!(mask & bit)) continue;
+        struct kevent change;
+        int filter = bit == EP_IN ? EVFILT_READ : EVFILT_WRITE;
+        int flags = EV_ADD | ((mask & EP_EDGE) ? EV_CLEAR : 0);
+        EV_SET(&change, (uintptr_t)pin, filter, flags, 0, 0, w);
+        if (kevent(set->kq, &change, 1, NULL, 0, NULL)) {
+            int rc = i686_host_error(errno);
+            (void)close(pin);
+            return rc;
+        }
+    }
+    return 0;
+}
+
+/* A hidden pin occupies a number the guest still considers available.
+ * Move it before dup2 overwrites that number. Reinstall on the new pin
+ * first, so a failed move preserves the registration. */
+static int internal_fd(int fd, bool move)
+{
+    for (struct epoll_set *s = sets; s; s = s->next) {
+        if (s->kq == fd) {
+            if (!move) return -EBADF;
+            int copy = dup(fd);
+            if (copy < 0) return i686_host_error(errno);
+            s->kq = copy;
+            (void)close(fd);
+            return 0;
+        }
+        for (unsigned i = 0; i < EP_MAX; ++i) {
+            struct watch *w = s->slots + i;
+            if (!w->file || w->disabled || w->pin != fd) continue;
+            if (!move) return -EBADF;
+            int copy = dup(fd);
+            if (copy < 0) return i686_host_error(errno);
+            int rc = install(s, w, copy, w->mask);
+            if (rc) return rc;
+            w->pin = copy;
+            (void)close(fd);
+            return 0;
+        }
+    }
+    return 0;
+}
+
 int i686_fd_close(int fd)
 {
     pthread_mutex_lock(&fd_lock);
-    int rc = close(fd) ? i686_host_error(errno) : 0;
-    drop_alias(fd);
+    int rc = internal_fd(fd, false);
+    if (!rc) {
+        rc = close(fd) ? i686_host_error(errno) : 0;
+        drop_alias(fd);
+    }
     pthread_mutex_unlock(&fd_lock);
     return rc;
 }
@@ -124,11 +184,15 @@ int i686_fd_close(int fd)
 int i686_fd_dup(int from, int to, int command)
 {
     pthread_mutex_lock(&fd_lock);
+    if (internal_fd(from, false)) {
+        pthread_mutex_unlock(&fd_lock);
+        return -EBADF;
+    }
     struct descriptor *src = track(from);
     struct descriptor *copy = src ? malloc(sizeof *copy) : NULL;
-    int result;
-    if (!copy) result = i686_host_error(errno);
-    else {
+    int result = copy ? 0 : i686_host_error(errno);
+    if (!result && command < 0) result = internal_fd(to, true);
+    if (!result) {
         result = command < 0 ? dup2(from, to) : fcntl(from, command, to);
         if (result < 0) result = i686_host_error(errno);
         else if (result != from) {
@@ -148,6 +212,8 @@ int i686_fd_dup(int from, int to, int command)
 int64_t rt_host_epoll_create1(int flags)
 {
     (void)flags;
+    pthread_once(&fork_once, install_fork_handlers);
+    if (fork_error) return i686_host_error(fork_error);
     struct epoll_set *set = calloc(1, sizeof *set);
     if (!set) return -ENOMEM;
     set->kq = kqueue();
@@ -208,6 +274,7 @@ static int update(struct epoll_set *set, int op, int fd,
                   const i686_host_epoll_event_t *ev)
 {
     if (op < 1 || op > 3 || (op != 2 && !ev)) return -EINVAL;
+    if (internal_fd(fd, false)) return -EBADF;
     struct descriptor *d = track(fd);
     if (!d) return i686_host_error(errno);
     if (d->set == set) return -EINVAL;
@@ -227,18 +294,8 @@ static int update(struct epoll_set *set, int op, int fd,
     }
     int pin = dup(fd);
     if (pin < 0) return i686_host_error(errno);
-    for (unsigned bit = EP_IN; bit <= EP_OUT; bit *= 4) {
-        if (!(ev->events & bit)) continue;
-        struct kevent change;
-        int filter = bit == EP_IN ? EVFILT_READ : EVFILT_WRITE;
-        int flags = EV_ADD | ((ev->events & EP_EDGE) ? EV_CLEAR : 0);
-        EV_SET(&change, (uintptr_t)pin, filter, flags, 0, 0, w);
-        if (kevent(set->kq, &change, 1, NULL, 0, NULL)) {
-            int rc = i686_host_error(errno);
-            (void)close(pin);
-            return rc;
-        }
-    }
+    int rc = install(set, w, pin, ev->events);
+    if (rc) return rc;
     retire(w);
     *w = (struct watch){.file = d->file, .fd = fd, .pin = pin,
                         .mask = ev->events, .cookie = ev->data.u64};
@@ -308,6 +365,7 @@ int64_t i686_darwin_epoll_wait(int64_t epfd, void *out, int max, int ms,
     for (;;) {
         pthread_mutex_lock(&fd_lock);
         int got = drain(s, out, max);
+        int kq = s->kq;
         pthread_mutex_unlock(&fd_lock);
         if (got || !ms) return got;
         struct timespec left;
@@ -321,11 +379,11 @@ int64_t i686_darwin_epoll_wait(int64_t epfd, void *out, int max, int ms,
             }
             if (left.tv_sec < 0) return 0;
         }
-        if (s->kq >= FD_SETSIZE) return -EINVAL;
+        if (kq >= FD_SETSIZE) return -EINVAL;
         fd_set reads;
         FD_ZERO(&reads);
-        FD_SET(s->kq, &reads);
-        int rc = pselect(s->kq + 1, &reads, NULL, NULL, ms < 0 ? NULL : &left, mask);
+        FD_SET(kq, &reads);
+        int rc = pselect(kq + 1, &reads, NULL, NULL, ms < 0 ? NULL : &left, mask);
         if (rc <= 0) return rc ? i686_host_error(errno) : 0;
     }
 }

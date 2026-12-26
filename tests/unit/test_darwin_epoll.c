@@ -18,7 +18,12 @@ int main(void)
     int fd = pipe1[0];
     int alias = i686_fd_dup(fd, 0, F_DUPFD);
     CHECK(alias >= 0);
+    /* dup2 can target a descriptor that was unused before EPOLL_CTL_ADD.
+     * The backend must move a hidden kqueue pin out of the way. */
+    int target = dup(fd);
+    CHECK(target >= 0 && !close(target));
     CHECK(!rt_host_epoll_ctl(h, 1, fd, &interest));
+    CHECK(i686_fd_dup(pipe2[0], target, -1) == target);
     CHECK(write(pipe1[1], "a", 1) == 1);
     CHECK(rt_host_epoll_pwait(h, out, 1, 100, NULL, NULL, 0) == 1);
     CHECK(!rt_host_epoll_pwait(h, out, 1, 0, NULL, NULL, 0));
@@ -35,6 +40,8 @@ int main(void)
     CHECK(write(pipe1[1], "c", 1) == 1);
     CHECK(rt_host_epoll_pwait(h, out, 1, 100, NULL, NULL, 0) == 1 && out[0].data.u64 == 42);
     CHECK(!i686_fd_close(alias));
+    CHECK(fcntl(target, F_GETFD) >= 0);
+    CHECK(!i686_fd_close(target));
     CHECK(write(pipe2[1], "d", 1) == 1);
     CHECK(rt_host_epoll_pwait(h, out, 1, 100, NULL, NULL, 0) == 1 && out[0].data.u64 == 43);
     CHECK(!rt_host_epoll_pwait(h, out, 1, 0, NULL, NULL, 0));
