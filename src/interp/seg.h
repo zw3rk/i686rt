@@ -56,7 +56,7 @@
 typedef struct i686_desc {
     uint32_t base;   /* linear base */
     uint32_t limit;  /* byte limit (already <<12|0xfff when g=1) */
-    uint8_t  type;   /* 4-bit SDM type field */
+    uint8_t  type;   /* S bit plus 4-bit SDM type */
     uint8_t  dpl;    /* descriptor privilege level */
     uint8_t  d_bit;  /* default size: 1 = 32-bit, 0 = 16-bit */
     uint8_t  flags;  /* bit0 present, bit1 g, bit2 system, bit3 useable */

@@ -40,21 +40,9 @@ extern uint8_t x86_ea_seg(const x86_insn_t *insn);
 extern void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
                                 unsigned bytes, unsigned write);
 
-/* Host-fault -> guest-fault checkpoint (Phase 4).  The handler runs on
- * the faulting host thread; sigsetjmp/siglongjmp restores the interp
- * loop with the fault recorded.  The jump target lives in the frame of
- * the i686_interp_run call that armed it — one per host thread, via
- * the __thread pointer below (the previous file-static buffer let a
- * fault in one guest thread siglongjmp through whichever guest thread
- * armed it last, resuming on a foreign stack: RC7b T4d). */
+/* Fault capture and checkpoint belong to the executing guest thread. */
 static __thread sigjmp_buf *s_fault_jmp;
-static volatile sig_atomic_t s_in_run;
-/* C2-2: all fault capture state is per-thread.  It was process-global,
- * so two threads faulting concurrently clobbered each other's
- * addr/host_pc/esp/regs/sig/code and recovered with the wrong thread's
- * values (heap corruption under thread contention).  The handler runs
- * on the faulting thread and the checkpoint is per-thread, so
- * __thread is exactly right. */
+static __thread volatile sig_atomic_t s_in_run;
 static __thread volatile uint64_t s_fault_addr;
 static __thread volatile uint64_t s_fault_host_pc;
 /* Live guest ESP (host w4/x4) at the fault: in DBT-emitted code w4 is
@@ -171,6 +159,16 @@ void i686_fault_arm(sigjmp_buf *jb)
 sigjmp_buf *i686_fault_save(void)
 {
     return s_fault_jmp;
+}
+
+/* Distinguish segment faults from host page faults: retrying the page
+ * with wider permissions cannot make the selector valid. */
+_Noreturn void i686_segment_trap(uint64_t addr)
+{
+    s_fault_addr = addr;
+    s_fault_sig = SIGSEGV;
+    if (!s_fault_jmp) _exit(128 + SIGSEGV);
+    siglongjmp(*s_fault_jmp, 2);
 }
 
 void i686_diag_fault(i686_ctx_t *ctx)
@@ -469,7 +467,7 @@ static void diag(const char *what, const i686_ctx_t *ctx, uint16_t op)
 
 /* DBT fallback hook: execute exactly ONE guest insn via the interpreter
  * handlers (D2). Returns 0 on success, or the terminal exit reason. */
-int i686_interp_step(i686_ctx_t *ctx)
+static int interp_step(i686_ctx_t *ctx)
 {
     extern void i686_vm32_exec_enter(const i686_ctx_t *);
     extern void i686_vm32_exec_leave(void);
@@ -535,6 +533,24 @@ int i686_interp_step(i686_ctx_t *ctx)
     }
 }
 
+int i686_interp_step(i686_ctx_t *ctx)
+{
+    if (s_fault_jmp || ctx->bridge) return interp_step(ctx);
+    /* Standalone callers have no outer engine checkpoint. */
+    extern void i686_vm32_exec_leave(void);
+    sigjmp_buf jb;
+    int r;
+    if (sigsetjmp(jb, 1)) {
+        i686_vm32_exec_leave();
+        r = I686_EXIT_FAULT;
+    } else {
+        i686_fault_arm(&jb);
+        r = interp_step(ctx);
+    }
+    i686_fault_disarm();
+    return r;
+}
+
 int i686_interp_run(i686_ctx_t *ctx)
 {
     extern void i686_vm32_exec_enter(const i686_ctx_t *);
@@ -587,22 +603,8 @@ int i686_interp_run(i686_ctx_t *ctx)
         } else {
             ctx->fault_addr = (uint32_t)fa;
         }
-        /* C2-2 mirror-consulting fault classification (replaces the
-         * RC-U3-r2 SEGV_MAPERR-only validate-then-map).  On Regime A2
-         * the host mapping is widened (most-restrictive), and on Darwin
-         * protection faults arrive as SIGBUS, so si_code alone cannot
-         * classify: consult the fine-grained mirror instead.
-         *  - Mapped page, mirror fully R|W: the host cover went stale
-         *    (or the touch is a spurious widen neighbour).  Emulate
-         *    via interpret-one (unprotect, step, re-widen); when the
-         *    step takes its own exit, fall through to the plain
-         *    widen-and-retry below, bounded once by s_last_remap_ga.
-         *  - Mapped page, mirror denies: genuine PROT_NONE/RO fault.
-         *  - Unmapped: genuine unmapped fault (backing-file SIGBUS
-         *    truncation included).  Both deliver below.
-         * The s_last_remap_ga guard bounds a non-healing fault to a
-         * single retry. */
-        if (fa >= ctx->guest_base &&
+        /* Retry only host protection faults on mapped guest pages. */
+        if (faulted == 1 && fa >= ctx->guest_base &&
             fa < ctx->guest_base + 0x100000000ULL) {
             extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t,
                                             uint32_t);

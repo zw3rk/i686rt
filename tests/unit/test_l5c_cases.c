@@ -288,6 +288,9 @@ static void test_signal_frame(int mode80, int rt)
     CHECK(((frame + 4) & 15) == 0);
     CHECK(fp == ((sp - 512) & ~63U) - 112);
     CHECK(frame + (rt ? 268 : 732) <= fp);
+    static const uint8_t rt_code[] = {0xb8,0xad,0,0,0,0xcd,0x80,0};
+    static const uint8_t old_code[] = {0x58,0xb8,0x77,0,0,0,0xcd,0x80};
+    CHECK(!memcmp(t_win + frame + (rt ? 0x104 : 0x2d4), rt ? rt_code : old_code, 8));
     CHECK(gm_rd32(c, fp + 0x6c) == c->fstat);
     CHECK(gm_rd32(c, fp + 0x70) == (0x037fU | ((uint32_t)c->fstat << 16)));
     CHECK(t_win[fp + 0x74] == 0x80);
@@ -327,9 +330,8 @@ static void test_legacy_images(int mode80)
     CHECK(runb(c, 0x66, 0xd9, 0x30, -1) == 0); /* FNSTENV */
     CHECK(!memcmp(p, golden, sizeof(golden)));
 
-    /* The descriptor ends exactly at the 94-byte image. A fake window
-     * also maps the low guard, so check the recorded #GP explicitly. */
-    i686_desc_t d = {.limit = DATA_VA + 93, .type = 2, .dpl = 3,
+    /* Present, writable user data (S=1). Limit ends at the 94-byte image. */
+    i686_desc_t d = {.limit = DATA_VA + 93, .type = 0x12, .dpl = 3,
                      .flags = I686_DESC_PRESENT};
     memcpy(c->tls_desc[0], &d, sizeof(d));
     c->seg_sel[I686_SEG_FS] = 0x33;

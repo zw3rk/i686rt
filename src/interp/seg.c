@@ -358,28 +358,16 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
 /* Data-limit enforcement (LDT selectors; decode.c EA path)            */
 /* ------------------------------------------------------------------ */
 
-/*
- * Raise the guest #GP(0) for a data-limit violation at linear address
- * `linear`.  The sync fault rides the interpreter's host-fault
- * checkpoint: ctx->exit_arg = trapno 13 survives the SIGSEGV resume
- * (the host path does not touch exit_arg), and touching the offending
- * guest address first gives si_addr == G + linear whenever that page is
- * PROT_NONE (the common case at a segment edge) so ctx->fault_addr --
- * and the sigcontext cr2 -- is the exact offending linear address.  If
- * the address happens to be mapped, the guaranteed second touch at
- * guest VA 0 (always PROT_NONE: mappings below the 64 KiB low guard are
- * refused) still delivers the resumable SIGSEGV, with cr2 degraded to 0.
- * Either way execution never returns: the interpreter resumes at the
- * guest handler with EIP at the faulting instruction.
- */
+/* A selector fault precedes page translation. Guest page zero can even
+ * be readable after vm86, so never manufacture a host memory access. */
 static void raise_seg_fault(i686_ctx_t *ctx, uint32_t linear, uint32_t trapno)
 {
     if (ctx->bridge) i686_bridge_fault(ctx, trapno, 0, linear);
     ctx->exit_arg = trapno; /* nonzero -> deliver_sync: SIGSEGV */
     ctx->fault_addr = linear;
     ctx->exit_dest = 0u; /* error code 0 (SDM: limit violation = #GP(0)) */
-    (void)*(volatile uint8_t *)i686_guest_ptr(ctx, linear);
-    (void)*(volatile uint8_t *)i686_guest_ptr(ctx, 0u);
+    extern _Noreturn void i686_segment_trap(uint64_t addr);
+    i686_segment_trap(ctx->guest_base + linear);
 }
 
 /* Check CS bounds alone. A valid branch commits before any page fault

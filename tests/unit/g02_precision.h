@@ -72,6 +72,8 @@ static void linux_precision(const i686_ctx_t *window)
     c->gpr[3] = SP;
     EXPECT("M03", linux_step(c, CODE) == I686_EXIT_FAULT && c->exit_arg == 13 && c->eip == CODE);
     CHECK(!i686_seg_load(c, I686_SEG_DS, 0x2b));
+    PUT(c, 0x8fffe, 0x8d, 0xc0);
+    EXPECT("M06", linux_step(c, 0x8fffe) == I686_EXIT_UNDEF && c->eip == 0x8fffe);
     PUT(c, CODE, 0x61);
     c->gpr[4] = 0x8fffc;
     PUT(c, 0x8fffc, 1,2,3,4);
@@ -182,6 +184,7 @@ static void dbt_precision(i686_ctx_t *c, mock_t *m)
     PUT(c, pc + 96, 0x66,0x0f,0x11,0,0xcc); /* MOVUPD */
     PUT(c, pc + 112, 0x66,0x0f,0xd6,0,0xcc); /* MOVQ */
     PUT(c, pc + 128, 0x0f,0xae,0x18,0xcc); /* STMXCSR */
+    PUT(c, pc + 160, 0x0f,0x2f,0xc0,0xcc); /* COMISS XMM0,XMM0 */
     PUT(c, pc + 144, 0x0f,0x10,0,0xcc); /* MOVUPS load */
     c->engine = I686_ENGINE_DBT;
     int32_t status;
@@ -216,6 +219,15 @@ static void dbt_precision(i686_ctx_t *c, mock_t *m)
                                        s.host_insn_offset);
     }
     CHECK(!mprotect(i686_guest_ptr(c, 0x80000), 0x10000, PROT_READ | PROT_WRITE));
+    uint32_t qnan = 0x7fc00000u;
+    memcpy(c->xmm[0], &qnan, sizeof qnan);
+    c->mxcsr = 0x1f01; /* unmasked invalid, already sticky */
+    c->eflags = 0x202;
+    c->lazy_op = I686_FOP_NONE;
+    c->eip = pc + 16;
+    CHECK(!i686_bridge_run(c, &status));
+    EXPECT("H05", m->trap.x86_trapno == 19 && c->eip == pc + 16 && c->eflags == 0x202);
+    c->mxcsr = 0x1f80;
     CHECK(!errors);
 }
 #endif

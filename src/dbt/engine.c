@@ -664,7 +664,8 @@ int i686_dbt_run(i686_ctx_t *ctx)
     atomic_store_explicit(&g_dbt_smc_window_end,
                           ctx->guest_base + 0x100000000ULL,
                           memory_order_relaxed);
-    if (sigsetjmp(fj, 1) != 0) {
+    int faulted = sigsetjmp(fj, 1);
+    if (faulted) {
         extern void i686_vm32_exec_leave(void);
         uint64_t fa = i686_fault_addr();
         extern int i686_deliver_sync(i686_ctx_t *, int);
@@ -707,7 +708,7 @@ int i686_dbt_run(i686_ctx_t *ctx)
             i686_fault_disarm();
             return I686_EXIT_FAULT;
         }
-        if (fa >= ctx->guest_base &&
+        if (faulted == 1 && fa >= ctx->guest_base &&
             fa < ctx->guest_base + 0x100000000ULL) {
             extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t, uint32_t);
             extern int i686_spurious_emulate(i686_ctx_t *, uint32_t);
@@ -751,7 +752,8 @@ dispatch:
         extern void i686_vm32_exec_leave(void);
         dbt_sync_thread_cache(ctx);
         dbt_graveyard_drain();
-        if (!i686_seg_dbt_eligible(ctx) || ctx->v86 != 0U) {
+        /* Native SIMD cannot deliver precise unmasked #XM faults. */
+        if (!i686_seg_dbt_eligible(ctx) || ctx->v86 || (ctx->mxcsr & 0x1f80) != 0x1f80) {
             i686_fault_disarm();
             return ctx->bridge ? (int)I686_EXIT_UNDEF : i686_interp_run(ctx);
         }
