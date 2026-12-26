@@ -94,7 +94,10 @@ int child_program(i686_ctx_t *ctx)
     switch (which) {
     case LEADER:
         /* Wait for raw leader exit, then replace its status via exit_group. */
-        while (i686_thread_exec_begin(ctx) != 0) (void)sched_yield();
+        while (i686_thread_registry_self_tid(&leader)) (void)sched_yield();
+        (void)pthread_mutex_lock(&s_registry_lock);
+        while (s_registry_n > 1) (void)pthread_cond_wait(&s_empty, &s_registry_lock);
+        (void)pthread_mutex_unlock(&s_registry_lock);
         REQUIRE(invoke(ctx, I686__NR_tkill, (uint32_t)getpid(), 0, 0, 0) == -ESRCH);
         REQUIRE(window[1024] == 0);
         REQUIRE(invoke(ctx, I686__NR_execve, 0x2000, 0, 0, 0) < 0);
@@ -105,7 +108,7 @@ int child_program(i686_ctx_t *ctx)
         (void)invoke(ctx, I686__NR_exit_group, 37, 0, 0, 0);
         _exit(98);
     case GUARD:
-        REQUIRE(invoke(ctx, I686__NR_execve, 0x2000, 0, 0, 0) == -38);
+        REQUIRE(invoke(ctx, I686__NR_execve, 0x2000, 0, 0, 0) == -ENOENT);
         REQUIRE(i686_thread_registry_main_ctx() == &leader);
         break;
     case ALTSTACK:
@@ -171,10 +174,11 @@ static void check_fork_tid(void)
                      I686_CLONE_PARENT_SETTID | 17U;
     leader.gpr[I686_REG_EDI] = 0x1020;
     long pid = invoke(&leader, which == FORK_TID ? I686__NR_fork : I686__NR_clone,
-                      flags, 0, 0x1024, 0);
+                      flags, 0x6000, 0x1024, 0);
     REQUIRE(pid >= 0);
     if (pid == 0) {
         REQUIRE(leader.clear_child_tid == (which == FORK_TID ? 0U : 0x1020U));
+        if (which == CLONE_TID) REQUIRE(leader.gpr[I686_REG_ESP] == 0x6000);
         if (which == CLONE_TID) REQUIRE(window[1032] == (uint32_t)getpid());
         REQUIRE(invoke(&leader, I686__NR_exit, 0, 0, 0, 0) == 0);
         REQUIRE(window[1024] == 42 && window[1032] == 0U);

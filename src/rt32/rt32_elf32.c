@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 #include "rt32.h"
+#include "os/host_errno.h"
 #include "vm/vm32.h"
 
 #include <errno.h>
@@ -418,26 +419,25 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
 int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_t *out_info)
 {
     if (!ctx || !out_info) {
-        return -1;
+        return -ENOEXEC;
     }
 
     int fd = exec_fd;
     if (fd < 0) {
         if (!path) {
-            return -1;
+            return -ENOEXEC;
         }
         fd = rt32_open_guest_ro(ctx, path);
         if (fd < 0) {
-            fprintf(stderr, "i686rt: cannot open '%s': %s\n", path, strerror(errno));
-            return -1;
+            int e = errno;
+            fprintf(stderr, "i686rt: cannot open '%s': %s\n", path, strerror(e));
+            return i686_host_error(e);
         }
     }
 
     int rc = load_elf32_image(ctx, fd, 0x00400000U, path ? path : "[guest]", out_info);
     if (exec_fd < 0) close(fd);
-    if (rc != 0) {
-        return -1;
-    }
+    if (rc != 0) return errno == ENOMEM ? -ENOMEM : -ENOEXEC;
 
     ctx->elf_base  = out_info->load_bias;
     ctx->elf_entry = out_info->entry;
@@ -448,9 +448,10 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
     if (out_info->interp_path[0] != '\0') {
         int ifd = rt32_open_guest_ro(ctx, out_info->interp_path);
         if (ifd < 0) {
+            int e = errno;
             fprintf(stderr, "i686rt: cannot open interpreter '%s': %s\n",
-                    out_info->interp_path, strerror(errno));
-            return -1;
+                    out_info->interp_path, strerror(e));
+            return i686_host_error(e);
         }
 
         rt32_elf_info_t interp_info;
@@ -458,7 +459,7 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
         int irc = load_elf32_image(ctx, ifd, interp_base, out_info->interp_path, &interp_info);
         close(ifd);
         if (irc != 0 || interp_info.interp_path[0]) {
-            return -1;
+            return -ENOEXEC;
         }
         out_info->interp_base = interp_info.load_bias;
         ctx->interp_base      = interp_info.load_bias;

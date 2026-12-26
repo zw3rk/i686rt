@@ -17,6 +17,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include "os/threads.h"
 #include <setjmp.h>
 #include <string.h>
 #include <signal.h>
@@ -651,6 +652,8 @@ static int interp_run(i686_ctx_t *ctx)
     }
 run_loop:
     for (;;) {
+        if (__atomic_load_n(&ctx->exec_retire, __ATOMIC_ACQUIRE))
+            return i686_thread_retire(ctx);
         x86_insn_t insn;
         i686_interp_fn fn;
         int r;
@@ -736,7 +739,7 @@ run_loop:
         ctx->blocks_executed++;
 
         if (r == I686_INTERP_CONTINUE) {
-            if (ctx->pending_signals != 0U) {
+            if (__atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) != 0U) {
                 /* Async delivery: lowest pending, unblocked signal. */
                 extern int i686_deliver_pending(i686_ctx_t *);
                 (void)i686_deliver_pending(ctx);

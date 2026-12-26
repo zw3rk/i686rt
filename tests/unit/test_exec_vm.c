@@ -1,6 +1,9 @@
 /* Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0 */
 #include "interp/seg.h"
+#include "os/threads.h"
+#include <sys/wait.h>
+#include <signal.h>
 #include "interp/interp.h"
 #include "os/marshal.h"
 #include "rt32/rt32.h"
@@ -102,7 +105,7 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     if (!kind) i686_vm_file_set_state(old, PAGE, I686_PAGE_COW_DIRTY);
     int64_t rc = call(11, DATA, kind == 3 ? 0 : DATA + 128, 0);
     if (kind) {
-        CHECK(rc == (kind >= 3 ? -12 : -8));
+        CHECK(rc == (kind >= 3 ? -12 : kind == 2 ? -ENOENT : -ENOEXEC));
         CHECK(cpu.eip == old + 256 && cpu.region_count == count);
         CHECK(i686_vm_file_prot(old) == 5 && i686_vm_file_prot(DATA) == 3);
         if (i686_vm_file_prot(old) == 5) {
@@ -131,6 +134,100 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     }
 }
 
+/* Model glibc spawn's error word and a separate child stack. On success
+ * the caller must resume before the new image exits (the pipe gates it). */
+static void spawn_test(const char *path, int fd, int success)
+{
+    int gate[2], status;
+    REQUIRE(pipe(gate) == 0);
+    image(fd, TEXT + PAGE, 0);
+    memcpy(i686_guest_ptr(&cpu, DATA), path, strlen(path) + 1);
+    uint32_t *args = i686_guest_ptr(&cpu, DATA + 128);
+    args[0] = DATA;
+    args[1] = args[2] = 0;
+    uint32_t stack = DATA + PAGE - 128;
+    cpu.gpr[I686_REG_ESP] = stack - 128;
+    int64_t pid = call(120, I686_CLONE_VM | I686_CLONE_VFORK | 17U, stack, 0);
+    REQUIRE(pid >= 0);
+    if (!pid) {
+        alarm(5);
+        REQUIRE(cpu.gpr[I686_REG_ESP] == stack);
+        REQUIRE(close(gate[1]) == 0);
+        if (success) {
+            args[2] = 17;
+            REQUIRE(call(11, DATA, DATA + 128, 0) == 0);
+            char c;
+            REQUIRE(read(gate[0], &c, 1) == 1);
+        } else {
+            int64_t rc = call(11, DATA + 127, 0, 0);
+            REQUIRE(rc == -ENOENT);
+            args[2] = (uint32_t)-rc;
+        }
+        REQUIRE(call(1, 0, 0, 0) == 0);
+        _exit(0);
+    }
+    CHECK(args[2] == (success ? 17U : ENOENT));
+    CHECK(cpu.gpr[I686_REG_ESP] == stack - 128);
+    REQUIRE(write(gate[1], "x", 1) == 1);
+    REQUIRE(close(gate[0]) == 0 && close(gate[1]) == 0);
+    REQUIRE(waitpid((pid_t)pid, &status, 0) == pid && status == 0);
+}
+
+static void worker_exec(const char *path, int fd)
+{
+    /* Exec from the nonleader must also retire the original host main
+     * thread. Only the replacement ELF can produce the expected exit. */
+    static const uint8_t exec_code[] = {
+        0xb8, 11, 0, 0, 0, 0xbb, 0, 0, 0x40, 0,
+        0xb9, 128, 0, 0x40, 0, 0x31, 0xd2, 0xcd, 0x80, 0x0f, 0x0b
+    };
+    static const uint8_t exit_code[] = {
+        0xb8, 1, 0, 0, 0, 0xbb, 39, 0, 0, 0, 0xcd, 0x80
+    };
+    image(fd, TEXT + PAGE, 0);
+    REQUIRE(pwrite(fd, exit_code, sizeof exit_code, 256) == (ssize_t)sizeof exit_code);
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (!pid) {
+        alarm(8);
+        REQUIRE(rt32_vm_mmap2(&cpu, DATA + PAGE, PAGE, 7, 0x32, -1, 0) == DATA + PAGE);
+        memcpy(i686_guest_ptr(&cpu, DATA), path, strlen(path) + 1);
+        uint32_t args[2] = {DATA, 0};
+        memcpy(i686_guest_ptr(&cpu, DATA + 128), args, sizeof args);
+        memcpy(i686_guest_ptr(&cpu, DATA + PAGE), exec_code, sizeof exec_code);
+        memcpy(i686_guest_ptr(&cpu, DATA + PAGE + 32), "\xeb\xfe", 2);
+        cpu.eip = DATA + PAGE;
+        cpu.engine = I686_ENGINE_INTERP;
+        REQUIRE(call(120, I686_CLONE_VM | I686_CLONE_THREAD | I686_CLONE_SIGHAND,
+                     DATA + PAGE - 128, 0) > 0);
+        cpu.eip += 32;
+        int reason = i686_interp_run(&cpu);
+        _exit(reason == I686_EXIT_SYSCALL ? (int)cpu.exit_arg : 98);
+    }
+    int status;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 39);
+}
+
+static void exec_with_worker(const char *path, int fd)
+{
+    /* A sibling executing JMP $ must leave the old image at a safe point.
+     * The failed replacement must leave that very same thread running. */
+    uint8_t loop[] = {0xeb, 0xfe};
+    REQUIRE(rt32_vm_mmap2(&cpu, DATA + PAGE, PAGE, 7, 0x32, -1, 0) == DATA + PAGE);
+    memcpy(i686_guest_ptr(&cpu, DATA + PAGE), loop, sizeof loop);
+    cpu.eip = DATA + PAGE;
+    cpu.engine = I686_ENGINE_INTERP;
+    int64_t tid = call(120, I686_CLONE_VM | I686_CLONE_THREAD | I686_CLONE_SIGHAND,
+                       DATA + PAGE - 128, 0);
+    REQUIRE(tid > 0);
+    replace(path, fd, TEXT, 2);
+    CHECK(i686_thread_signal((uint32_t)tid, 0) == 0);
+    replace(path, fd, TEXT, 0);
+    CHECK(i686_thread_signal((uint32_t)tid, 0) == -ESRCH);
+    CHECK(i686_thread_registry_self_tid(&cpu) == (uint32_t)getpid());
+}
+
 int main(int argc, char **argv)
 {
     char path[] = "_build/exec-XXXXXX";
@@ -141,6 +238,7 @@ int main(int argc, char **argv)
     i686_interp_init_all();
     i686_seg_init(&cpu);
     i686_syscalls_init_once();
+    i686_threads_main_init(&cpu);
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);
     image(fd, TEXT, 0);
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) syscalls(path);
@@ -154,7 +252,10 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "recover"))
         for (int k = 1; k <= 4; k++) replace(path, fd, TEXT, k);
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "success")) {
-        replace(path, fd, TEXT, 0);
+        spawn_test(path, fd, 0);
+        spawn_test(path, fd, 1);
+        worker_exec(path, fd);
+        exec_with_worker(path, fd);
         replace(path, fd, TEXT + PAGE, 0);
     }
     REQUIRE(close(fd) == 0 && unlink(path) == 0);

@@ -4,7 +4,8 @@
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  */
-
+#define _GNU_SOURCE
+#include "os/threads.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -746,6 +747,8 @@ static int dbt_run(i686_ctx_t *ctx)
     i686_fault_arm(&fj);
 dispatch:
     for (;;) {
+        if (__atomic_load_n(&ctx->exec_retire, __ATOMIC_ACQUIRE))
+            return i686_thread_retire(ctx);
         extern void i686_vm32_exec_enter(const i686_ctx_t *);
         extern void i686_vm32_exec_leave(void);
         dbt_sync_thread_cache(ctx);
@@ -754,7 +757,7 @@ dispatch:
         if (!i686_seg_dbt_eligible(ctx) || ctx->v86 || (ctx->mxcsr & 0x1f80) != 0x1f80) {
             return ctx->bridge ? (int)I686_EXIT_UNDEF : i686_interp_run(ctx);
         }
-        if (!ctx->bridge && ctx->pending_signals != 0U) {
+        if (!ctx->bridge && __atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) != 0U) {
             extern int i686_deliver_pending(i686_ctx_t *);
             if (i686_deliver_pending(ctx) == 0) {
                 continue;

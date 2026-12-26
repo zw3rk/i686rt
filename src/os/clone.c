@@ -26,6 +26,8 @@ long syscall(long, ...);
 #include "vm/vm32.h"
 #include "os/marshal.h"
 #include "os/threads.h"
+#include "os/vfork.h"
+#include <time.h>
 
 static uint32_t clone_host_gettid(void)
 {
@@ -83,16 +85,43 @@ static void register_leader_locked(i686_ctx_t *ctx)
     s_registry_n = 1;
 }
 
+static i686_ctx_t *s_exec_owner;
+static void interrupt_peers(i686_ctx_t *owner);
+
 int i686_thread_exec_begin(i686_ctx_t *ctx)
 {
-    if (ctx == NULL) return -EINVAL;
+    if (!ctx) return -EINVAL;
     (void)pthread_mutex_lock(&s_registry_lock);
-    /* Count reserved slots and exiting threads until their last guest
-     * write. The sole remaining caller cannot clone concurrently. */
-    int busy = s_registry_reserved != 0 || s_registry_n > 1 ||
-               (s_registry_n == 1 && s_registry[0].ctx != ctx);
+    bool registered = false;
+    for (size_t i = 0; i < s_registry_n; ++i)
+        if (s_registry[i].ctx == ctx && s_registry[i].tid) registered = true;
+    if (s_exec_owner || (s_registry_n && !registered)) {
+        (void)pthread_mutex_unlock(&s_registry_lock);
+        return -EINTR;
+    }
+    s_exec_owner = ctx;
+    /* Reservations can still turn into children. No new ones are granted
+     * until commit. Reissue interrupts for a peer which crossed from a
+     * syscall boundary into a blocking host call after the first wake. */
+    while (s_registry_n > 1 || s_registry_reserved) {
+        struct timespec until;
+        interrupt_peers(ctx);
+        (void)clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 20000000;
+        if (until.tv_nsec >= 1000000000) {
+            ++until.tv_sec;
+            until.tv_nsec -= 1000000000;
+        }
+        (void)pthread_cond_timedwait(&s_empty, &s_registry_lock, &until);
+    }
     (void)pthread_mutex_unlock(&s_registry_lock);
-    return busy ? -38 /* Linux ENOSYS */ : 0;
+    return 0;
+}
+
+int i686_thread_retire(i686_ctx_t *ctx)
+{
+    ctx->exit_arg = (uint32_t)i686_thread_exit(ctx, 0, false);
+    return I686_EXIT_SYSCALL;
 }
 
 void i686_thread_exec_commit(i686_ctx_t *ctx)
@@ -104,13 +133,14 @@ void i686_thread_exec_commit(i686_ctx_t *ctx)
     ctx->robust_list_len = 0;
     ctx->clear_child_tid = 0;
     register_leader_locked(ctx);
+    s_exec_owner = NULL;
     (void)pthread_mutex_unlock(&s_registry_lock);
 }
 
 static int thread_registry_reserve(void)
 {
     (void)pthread_mutex_lock(&s_registry_lock);
-    int ok = s_registry_n + s_registry_reserved < I686_THREAD_REGISTRY_MAX;
+    int ok = !s_exec_owner && s_registry_n + s_registry_reserved < I686_THREAD_REGISTRY_MAX;
     if (ok) ++s_registry_reserved;
     (void)pthread_mutex_unlock(&s_registry_lock);
     return ok;
@@ -120,6 +150,7 @@ static void thread_registry_unreserve(void)
 {
     (void)pthread_mutex_lock(&s_registry_lock);
     --s_registry_reserved;
+    (void)pthread_cond_broadcast(&s_empty);
     (void)pthread_mutex_unlock(&s_registry_lock);
 }
 
@@ -127,6 +158,7 @@ static void thread_registry_commit(i686_ctx_t *ctx, uint32_t tid, pthread_t th)
 {
     (void)pthread_mutex_lock(&s_registry_lock);
     --s_registry_reserved;
+    (void)pthread_cond_broadcast(&s_empty);
     s_registry[s_registry_n++] = (struct i686_thread_entry){tid, th, ctx};
     (void)pthread_mutex_unlock(&s_registry_lock);
 }
@@ -219,6 +251,17 @@ static void wake_sig_install(void)
     sa.sa_sigaction = wake_sig_handler;
     sa.sa_flags = SA_SIGINFO; /* NO SA_RESTART: the EINTR is the point */
     (void)sigaction(I686RT_HOST_WAKE_SIG, &sa, NULL);
+}
+
+static void interrupt_peers(i686_ctx_t *owner)
+{
+    (void)pthread_once(&s_wake_once, wake_sig_install);
+    for (size_t i = 0; i < s_registry_n; ++i) {
+        struct i686_thread_entry *peer = &s_registry[i];
+        if (peer->ctx == owner || !peer->tid) continue;
+        __atomic_store_n(&peer->ctx->exec_retire, 1U, __ATOMIC_RELEASE);
+        (void)pthread_kill(peer->thread, I686RT_HOST_WAKE_SIG);
+    }
 }
 
 /* A masked signal remains pending without interrupting the target's
@@ -437,6 +480,7 @@ int i686_thread_exit(i686_ctx_t *ctx, int status, bool group)
     static _Thread_local int robust_done;
     uint32_t tid = i686_thread_registry_self_tid(ctx);
 
+    i686_vfork_release(ctx);
     if (!tid) return status;
     i686_vm32_exec_leave();
 #ifndef I686RT_NO_DBT
@@ -478,7 +522,7 @@ int i686_thread_exit(i686_ctx_t *ctx, int status, bool group)
             break;
         }
     }
-    if (!s_registry_n) (void)pthread_cond_broadcast(&s_empty);
+    (void)pthread_cond_broadcast(&s_empty);
     if (!ctx->is_thread_clone) {
         /* Raw leader exit releases its guest tid immediately. Keep the
          * host main stack alive until the last peer exits. A subsequent
@@ -529,30 +573,13 @@ static int64_t r_clone(i686_ctx_t *ctx)
     uint32_t child_eip = ctx->eip; /* engine sets exit_dest at clone */
 
     if (!(flags & I686_CLONE_VM) || !(flags & I686_CLONE_THREAD)) {
-        /* CLONE_VM|CLONE_VFORK (glibc posix_spawn — wine's wineserver
-         * launch, RC7b): the child only ever execve()s or _exit()s.
-         * Under the translator a host fork() copy gives exactly that
-         * observable behavior (the exec discards the copied memory);
-         * the parent's waitpid reaps the exec'd image's status.
-         * Kernel ABI: with CLONE_VM the child's ESP is the requested
-         * newsp.  The glibc clone wrapper pre-stores flags/fake-ret/
-         * fn/arg at [newsp..newsp+12] and its child path (EAX==0)
-         * pops fn into EBX and calls *EBX — resuming the child on the
-         * parent's ESP pops the parent's callee-saves instead and
-         * calls through garbage (RC7b T4: `call *%ebx` with
-         * EBX=0xffffffff, fault eip=0xffffffff in the spawn child).
-         * Without CLONE_VM (plain fork/vfork) the kernel ignores
-         * newsp and the child keeps the parent's ESP. */
-        pid_t pid = fork();
-        if (pid < 0) {
-            return i686_host_error(errno);
-        }
+        pid_t pid = (flags & I686_CLONE_VFORK)
+            ? i686_vfork_start(ctx, (flags & I686_CLONE_VM) != 0) : fork();
+        if (pid < 0) return i686_host_error(errno);
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
-            if (flags & I686_CLONE_VM) {
-                reset_clone_altstack(ctx, flags);
-                if (newsp != 0U) ctx->gpr[I686_REG_ESP] = newsp;
-            }
+            if (flags & I686_CLONE_VM) reset_clone_altstack(ctx, flags);
+            if (newsp) ctx->gpr[I686_REG_ESP] = newsp;
             /* fork_child reset the inherited registration. Install only
              * the explicitly requested addresses in the new process. */
             if (flags & I686_CLONE_CHILD_CLEARTID)
@@ -582,6 +609,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
      * child starts with no pending signals, no robust list, and a
      * clear_child_tid only when CLONE_CHILD_CLEARTID was passed (else
      * the child would clear the parent's TID word on exit). */
+    child->exec_retire = 0;
     child->pending_signals = 0U;
     child->robust_list_head = 0U;
     child->robust_list_len = 0U;
@@ -597,7 +625,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
     memset(child->ras, 0, sizeof(child->ras));
     child->ras_top = 0U;
     child->is_thread_clone = true;
-    child->gpr[I686_REG_ESP] = newsp;
+    if (newsp) child->gpr[I686_REG_ESP] = newsp;
     child->gpr[I686_REG_EAX] = 0U;
     child->eip = child_eip;
     /* Threads share the thread group: getpid() reports the tgid (the
@@ -733,10 +761,12 @@ static void fork_child(void)
     (void)pthread_mutex_lock(&s_registry_lock);
     s_registry_n = 0;
     s_registry_reserved = 0;
+    s_exec_owner = NULL;
     s_empty = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
     if (surviving != NULL) {
         if (atomic_load(&s_signal_leader) != surviving)
             atomic_store(&s_signal_leader, NULL);
+        surviving->exec_retire = 0;
         register_leader_locked(surviving);
         surviving->clear_child_tid = 0U;
         __atomic_store_n(&surviving->pending_signals, 0ULL, __ATOMIC_SEQ_CST);

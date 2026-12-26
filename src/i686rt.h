@@ -315,6 +315,7 @@ typedef struct i686_ctx {
     /* Interpreter scratch, cleared at each raising SIMD instruction. */
     uint32_t sse_raised;
     uint16_t fpu_cs, fpu_ds;    /* saved selectors for FIP and FDP */
+    uint32_t exec_retire;      /* atomic request to leave the old image */
 } i686_ctx_t;
 
 #define I686_PERSONA_3GB 0x08000000U

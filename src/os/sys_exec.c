@@ -267,9 +267,6 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
     int fd;
     unsigned depth;
 
-    int guard = i686_thread_exec_begin(ctx);
-    if (guard) return guard;
-
     if (i686_fetch_cstr(ctx, ctx->gpr[I686_REG_EBX], path, sizeof(path)) != 0) {
         return -EFAULT;
     }

@@ -57,10 +57,11 @@ int i686_tls_install(i686_ctx_t *ctx, uint32_t ud_va);
 void i686_threads_main_init(i686_ctx_t *ctx);
 i686_ctx_t *i686_current_ctx(void);
 
-/* The exec guard has no side effects. Commit only after installing the
- * new image, when a surviving worker must take the process leader tid. */
+/* Begin only once staging has succeeded. After quiescing peers, installing
+ * the image and promoting the caller is irreversible. */
 int i686_thread_exec_begin(i686_ctx_t *ctx);
 void i686_thread_exec_commit(i686_ctx_t *ctx);
+int i686_thread_retire(i686_ctx_t *ctx);
 int i686_thread_exit(i686_ctx_t *ctx, int status, bool group);
 i686_ctx_t *i686_thread_registry_main_ctx(void);
 uint32_t i686_thread_registry_self_tid(const i686_ctx_t *ctx);

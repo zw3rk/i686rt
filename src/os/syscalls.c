@@ -43,6 +43,7 @@
 #include "interp/interp.h"
 #include "os/marshal.h"
 #include "os/threads.h"
+#include "os/vfork.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -315,32 +316,14 @@ pid_t wait4(pid_t, int *, int, struct rusage *);
  */
 int i686_rusage_to_guest(i686_ctx_t *ctx, uint32_t ru_va, const struct rusage *ru);
 
-/*
- * fork(2) and vfork(190) both map onto host fork().
- *
- * The whole guest state lives in the [G, G+4 GiB) window, which rt32
- * maps MAP_PRIVATE anonymous: the host fork's copy-on-write duplication
- * of that mapping IS fork semantics for the guest — parent and child
- * see identical guest memory, stack, and fd table, and diverge page by
- * page on write, exactly like a native i386 fork.  In the child the
- * syscall returns 0 (EAX), in the parent the child pid, and both simply
- * CONTINUE in the interpreter loop from the instruction after int 0x80:
- * no guest re-init, no re-exec, nothing is duplicated except memory.
- *
- * Double-cleanup is not an issue in v1: the runtime registers no host
- * atexit handlers and keeps no stdio buffers that the child could
- * flush again (trace output uses write(2)); the child eventually calls
- * exit/exit_group, which is terminal in the engine loop, so parent and
- * child never both run the host cleanup path — each exits exactly once.
- * Region teardown (/proc/self/maps bookkeeping) is likewise per-process
- * host memory, and the COW window means neither side corrupts the other.
- *
- * vfork(190) is served by the same host fork(): the kernel contract
- * (parent suspended until the child execs or exits) is relaxed in v1 —
- * the parent races ahead instead.  Guests that vfork precisely to
- * execve immediately still behave acceptably, and execve itself is the
- * coordinator's S2 work.  clone(120) stays -ENOSYS until Phase 4.
- */
+static int64_t r_vfork(i686_ctx_t *ctx)
+{
+    pid_t pid = i686_vfork_start(ctx, true);
+    if (pid < 0) return i686_host_error(errno);
+    if (!pid) ctx->host_tid = (int)getpid();
+    return pid;
+}
+
 static int64_t r_fork(i686_ctx_t *ctx)
 {
     pid_t pid = fork();
@@ -463,7 +446,7 @@ void i686_syscalls_init_once(void)
         i686_sys_register(I686__NR_rt_sigreturn, i686_sys_rt_sigreturn);
     }
     i686_sys_register(NR_fork, r_fork);
-    i686_sys_register(NR_vfork, r_fork);
+    i686_sys_register(NR_vfork, r_vfork);
     i686_sys_register(NR_wait4, r_wait4);
     i686_sys_register(NR_waitpid, r_waitpid);
     i686_syscalls_stat_init();

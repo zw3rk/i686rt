@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "rt32_vm_internal.h"
+#include "os/threads.h"
+#include "os/vfork.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -96,15 +98,18 @@ int rt32_exec_replace(i686_ctx_t *ctx, int fd, const char *path, int argc,
     next->exec_path = path;
     next->sysroot = ctx->sysroot;
     rt32_elf_info_t info;
-    int rc = -ENOEXEC;
     errno = 0;
-    if (rt32_elf_load(next, fd, path, &info) == 0) {
+    int rc = rt32_elf_load(next, fd, path, &info);
+    if (!rc) {
         rc = -ENOMEM;
         if (!rt32_stack_setup(next, &info, argc, argv, envp, sp) && next->vdso_base) {
-            install(ctx, next);
-            rc = 0;
+            rc = i686_thread_exec_begin(ctx);
+            if (!rc) {
+                i686_vfork_release(ctx);
+                install(ctx, next);
+            }
         }
-    } else if (errno == ENOMEM) rc = -ENOMEM;
+    }
     if (munmap(arena, RT32_WINDOW_SIZE)) exec_fatal();
     free(next);
     return rc;
