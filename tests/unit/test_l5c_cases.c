@@ -272,6 +272,8 @@ static void test_signal_frame(int mode80, int rt)
     c->mxcsr = 0x1f80;
     c->xmm[7][15] = 0xab;
     push_d(c, 2.5);
+    const uint32_t interrupted_status = c->fstat;
+    CHECK(interrupted_status == (7U << 11));
     int built = i686_sigframe_build(c, 10, CODE_VA, 0, rt, 0, 0);
     CHECK(built == 0);
     if (built != 0) {
@@ -291,8 +293,9 @@ static void test_signal_frame(int mode80, int rt)
     static const uint8_t rt_code[] = {0xb8,0xad,0,0,0,0xcd,0x80,0};
     static const uint8_t old_code[] = {0x58,0xb8,0x77,0,0,0,0xcd,0x80};
     CHECK(!memcmp(t_win + frame + (rt ? 0x104 : 0x2d4), rt ? rt_code : old_code, 8));
-    CHECK(gm_rd32(c, fp + 0x6c) == c->fstat);
-    CHECK(gm_rd32(c, fp + 0x70) == (0x037fU | ((uint32_t)c->fstat << 16)));
+    CHECK(c->fstat == 0 && c->ftag == 0xffff && c->xmm[7][15] == 0);
+    CHECK(gm_rd32(c, fp + 0x6c) == interrupted_status);
+    CHECK(gm_rd32(c, fp + 0x70) == (0x037fU | (interrupted_status << 16)));
     CHECK(t_win[fp + 0x74] == 0x80);
     CHECK(gm_rd32(c, fp + 0x88) == 0x1f80);
     CHECK(gm_rd64(c, fp + 0x1c) == UINT64_C(0xa000000000000000));

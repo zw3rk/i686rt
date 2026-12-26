@@ -114,7 +114,8 @@ pid_t i686_vfork_start(i686_ctx_t *ctx, bool share_vm)
     if (pid > 0) {
         /* Guest close/dup2/close_range cannot disable the barrier. WNOWAIT
          * handles a killed child without consuming its wait4 status. */
-        while (!atomic_load_explicit(&b->released, memory_order_acquire)) {
+        while (!__atomic_load_n(&ctx->exec_retire, __ATOMIC_ACQUIRE) &&
+               !atomic_load_explicit(&b->released, memory_order_acquire)) {
             siginfo_t info = {0};
             int rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
             if ((rc == 0 && info.si_pid) || (rc < 0 && errno == ECHILD)) break;

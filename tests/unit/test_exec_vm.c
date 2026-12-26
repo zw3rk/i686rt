@@ -262,7 +262,12 @@ static void exec_with_worker(const char *path, int fd)
     REQUIRE(rt32_vm_mmap2(&cpu, DATA + PAGE, PAGE, 7, 0x32, -1, 0) == DATA + PAGE);
     memcpy(i686_guest_ptr(&cpu, DATA + PAGE), loop, sizeof loop);
     cpu.eip = DATA + PAGE;
+#ifdef I686RT_NO_DBT
     cpu.engine = I686_ENGINE_INTERP;
+#else
+    cpu.mxcsr = 0x1f80;
+    cpu.engine = I686_ENGINE_DBT;
+#endif
     int64_t tid = call(120, I686_CLONE_VM | I686_CLONE_THREAD | I686_CLONE_SIGHAND,
                        DATA + PAGE - 128, 0);
     REQUIRE(tid > 0);

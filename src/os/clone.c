@@ -501,6 +501,13 @@ int i686_thread_exit(i686_ctx_t *ctx, int status, bool group)
             break;
         }
     }
+    if (!ctx->is_thread_clone && (s_registry_n > 1 || s_registry_reserved)) {
+        /* A parked leader must not consume the replacement image's alarms. */
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGALRM);
+        (void)pthread_sigmask(SIG_BLOCK, &mask, NULL);
+    }
     if (ctx == atomic_load(&s_signal_leader)) atomic_store(&s_signal_leader, NULL);
     (void)pthread_mutex_unlock(&s_registry_lock);
 
