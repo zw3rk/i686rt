@@ -27,6 +27,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "os/host_errno.h"
 #include "vm/vm32.h"
 
 #include <errno.h>
@@ -405,7 +406,7 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
         }
         if (cur != val) {
             (void)pthread_mutex_unlock(&s_futex_mtx);
-            return -EAGAIN;
+            return i686_host_error(EAGAIN);
         }
         for (i = 0u; i < I686_VM32_FUTEX_SLOTS; i++) {
             if (s_futex_slots[i].in_use == 0) {
@@ -452,7 +453,7 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
             }
             if (cur != val3) {
                 (void)pthread_mutex_unlock(&s_futex_mtx);
-                return -EAGAIN;
+                return i686_host_error(EAGAIN);
             }
         }
         for (i = 0u; i < I686_VM32_FUTEX_SLOTS; i++) {
@@ -475,6 +476,6 @@ long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,
         return (cmd == 4u) ? (woken + requeued) : woken;
     }
     default:
-        return -ENOSYS;
+        return i686_host_error(ENOSYS);
     }
 }

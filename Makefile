@@ -344,3 +344,10 @@ $(BUILD_DIR)/test_exec_vm: tests/unit/test_exec_vm.c $(G02_RUNTIME) $(HDRS)
 
 test-exec-vm: $(BUILD_DIR)/test_exec_vm
 	timeout --kill-after=5s 30s ./$<
+
+THREAD_RUNTIME := $(filter-out %/os/clone.o,$(G02_RUNTIME))
+$(BUILD_DIR)/test_threads: tests/unit/test_threads.c src/os/clone.c $(THREAD_RUNTIME) $(HDRS)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(THREAD_RUNTIME) -pthread -lm -o $@
+
+test-threads: $(BUILD_DIR)/test_threads
+	timeout --kill-after=5s 30s ./$<

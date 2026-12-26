@@ -21,6 +21,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "os/host_errno.h"
 #include "os/proc.h"
 
 #include <errno.h>
@@ -108,7 +109,7 @@ static int create_anon_file(const char *name, const void *data, size_t len)
         char tmpl[] = "/tmp/i686rt_proc_XXXXXX";
         fd = mkstemp(tmpl);
         if (fd < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         (void)unlink(tmpl);
     }
@@ -122,13 +123,13 @@ static int create_anon_file(const char *name, const void *data, size_t len)
                     continue;
                 }
                 close(fd);
-                return -errno;
+                return i686_host_error(errno);
             }
             off += (size_t)w;
         }
         if (lseek(fd, 0, SEEK_SET) == (off_t)-1) {
             close(fd);
-            return -errno;
+            return i686_host_error(errno);
         }
     }
     return fd;
@@ -355,7 +356,7 @@ int i686_proc_open_at(i686_ctx_t *ctx, const char *guest_path)
         }
         {
             int fd = open(ep, O_RDONLY | O_CLOEXEC);
-            return (fd >= 0) ? fd : -errno;
+            return (fd >= 0) ? fd : i686_host_error(errno);
         }
     }
     /* Anything else under /proc/self/ or /proc/<pid>/ is guest-pid

@@ -6,6 +6,7 @@
 #ifndef I686RT_OS_SYS_SOCK_INTERNAL_H
 #define I686RT_OS_SYS_SOCK_INTERNAL_H
 
+#include "os/host_errno.h"
 #include "os/marshal.h"
 #include "os/structs_i386.h"
 
@@ -108,7 +109,7 @@ static inline void guest_store_le32(uint8_t *p, uint32_t v)
 
 static inline int64_t sret(int64_t r)
 {
-    return (r < 0) ? -(int64_t)errno : r;
+    return (r < 0) ? i686_host_error(errno) : r;
 }
 
 static inline int va_ok(uint32_t va, uint64_t len)

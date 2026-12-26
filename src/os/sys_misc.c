@@ -10,6 +10,7 @@
  * prlimit64(340), sysinfo(116), old mmap(90) and madvise(219).
  */
 
+#include "os/host_errno.h"
 #include "sys_misc_internal.h"
 #include "rt32/rt32_vm_internal.h"
 
@@ -57,7 +58,7 @@ static int64_t host_sysinfo(uint8_t *out112)
 {
     struct sysinfo si;
     if (sysinfo(&si) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     memcpy(out112, &si, I686_HOST_SYSINFO_SZ);
     return 0;
@@ -76,8 +77,7 @@ static int64_t host_prlimit64(int64_t pid, int resource, const uint8_t *new16,
 static int64_t host_epoll_create(int size)
 {
     (void)size;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 static int64_t host_epoll_ctl(int epfd, int op, int fd, uint8_t *host_ev16)
@@ -86,8 +86,7 @@ static int64_t host_epoll_ctl(int epfd, int op, int fd, uint8_t *host_ev16)
     (void)op;
     (void)fd;
     (void)host_ev16;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 static int64_t host_epoll_wait(int epfd, uint8_t *host_ev16, int maxevents,
@@ -97,8 +96,7 @@ static int64_t host_epoll_wait(int epfd, uint8_t *host_ev16, int maxevents,
     (void)host_ev16;
     (void)maxevents;
     (void)timeout_ms;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 static int64_t host_epoll_pwait(int epfd, uint8_t *host_ev16, int maxevents,
@@ -109,15 +107,13 @@ static int64_t host_epoll_pwait(int epfd, uint8_t *host_ev16, int maxevents,
     (void)maxevents;
     (void)timeout_ms;
     (void)mask8;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 static int64_t host_sysinfo(uint8_t *out112)
 {
     (void)out112;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 static int64_t host_prlimit64(int64_t pid, int resource, const uint8_t *new16,
@@ -127,8 +123,7 @@ static int64_t host_prlimit64(int64_t pid, int resource, const uint8_t *new16,
     (void)resource;
     (void)new16;
     (void)old16;
-    errno = ENOSYS;
-    return -1;
+    return i686_host_error(ENOSYS);
 }
 
 #endif /* __linux__ */
@@ -225,7 +220,7 @@ static int64_t do_select(i686_ctx_t *ctx, uint32_t n, uint32_t in_va,
                  (out_va != 0u) ? (fd_set *)(void *)hout : NULL,
                  (exc_va != 0u) ? (fd_set *)(void *)hexc : NULL,
                  have_tv ? &ts : NULL, NULL);
-    ret = (rc < 0) ? -(int64_t)errno : (int64_t)rc;
+    ret = (rc < 0) ? i686_host_error(errno) : (int64_t)rc;
 
     /* fd_set writeback: only on success (kernel skips it on error).
      * A failed copy-out must not report success with stale guest sets. */
@@ -415,7 +410,7 @@ static int64_t r_poll(i686_ctx_t *ctx)
     }
     r = poll((struct pollfd *)(void *)i686_guest_ptr(ctx, fds_va),
              (nfds_t)nfds, (int)timeout);
-    return (r < 0) ? -(long)errno : (int64_t)r;
+    return (r < 0) ? i686_host_error(errno) : (int64_t)r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -627,7 +622,7 @@ static int64_t do_getrlimit(i686_ctx_t *ctx)
         return -EINVAL;
     }
     if (getrlimit((int)resource, &hr) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     i686_rlimit_h2g(&gr, (uint64_t)hr.rlim_cur, (uint64_t)hr.rlim_max);
     return i686_copy_to_guest(ctx, rlim_va, &gr, sizeof(gr));
@@ -662,7 +657,7 @@ static int64_t r_setrlimit(i686_ctx_t *ctx)
     hr.rlim_cur = (rlim_t)cur;
     hr.rlim_max = (rlim_t)max;
     if (setrlimit((int)resource, &hr) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return 0;
 }

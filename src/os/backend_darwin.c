@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "os/host_errno.h"
 #include "os/backend.h"
 
 #include <errno.h>
@@ -73,7 +74,7 @@ int rt_host_map_anon(void *hint_addr, size_t len, int linux_prot, int fixed,
     }
     p = mmap(hint_addr, len, prot, flags, -1, 0);
     if (p == MAP_FAILED) {
-        return -errno;
+        return i686_host_error(errno);
     }
     *out_host_addr = p;
     return 0;
@@ -94,7 +95,7 @@ int rt_host_map_file(void *hint_addr, size_t len, int linux_prot, int shared,
     p = mmap(hint_addr, len, linux_prot & ~RT_PROT_EXEC, flags, host_fd,
              (off_t)aligned_file_offset);
     if (p == MAP_FAILED) {
-        return -errno;
+        return i686_host_error(errno);
     }
     *out_host_addr = p;
     return 0;
@@ -114,13 +115,13 @@ int rt_host_create_shared_mem(const char *name, size_t size, int *out_host_fd)
              name ? name : "shm");
     fd = shm_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     (void)shm_unlink(path);
     if (ftruncate(fd, (off_t)size) != 0) {
         int e = errno;
         (void)close(fd);
-        return -e;
+        return i686_host_error(e);
     }
     *out_host_fd = fd;
     return 0;
@@ -129,7 +130,7 @@ int rt_host_create_shared_mem(const char *name, size_t size, int *out_host_fd)
 int rt_host_protect(void *host_addr, size_t len, int linux_prot)
 {
     if (mprotect(host_addr, len, linux_prot & ~RT_PROT_EXEC) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -137,7 +138,7 @@ int rt_host_protect(void *host_addr, size_t len, int linux_prot)
 int rt_host_unmap(void *host_addr, size_t len)
 {
     if (munmap(host_addr, len) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -158,7 +159,7 @@ int rt_host_msync(void *host_addr, size_t len, int linux_flags)
         flags |= MS_INVALIDATE;
     }
     if (msync(host_addr, len, flags) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -168,7 +169,7 @@ int rt_host_madvise(void *host_addr, size_t len, int linux_advice)
     int advice = MADV_NORMAL;
     (void)linux_advice;
     if (madvise(host_addr, len, advice) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -225,7 +226,7 @@ int rt_host_jit_seal_rx(void *buf, size_t size)
         pthread_jit_write_protect_np(1);
     } else if (mprotect((uint8_t *)buf - I686_JIT_HDR, size + I686_JIT_HDR,
                         PROT_READ | PROT_EXEC) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     __builtin___clear_cache((char *)buf, (char *)buf + size);
     return 0;
@@ -249,7 +250,7 @@ int rt_host_worker_sync_init(rt_worker_sync_t *ws)
     atomic_store(&ws->ulock_wait_addr, 0u);
     ws->host_tid = (uint64_t)(uintptr_t)pthread_self();
     if (pipe(fds) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
     (void)fcntl(fds[1], F_SETFL, O_NONBLOCK);
@@ -260,7 +261,7 @@ int rt_host_worker_sync_init(rt_worker_sync_t *ws)
         int e = errno;
         (void)close(fds[0]);
         (void)close(fds[1]);
-        return -e;
+        return i686_host_error(e);
     }
     return 0;
 }
@@ -309,7 +310,7 @@ int rt_host_worker_altstack_init(void **out_stack_mem, size_t *out_stack_size)
     p = mmap(NULL, 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
              -1, 0);
     if (p == MAP_FAILED) {
-        return -errno;
+        return i686_host_error(errno);
     }
     *out_stack_mem = p;
     *out_stack_size = 65536u;
@@ -352,7 +353,7 @@ int rt_host_spawn_worker(void *(*fn)(void *), void *arg, uint64_t *out_host_tid)
     s->arg = arg;
     if (pthread_create(&th, NULL, worker_trampoline, s) != 0) {
         free(s);
-        return -errno;
+        return i686_host_error(errno);
     }
     pthread_detach(th);
     if (out_host_tid != NULL) {
@@ -364,13 +365,13 @@ int rt_host_spawn_worker(void *(*fn)(void *), void *arg, uint64_t *out_host_tid)
 int64_t rt_host_fork(void)
 {
     pid_t p = fork();
-    return (p < 0) ? (int64_t)-errno : (int64_t)p;
+    return (p < 0) ? (int64_t)i686_host_error(errno) : (int64_t)p;
 }
 
 int64_t rt_host_execve(const char *path, char *const argv[], char *const envp[])
 {
     (void)execve(path, argv, envp);
-    return (int64_t)-errno;
+    return (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
@@ -388,7 +389,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
     if ((linux_options & 1) != 0) { /* WNOHANG: single non-blocking reap */
         got = waitpid((pid_t)pid, &status, WNOHANG);
         if (got < 0) {
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         if (got == 0) {
             return 0;
@@ -422,7 +423,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
             }
         }
         if (got < 0) {
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         if (linux_status_out != NULL) {
             *linux_status_out = status;
@@ -432,7 +433,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
     if (kq < 0) {
         kq = kqueue();
         if (kq < 0) {
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         mine = 1;
     }
@@ -442,7 +443,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
         if (mine != 0) {
             (void)close(kq);
         }
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     for (;;) {
         struct kevent out;
@@ -451,7 +452,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
             if (mine != 0) {
                 (void)close(kq);
             }
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         if (ws != NULL && ws->wake_pipe_rd >= 0) {
             struct pollfd pf;
@@ -475,7 +476,7 @@ int64_t rt_host_wait4(int64_t pid, int *linux_status_out, int linux_options,
     (void)rusage_out;
     got = waitpid((pid_t)pid, &status, 0);
     if (got < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if (linux_status_out != NULL) {
         *linux_status_out = status;
@@ -504,7 +505,7 @@ int64_t rt_host_waitid(int idtype, int64_t id, void *linux_siginfo_out,
 
 int64_t rt_host_kill(int64_t pid, int linux_sig)
 {
-    return (kill((pid_t)pid, linux_sig) == 0) ? 0 : (int64_t)-errno;
+    return (kill((pid_t)pid, linux_sig) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_tgkill(int64_t tgid, int64_t tid, int linux_sig)
@@ -541,7 +542,7 @@ int rt_host_sigprocmask(int linux_how, const uint64_t *new_set, uint64_t *old_se
         op = &o;
     }
     if (pthread_sigmask(linux_how, np, op) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (old_set != NULL) {
         uint64_t w = 0u;
@@ -633,7 +634,7 @@ int rt_host_install_signal_handlers(rt_host_sync_fault_fn on_sync_fault,
         install_one(SIGCHLD, darwin_async_handler) != 0 ||
         install_one(SIGUSR1, darwin_async_handler) != 0 ||
         install_one(I686_SIG_PREEMPT, darwin_preempt_handler) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }

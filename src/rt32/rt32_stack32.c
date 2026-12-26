@@ -50,9 +50,10 @@ static int push_string_table(i686_ctx_t *ctx, uint32_t *sp, char **strs,
 {
     int count = 0;
     if (strs) {
-        while (count < max_count && count < 511 && strs[count] != NULL) {
+        while (count < max_count && count < 4096 && strs[count] != NULL) {
             count++;
         }
+        if (strs[count]) return -1;
         for (int i = count - 1; i >= 0; i--) {
             out_ptrs[i] = push_cstring(ctx, sp, strs[i]);
             if (out_ptrs[i] == 0U) {
@@ -112,11 +113,11 @@ int rt32_stack_setup(i686_ctx_t *ctx, const rt32_elf_info_t *elf_info,
         return -1;
     }
 
-    uint32_t env_ptrs[512];
-    uint32_t arg_ptrs[512];
+    uint32_t env_ptrs[4096];
+    uint32_t arg_ptrs[4096];
     int envc = 0;
     int argc = 0;
-    if (push_string_table(ctx, &sp, host_envp, 511, env_ptrs, &envc) != 0 ||
+    if (push_string_table(ctx, &sp, host_envp, 4096, env_ptrs, &envc) != 0 ||
         push_string_table(ctx, &sp, guest_argv, guest_argc, arg_ptrs, &argc) != 0) {
         return -1;
     }

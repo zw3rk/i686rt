@@ -8,6 +8,7 @@
 #ifndef I686_SYS_PASS_INTERNAL_H
 #define I686_SYS_PASS_INTERNAL_H
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -347,7 +348,7 @@ static inline void wr_le16(uint8_t *p, uint16_t v)
 
 static inline long host_ret_(ssize_t n)
 {
-    return (n < 0) ? -(long)errno : (long)n;
+    return (n < 0) ? i686_host_error(errno) : (long)n;
 }
 
 static inline int fetch_path(i686_ctx_t *ctx, uint32_t va, char *buf)
@@ -360,7 +361,7 @@ static inline int fetch_path(i686_ctx_t *ctx, uint32_t va, char *buf)
 
 static inline long host_ret_int(long n)
 {
-    return (n < 0) ? -(long)errno : n;
+    return (n < 0) ? i686_host_error(errno) : n;
 }
 
 int setgroups(int, const gid_t *);

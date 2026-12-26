@@ -15,6 +15,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "os/host_errno.h"
 #include "vm/vm_file.h"
 #include "vm/vm32.h"
 #include "i686rt.h"
@@ -266,7 +267,7 @@ int i686_vm_file_map_private(uint64_t arena_base, uint32_t gva, size_t len,
             int e = errno;
             memset(dst, 0, len);
             i686_vm_file_set_state(gva, len, 0u);
-            return -e;
+            return i686_host_error(e);
         }
         if (n == 0) {
             break;

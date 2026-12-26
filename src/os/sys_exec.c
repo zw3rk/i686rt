@@ -1,6 +1,7 @@
 /* In-process execve. Stage the image before publishing new guest state.
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0 */
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -105,7 +106,11 @@ static void exec_close_cloexec_fds(void)
     DIR *d;
     struct dirent *de;
 
+#ifdef __APPLE__
+    d = opendir("/dev/fd");
+#else
     d = opendir("/proc/self/fd");
+#endif
     if (d == NULL) {
         return;
     }
@@ -262,15 +267,8 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
     int fd;
     unsigned depth;
 
-    /* I686-R10-2: reject while sibling threads are registered; with only
-     * the caller present the registry is pruned to the caller. */
-    {
-        extern int i686_thread_exec_begin(i686_ctx_t *);
-        int erc = i686_thread_exec_begin(ctx);
-        if (erc != 0) {
-            return (int64_t)erc;
-        }
-    }
+    int guard = i686_thread_exec_begin(ctx);
+    if (guard) return guard;
 
     if (i686_fetch_cstr(ctx, ctx->gpr[I686_REG_EBX], path, sizeof(path)) != 0) {
         return -EFAULT;
@@ -298,7 +296,7 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
 
             free_strv(argv);
             free_strv(envp);
-            return -e;
+            return i686_host_error(e);
         }
         {
             char magic[2];
@@ -335,7 +333,7 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
     if (depth == 5U) {
         free_strv(argv);
         free_strv(envp);
-        return -ELOOP;
+        return i686_host_error(ELOOP);
     }
     /* I686-R10-1: heap-duplicate the exec path — path[] is stack-local
      * and post-exec readers outlive this frame. */
@@ -354,6 +352,7 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
         free_strv(envp);
         return rc;
     }
+    i686_thread_exec_commit(ctx);
     exec_close_cloexec_fds();
     extern void i686_vm32_futex_reset(void);
     i686_vm32_futex_reset();

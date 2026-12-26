@@ -46,6 +46,7 @@
  * marshalling path test-covered and compile-checked.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -107,7 +108,7 @@ static int64_t sys_stime(i686_ctx_t *ctx, uint32_t tptr)
         struct timespec ht = { .tv_sec = (time_t)(int64_t)t, .tv_nsec = 0 };
 
         if (clock_settime(CLOCK_REALTIME, &ht) != 0) {
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         return 0;
     }
@@ -154,7 +155,7 @@ static int64_t sys_gettimeofday(i686_ctx_t *ctx, uint32_t tv_va, uint32_t tz_va)
 
         if (syscall(SYS_gettimeofday, (tv != 0U) ? &h64 : NULL,
                     (tz != 0U) ? &htz : NULL) < 0) {
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         htv.tv_sec  = (time_t)h64.sec;
         htv.tv_usec = (suseconds_t)h64.usec;
@@ -162,7 +163,7 @@ static int64_t sys_gettimeofday(i686_ctx_t *ctx, uint32_t tv_va, uint32_t tz_va)
 #else
     if (gettimeofday((tv != 0U) ? &htv : NULL,
                      (tz != 0U) ? &htz : NULL) != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
 #endif
 
@@ -225,7 +226,7 @@ static int64_t sys_settimeofday(i686_ctx_t *ctx, uint32_t tv_va, uint32_t tz_va)
                          (tv != 0U) ? (const void *)htv : NULL,
                          (tz != 0U) ? (const void *)htz : NULL);
         if (r < 0) {
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         return (int64_t)r;
     }
@@ -254,7 +255,7 @@ static int64_t sys_setitimer(i686_ctx_t *ctx, uint32_t which, uint32_t new_va,
     }
     if (setitimer((int)(int32_t)which, (new_va != 0U) ? &hnew : NULL,
                   (old != 0U) ? &hold : NULL) != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     if (which == 0U && new_va != 0U) {
         /* ITIMER_REAL drives host SIGALRM: arm the bridge (musl's
@@ -284,7 +285,7 @@ static int64_t sys_getitimer(i686_ctx_t *ctx, uint32_t which, uint32_t val_va)
         return -I686_EFAULT;
     }
     if (getitimer((int)(int32_t)which, &h) != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     return i686_time_store_itimerval(ctx, val_va, &h);
 }
@@ -312,7 +313,7 @@ static int64_t sys_adjtimex(i686_ctx_t *ctx, uint32_t utx_va)
     {
         long r2 = syscall(SYS_adjtimex, &htx);
         if (r2 < 0) {
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         r = i686_time_store_timex32(ctx, utx_va, &htx);
         if (r != 0) {
@@ -348,7 +349,7 @@ static int64_t sys_nanosleep(i686_ctx_t *ctx, uint32_t req_va, uint32_t rem_va)
     if (errno == EINTR && remv != 0U) {
         (void)i686_time_store_ts32(ctx, remv, &rem);
     }
-    return -(long)errno;
+    return i686_host_error(errno);
 }
 
 static clockid_t host_clk_id(uint32_t clk, int *valid)
@@ -400,7 +401,7 @@ static int64_t clock_get_common(i686_ctx_t *ctx, uint32_t clk, uint32_t tp_va,
     int r = (is_res != 0) ? clock_getres(hclk, &ts)
                           : clock_gettime(hclk, &ts);
     if (r != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     if (is_res != 0 && tp_va == 0U) {
         return 0; /* validity probe only */
@@ -429,7 +430,7 @@ static int64_t clock_get_common64(i686_ctx_t *ctx, uint32_t clk, uint32_t tp_va,
     int r = (is_res != 0) ? clock_getres(hclk, &ts)
                           : clock_gettime(hclk, &ts);
     if (r != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     if (is_res != 0 && tp_va == 0U) {
         return 0;
@@ -449,7 +450,7 @@ static int64_t sys_clock_settime(i686_ctx_t *ctx, uint32_t clk, uint32_t tp_va)
         return r;
     }
     if (clock_settime((clockid_t)(int32_t)clk, &ts) != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -466,7 +467,7 @@ static int64_t sys_clock_settime64(i686_ctx_t *ctx, uint32_t clk, uint32_t tp_va
         return r;
     }
     if (clock_settime((clockid_t)(int32_t)clk, &ts) != 0) {
-        return -(long)errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -516,7 +517,7 @@ static int64_t clock_nanosleep_common(i686_ctx_t *ctx, uint32_t clk,
                 (void)((is64 != 0) ? i686_time_store_ts64(ctx, rm, &rem)
                                    : i686_time_store_ts32(ctx, rm, &rem));
             }
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         return (int64_t)r2;
     }
@@ -549,7 +550,7 @@ static int64_t sys_clock_adjtime64(i686_ctx_t *ctx, uint32_t clk, uint32_t utx_v
     {
         long r2 = syscall(SYS_clock_adjtime, (int)(int32_t)clk, &htx);
         if (r2 < 0) {
-            return -(long)errno;
+            return i686_host_error(errno);
         }
         r = i686_copy_to_guest(ctx, utx_va, &htx, sizeof(htx));
         if (r != 0) {

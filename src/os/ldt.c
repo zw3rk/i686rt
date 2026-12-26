@@ -49,6 +49,7 @@
  * competitor and are served by this file either way.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -284,7 +285,7 @@ long i686_sys_modify_ldt(i686_ctx_t *ctx, int func, uint32_t ua, uint32_t bc)
         return (long)n;
     }
     default:
-        return -ENOSYS;
+        return i686_host_error(ENOSYS);
     }
 }
 

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "sys_pass_internal.h"
 #include "syscalls_i386_nr.h"
 
@@ -411,7 +412,7 @@ static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val
                            (unsigned int)op, (unsigned int)val, arg4,
                            huaddr2, (unsigned int)val3);
         if (rc < 0) {
-            rc = (errno == EWOULDBLOCK) ? -EAGAIN : -errno;
+            rc = i686_host_error(errno);
         }
     }
 #else

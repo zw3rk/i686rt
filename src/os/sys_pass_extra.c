@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "os/sys_pass_internal.h"
 
 #ifdef __linux__
@@ -42,7 +43,7 @@ static int64_t r_faccessat2(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     flags = i686_at_eaccess_to_host((int)ctx->gpr[I686_REG_ESI]) |
             i686_at_no_follow_to_host((int)ctx->gpr[I686_REG_ESI]);
@@ -60,7 +61,7 @@ static int64_t r_fchmodat2(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(
         fchmodat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]), host,
@@ -101,7 +102,7 @@ static int64_t r_getrandom(i686_ctx_t *ctx)
 #endif
 
         if (got < 0) {
-            return (done != 0U) ? (int64_t)done : -(int64_t)errno;
+            return (done != 0U) ? (int64_t)done : i686_host_error(errno);
         }
         if (i686_copy_to_guest(ctx, va + done, buf, (size_t)got) != 0) {
             return (done != 0U) ? (int64_t)done : -EFAULT;
@@ -187,7 +188,7 @@ static int64_t r_truncate(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(truncate(host,
                                  (off_t)(int32_t)ctx->gpr[I686_REG_ECX]));
@@ -211,7 +212,7 @@ static int64_t r_truncate64(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(truncate(host, (off_t)len));
 }
@@ -224,7 +225,7 @@ static int64_t r_times(i686_ctx_t *ctx)
     uint32_t out[4];
 
     if (r == (clock_t)-1) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     out[0] = (uint32_t)t.tms_utime;
     out[1] = (uint32_t)t.tms_stime;
@@ -245,7 +246,7 @@ static int64_t r_getrusage(i686_ctx_t *ctx)
     struct rusage ru;
 
     if (getrusage((int)(int32_t)ctx->gpr[I686_REG_EBX], &ru) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return i686_rusage_to_guest(ctx, ctx->gpr[I686_REG_ECX], &ru);
 }

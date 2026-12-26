@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "os/sys_sock_internal.h"
 
 #include <errno.h>
@@ -238,7 +239,7 @@ static int msghdr_build(i686_ctx_t *ctx, uint32_t msg_va, int dir_recv,
         return -EFAULT;
     }
     if (gm->msg_iovlen > I686_UIO_MAXIOV) {
-        return -EMSGSIZE; /* net/compat.c get_compat_msghdr */
+        return i686_host_error(EMSGSIZE); /* net/compat.c get_compat_msghdr */
     }
     if (!dir_recv && gm->msg_controllen != 0U &&
         gm->msg_controllen < I686_CMSG32_HDR) {
@@ -464,7 +465,7 @@ int64_t i686_sock_sendmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     }
     r = sendmsg((int)fd, &hm, (int)flags);
     if (r < 0) {
-        r = -(int64_t)errno;
+        r = i686_host_error(errno);
     }
     msghdr_free(&hm, hiov, stack_iov, gm.msg_iovlen, hctl, stack_ctl);
     return r;
@@ -490,7 +491,7 @@ int64_t i686_sock_recvmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t msg_va,
     }
     r = recvmsg((int)fd, &hm, (int)flags);
     if (r < 0) {
-        rc = -(int)errno;
+        rc = i686_host_error(errno);
         msghdr_free(&hm, hiov, stack_iov, gm.msg_iovlen, hctl, stack_ctl);
         return (int64_t)rc;
     }
@@ -733,7 +734,7 @@ int64_t i686_sock_recvmmsg(i686_ctx_t *ctx, uint32_t fd, uint32_t vec_va,
                         last = -(int64_t)EINTR;
                         break;
                     }
-                    last = -(int64_t)e;
+                    last = i686_host_error(e);
                     break;
                 }
                 fl |= (uint32_t)MSG_DONTWAIT;

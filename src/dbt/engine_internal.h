@@ -57,7 +57,7 @@ int dbt_tcache_ensure(void);
 /* Release the calling thread's translation cache (translated blocks,
  * fault-site tables and the backing region). Idempotent; safe when the
  * thread never entered the DBT. Runs at guest thread exit
- * (i686_thread_exit_teardown) and as the pthread-key destructor. */
+ * (i686_thread_exit) and as the pthread-key destructor. */
 void dbt_tcache_fini(void);
 extern __thread i686_ctx_t *g_dbt_run_ctx;
 

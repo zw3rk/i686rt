@@ -56,6 +56,7 @@
  * wires it from i686_syscalls_init_once() (src/os/syscalls.c) at S8.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -313,7 +314,7 @@ static int64_t r_vm86(i686_ctx_t *ctx)
     case I686_VM86_CMD_ENTER_NO_BYPASS:
         return vm86_do_enter(ctx, ctx->gpr[I686_REG_ECX], 1);
     case I686_VM86_CMD_REQUEST_IRQ:
-        return -ENOSYS;
+        return i686_host_error(ENOSYS);
     case I686_VM86_CMD_FREE_IRQ:
     case I686_VM86_CMD_GET_IRQ_BITS:
     case I686_VM86_CMD_GET_AND_RESET_IRQ:

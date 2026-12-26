@@ -27,6 +27,7 @@
  * status.  i686_syscall_name(nr) is provided for tracing/diagnostics.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -72,7 +73,7 @@ static void guest_store_le32(uint8_t *p, uint32_t v)
  * Short (partial) read/write counts are genuine syscall results. */
 static long host_ret(ssize_t n)
 {
-    return (n < 0) ? -(long)errno : (long)n;
+    return (n < 0) ? i686_host_error(errno) : (long)n;
 }
 
 /* Guest u32 result as the kernel would leave it in EAX: vm_mmap2 returns
@@ -105,7 +106,7 @@ static long sys_read(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va, uint32_t cou
         }
         n = read((int)fd, tmp, (size_t)count);
         if (n < 0) {
-            long err = -(long)errno;
+            long err = i686_host_error(errno);
             if (tmp != sbuf) {
                 free(tmp);
             }
@@ -148,7 +149,7 @@ static long sys_write(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va, uint32_t co
         }
         n = write((int)fd, tmp, (size_t)count);
         if (n < 0) {
-            long err = -(long)errno;
+            long err = i686_host_error(errno);
             if (tmp != sbuf) {
                 free(tmp);
             }
@@ -345,7 +346,7 @@ static int64_t r_fork(i686_ctx_t *ctx)
     pid_t pid = fork();
 
     if (pid < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (pid == 0) {
         /* Child: a fresh host pid, reported by getpid(20) from now on. */
@@ -364,7 +365,7 @@ static long sys_wait4(i686_ctx_t *ctx, int32_t pid, uint32_t status_va,
     pid_t r = wait4((pid_t)pid, &status, (int)options, rup);
 
     if (r < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (r == 0) return 0; /* WNOHANG: neither output is defined. */
     if (status_va != 0U) {

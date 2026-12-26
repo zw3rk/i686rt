@@ -4,6 +4,7 @@
 #include "os/marshal.h"
 #include "rt32/rt32.h"
 #include "vm/vm32.h"
+#include "os/host_errno.h"
 #include "vm/vm_file.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -44,6 +45,9 @@ static int64_t call(long nr, uint32_t a, uint32_t b, uint32_t c)
 
 static void syscalls(const char *path)
 {
+    CHECK(i686_host_error(EDEADLK) == -35 && i686_host_error(ENOSYS) == -38);
+    CHECK(i686_host_error(ECONNREFUSED) == -111 && i686_host_error(EOVERFLOW) == -75);
+    CHECK(call(999, 0, 0, 0) == -38); /* marshal already returns Linux errno */
     int fds[2];
     REQUIRE(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
     CHECK(call(3, (uint32_t)fds[0], DATA + 256, 1) == -11);
@@ -86,15 +90,25 @@ static void replace(const char *path, int fd, uint32_t old, int kind)
     size_t count = cpu.region_count;
     if (kind == 1) REQUIRE(ftruncate(fd, 0) == 0);
     else image(fd, old + PAGE, kind == 2);
+    if (kind == 4) {
+        /* 2050 strings fill more than the guest stack, despite reusing
+         * the same 4096-byte source. A truncated argv must not succeed. */
+        uint32_t *vec = i686_guest_ptr(&cpu, DATA + 128);
+        for (size_t i = 0; i < 2050; i++) vec[i] = DATA + 12288;
+        vec[2050] = 0;
+        memset(i686_guest_ptr(&cpu, DATA + 12288), 'a', 4095);
+    }
+    if (!kind) i686_vm_file_set_state(old, PAGE, I686_PAGE_COW_DIRTY);
     int64_t rc = call(11, DATA, kind == 3 ? 0 : DATA + 128, 0);
     if (kind) {
-        CHECK(rc == (kind == 3 ? -12 : -8));
+        CHECK(rc == (kind >= 3 ? -12 : -8));
         CHECK(cpu.eip == old + 256 && cpu.region_count == count);
         CHECK(i686_vm_file_prot(old) == 5 && i686_vm_file_prot(DATA) == 3);
         if (i686_vm_file_prot(old) == 5)
             CHECK(*(uint8_t *)i686_guest_ptr(&cpu, old + 256) == 0x90);
         return;
     }
+    CHECK(i686_vm_file_state(old) == I686_PAGE_ANON);
     CHECK(rc == 0 && cpu.eip == old + PAGE + 256);
     CHECK(i686_vm_file_prot(old) == 0 && i686_vm_file_prot(DATA) == 0);
     int n = 0;
@@ -125,7 +139,7 @@ int main(int argc, char **argv)
     i686_syscalls_init_once();
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);
     image(fd, TEXT, 0);
-    if (argc == 1 || !strcmp(argv[1], "syscalls")) syscalls(path);
+    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) syscalls(path);
     rt32_elf_info_t info;
     REQUIRE(rt32_elf_load(&cpu, fd, path, &info) == 0);
     if (fcntl(fd, F_GETFD) < 0) {
@@ -133,9 +147,9 @@ int main(int argc, char **argv)
         fd = open(path, O_RDWR);
         REQUIRE(fd >= 0);
     }
-    if (argc == 1 || !strcmp(argv[1], "recover"))
-        for (int k = 1; k <= 3; k++) replace(path, fd, TEXT, k);
-    if (argc == 1 || !strcmp(argv[1], "success")) {
+    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "recover"))
+        for (int k = 1; k <= 4; k++) replace(path, fd, TEXT, k);
+    if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "success")) {
         replace(path, fd, TEXT, 0);
         replace(path, fd, TEXT + PAGE, 0);
     }

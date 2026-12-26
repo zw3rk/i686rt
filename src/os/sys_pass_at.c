@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "os/sys_pass_internal.h"
 
 #include <sys/time.h>
@@ -45,7 +46,7 @@ static int64_t r_unlinkat(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(
         unlinkat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]), host,
@@ -61,7 +62,7 @@ static int64_t r_mkdirat(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(mkdirat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]),
                                 host, (mode_t)ctx->gpr[I686_REG_EDX]));
@@ -76,7 +77,7 @@ static int64_t r_mknodat(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     /* i386 dev_t is old-style 32-bit (major<<8|minor in 16 bits here). */
     return host_ret_int(mknodat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]),
@@ -93,7 +94,7 @@ static int64_t r_mknod(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(mknodat(AT_FDCWD, host,
                                 (mode_t)ctx->gpr[I686_REG_ECX],
@@ -115,7 +116,7 @@ static int64_t rename_common(i686_ctx_t *ctx, uint32_t flags)
     }
     if (i686_at_path_to_host(ctx, oldp, oldh) != 0 ||
         i686_at_path_to_host(ctx, newp, newh) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     if (flags == 0U) {
         return host_ret_int(renameat(ofd, oldh, nfd, newh));
@@ -150,7 +151,7 @@ static int64_t r_linkat(i686_ctx_t *ctx)
     }
     if (i686_at_path_to_host(ctx, oldp, oldh) != 0 ||
         i686_at_path_to_host(ctx, newp, newh) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(
         linkat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]), oldh,
@@ -170,7 +171,7 @@ static int64_t r_symlinkat(i686_ctx_t *ctx)
     }
     /* The target is link content: stored verbatim, never sysroot-joined. */
     if (i686_at_path_to_host(ctx, linkp, linkh) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     return host_ret_int(symlinkat(target,
                                   i686_at_fd_to_host(ctx->gpr[I686_REG_ECX]),
@@ -190,7 +191,7 @@ static int64_t r_readlinkat(i686_ctx_t *ctx)
         return -EFAULT;
     }
     if (i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     if (cap > sizeof out) {
         cap = (uint32_t)sizeof out;
@@ -198,7 +199,7 @@ static int64_t r_readlinkat(i686_ctx_t *ctx)
     n = readlinkat(i686_at_fd_to_host(ctx->gpr[I686_REG_EBX]), host, out,
                    cap);
     if (n < 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     rc = i686_copy_to_guest(ctx, ctx->gpr[I686_REG_EDX], out, (size_t)n);
     return (rc != 0) ? rc : (int64_t)n;
@@ -223,7 +224,7 @@ static int64_t utimens_common(i686_ctx_t *ctx, int is64)
         return -EFAULT;
     }
     if (has_path && i686_at_path_to_host(ctx, path, host) != 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     if (tva != 0U) {
         uint8_t raw[32];

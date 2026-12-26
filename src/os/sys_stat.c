@@ -92,6 +92,7 @@
  * the cookie table here is file-local per the lane card.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -172,7 +173,7 @@ static void host_stat_times(const struct stat *s, int64_t sec[3],
 
 static int64_t err_neg(void)
 {
-    return -(int64_t)errno;
+    return i686_host_error(errno);
 }
 
 /* ---- host stat/statfs -> guest wire converters -------------------------
@@ -849,7 +850,7 @@ static int64_t h_statx(i686_ctx_t *ctx)
     (void)dirfd;
     (void)flags;
     (void)mask;
-    return -ENOSYS;
+    return i686_host_error(ENOSYS);
 #else
     _Alignas(8) uint8_t stx[512];
     memset(stx, 0, sizeof(stx));

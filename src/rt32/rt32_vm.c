@@ -7,6 +7,7 @@
  * Vendored from a32rt/src/vm.c @ d84feb3 (D13).
  */
 #define _GNU_SOURCE
+#include "os/host_errno.h"
 #include "rt32_vm_internal.h"
 #include <errno.h>
 #include <stdatomic.h>
@@ -62,7 +63,7 @@ int rt32_vm_reserve_prot_none(i686_ctx_t *ctx, uint32_t start, uint32_t len)
     res = mmap(i686_guest_ptr(ctx, start), (size_t)len, PROT_NONE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (res == MAP_FAILED) {
-        return -errno;
+        return i686_host_error(errno);
     }
     return 0;
 }
@@ -96,7 +97,7 @@ static int vm_stage_shared_copy(i686_ctx_t *ctx, uint32_t va, size_t len,
                 continue;
             }
             memset(dst, 0, len);
-            return -e;
+            return i686_host_error(e);
         }
         if (n == 0) {
             break;
@@ -122,7 +123,7 @@ int rt32_vm_mmap2_staged_a2_locked(i686_ctx_t *ctx, uint32_t target_va,
     int rc;
     /* Caller holds VM lock + subpage lock (R3-2, VM outer). */
     if (mprotect(cover, cover_len, PROT_READ | PROT_WRITE) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (is_anon) {
         memset(i686_guest_ptr(ctx, target_va), 0, len);
@@ -743,9 +744,10 @@ int rt32_vm_reset_for_exec(i686_ctx_t *ctx)
     g_vm_mmap_cursor = RT32_MMAP_BASE_32;
     ctx->vdso_base = 0U;
     int rc = i686_vm_file_untrack_map(0U, RT32_WINDOW_SIZE);
-    rt32_vm_file_sync_prot_locked(0U, 0xFFFFF000U);
-    i686_vm_file_set_prot(0xFFFFF000U, 0x1000U, 0U);
-    i686_vm_file_flags_clear(0xFFFFF000U, 0x1000U, 0x80u);
+    i686_vm_file_set_state(0, RT32_WINDOW_SIZE, I686_PAGE_ANON);
+    i686_vm_file_set_prot(0, RT32_WINDOW_SIZE, 0);
+    i686_vm_file_flags_clear(0, RT32_WINDOW_SIZE, UINT8_MAX);
+    vm_bump_epoch();
     rt32_vm_sync_to_ctx(ctx);
     rt32_vm_lock_release();
     return rc;

@@ -8,6 +8,7 @@
 #ifndef I686_SYS_MISC_INTERNAL_H
 #define I686_SYS_MISC_INTERNAL_H
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -263,7 +264,7 @@ static inline void wr_le64(uint8_t *p, uint64_t v)
 
 static inline int64_t fixup(int64_t r)
 {
-    return (r < 0) ? -(int64_t)errno : r;
+    return (r < 0) ? i686_host_error(errno) : r;
 }
 
 void i686_fdset_g2h(uint8_t *host128, const uint8_t *guest, uint32_t n);

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "sys_pass_internal.h"
 
 static long sys_setgroups32(i686_ctx_t *ctx, uint32_t n, uint32_t list_va)
@@ -46,7 +47,7 @@ static long sys_getgroups32(i686_ctx_t *ctx, uint32_t size, uint32_t list_va)
     int r = getgroups((int)size, g);
     if (r < 0) {
         free(g);
-        return -errno;
+        return i686_host_error(errno);
     }
     if (guest_ptr_bad(list_va) ||
         i686_copy_to_guest(ctx, list_va, g, (size_t)r * sizeof *g) != 0) {
@@ -72,7 +73,7 @@ static long sys_getgroups16(i686_ctx_t *ctx, uint32_t size, uint32_t list_va)
     int r = getgroups((int)size, g);
     if (r < 0) {
         free(g);
-        return -errno;
+        return i686_host_error(errno);
     }
     uint8_t *out = malloc((size_t)r * 2U);
     if (out == NULL) {
@@ -107,13 +108,13 @@ static long sys_dup3(uint32_t oldfd, uint32_t newfd, uint32_t flags)
         }
         fd = dup2((int)oldfd, (int)newfd);
         if (fd < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         if ((flags & 0x80000u) != 0U) {
             if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
                 int e = errno;
                 (void)close(fd);
-                return -e;
+                return i686_host_error(e);
             }
         }
         return fd;
@@ -133,7 +134,7 @@ static long sys_pipe2(i686_ctx_t *ctx, uint32_t fds_va, uint32_t flags)
     }
 #ifdef __APPLE__
     if (pipe(fds) < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if ((flags & HOST_O_NONBLOCK) != 0U) {
         if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 ||
@@ -141,7 +142,7 @@ static long sys_pipe2(i686_ctx_t *ctx, uint32_t fds_va, uint32_t flags)
             int e = errno;
             (void)close(fds[0]);
             (void)close(fds[1]);
-            return -e;
+            return i686_host_error(e);
         }
     }
     if ((flags & HOST_O_CLOEXEC) != 0U) {
@@ -150,7 +151,7 @@ static long sys_pipe2(i686_ctx_t *ctx, uint32_t fds_va, uint32_t flags)
     }
 #else
     if (pipe2(fds, (int)flags) < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
 #endif
     if (guest_ptr_bad(fds_va) ||
@@ -177,7 +178,7 @@ static long ioctl_buf(i686_ctx_t *ctx, uint32_t fd, uint32_t req, uint32_t arg,
     }
     long r = ioctl((int)fd, (unsigned long)req, buf);
     if (r < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (!set_direction) {
         if (i686_copy_to_guest(ctx, arg, buf, len) != 0) {
@@ -259,7 +260,7 @@ int64_t i686_pass_r_writev(i686_ctx_t *ctx)
             }
             n = write(fd, stk, chunk);
             if (n < 0) {
-                return (total > 0) ? total : -(int64_t)errno;
+                return (total > 0) ? total : i686_host_error(errno);
             }
             total += n;
             if ((size_t)n < chunk) {
@@ -296,7 +297,7 @@ int64_t i686_pass_r_readv(i686_ctx_t *ctx)
             }
             n = read(fd, stk, chunk);
             if (n < 0) {
-                return (total > 0) ? total : -(int64_t)errno;
+                return (total > 0) ? total : i686_host_error(errno);
             }
             if (i686_copy_to_guest(ctx, iov.base + off, stk, (size_t)n) != 0) {
                 return (total > 0) ? total : -EFAULT;
@@ -466,7 +467,7 @@ static long sys_pread64(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va,
         ssize_t n = pread((int)fd, stk, chunk, pos + (off_t)total);
         int rc;
         if (n < 0) {
-            return (total > 0u) ? (long)total : -(long)errno;
+            return (total > 0u) ? (long)total : i686_host_error(errno);
         }
         if (n == 0) {
             break;
@@ -512,7 +513,7 @@ static long sys_pwrite64(i686_ctx_t *ctx, uint32_t fd, uint32_t buf_va,
         }
         n = pwrite((int)fd, stk, chunk, pos + (off_t)total);
         if (n < 0) {
-            return (total > 0u) ? (long)total : -(long)errno;
+            return (total > 0u) ? (long)total : i686_host_error(errno);
         }
         total += (uint64_t)n;
         if ((size_t)n < chunk) {

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "os/host_errno.h"
 #include "sys_pass_internal.h"
 
 long i686_open_flags_to_host(uint32_t guest_flags)
@@ -448,7 +449,7 @@ static long sys_readlink(i686_ctx_t *ctx, uint32_t link_va, uint32_t buf_va,
     }
     n = readlink(linkp, target, sizeof target - 1U);
     if (n < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if ((size_t)n > bufsiz) {
         n = (ssize_t)bufsiz;
@@ -588,7 +589,7 @@ static long sys_getcwd(i686_ctx_t *ctx, uint32_t buf_va, uint32_t size)
     const char *guest_view;
 
     if (getcwd(cwd, sizeof cwd) == NULL) {
-        return -errno;
+        return i686_host_error(errno);
     }
     guest_view = strip_sysroot_view(ctx, cwd, view, sizeof view);
     return i686_getcwd_store(ctx, buf_va, size, guest_view,
@@ -663,7 +664,7 @@ int64_t i686_pass_r_llseek(i686_ctx_t *ctx)
     }
     pos = lseek((int)ctx->gpr[I686_REG_EBX], (off_t)off, (int)whence);
     if (pos < 0) {
-        return -(int64_t)errno;
+        return i686_host_error(errno);
     }
     res64 = (uint64_t)pos;
     if (guest_ptr_bad(res_va) ||

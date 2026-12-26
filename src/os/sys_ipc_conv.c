@@ -7,6 +7,7 @@
  */
 
 #define _GNU_SOURCE
+#include "os/host_errno.h"
 #include "os/sys_ipc_internal.h"
 
 #include <errno.h>
@@ -120,7 +121,7 @@ int i686_ipc_msgbuf_pack(uint8_t *host_buf, size_t host_len,
                          const uint8_t *guest_buf, uint32_t msgsz)
 {
     if (host_len < sizeof(long) + (size_t)msgsz) {
-        return -EOVERFLOW;
+        return i686_host_error(EOVERFLOW);
     }
     int64_t mtype = (int64_t)(int32_t)((uint32_t)guest_buf[0] |
                                        ((uint32_t)guest_buf[1] << 8) |
@@ -136,7 +137,7 @@ int i686_ipc_msgbuf_unpack(uint8_t *guest_buf, size_t guest_len,
                            const uint8_t *host_buf, uint32_t rlen)
 {
     if (guest_len < 4U + (size_t)rlen) {
-        return -EOVERFLOW;
+        return i686_host_error(EOVERFLOW);
     }
     long hm = 0;
     memcpy(&hm, host_buf, sizeof hm);

@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "os/host_errno.h"
 #include "os/backend.h"
 
 #include <errno.h>
@@ -66,7 +67,7 @@ int i686_darwin_wait_fd(int fd, int for_write, rt_worker_sync_t *ws,
     }
     rc = poll(pf, (nfds_t)n, timeout_ms);
     if (rc < 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     if (rc == 0 || !lease_valid(ws, expected_seq)) {
         return 0;
@@ -110,7 +111,7 @@ int64_t rt_host_openat(int dirfd, const char *path, int linux_flags, uint32_t mo
     }
     fd = openat(dirfd, path, flags, (mode_t)mode);
     if (fd < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     /* O_CLOEXEC is applied post-open: portability across SDKs. */
     if (cloexec != 0) {
@@ -121,7 +122,7 @@ int64_t rt_host_openat(int dirfd, const char *path, int linux_flags, uint32_t mo
 
 int64_t rt_host_close(int fd)
 {
-    return (close(fd) == 0) ? 0 : (int64_t)-errno;
+    return (close(fd) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_read(int fd, void *buf, size_t count,
@@ -136,7 +137,7 @@ int64_t rt_host_read(int fd, void *buf, size_t count,
         return -EINTR;
     }
     n = read(fd, buf, count);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_write(int fd, const void *buf, size_t count,
@@ -151,19 +152,19 @@ int64_t rt_host_write(int fd, const void *buf, size_t count,
         return -EINTR;
     }
     n = write(fd, buf, count);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_pread64(int fd, void *buf, size_t count, int64_t offset)
 {
     ssize_t n = pread(fd, buf, count, (off_t)offset);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_pwrite64(int fd, const void *buf, size_t count, int64_t offset)
 {
     ssize_t n = pwrite(fd, buf, count, (off_t)offset);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_readv(int fd, const struct iovec *iov, int iovcnt,
@@ -178,7 +179,7 @@ int64_t rt_host_readv(int fd, const struct iovec *iov, int iovcnt,
         return -EINTR;
     }
     n = readv(fd, iov, iovcnt);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_writev(int fd, const struct iovec *iov, int iovcnt,
@@ -193,13 +194,13 @@ int64_t rt_host_writev(int fd, const struct iovec *iov, int iovcnt,
         return -EINTR;
     }
     n = writev(fd, iov, iovcnt);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_lseek(int fd, int64_t offset, int linux_whence)
 {
     off_t rc = lseek(fd, (off_t)offset, linux_whence);
-    return (rc == (off_t)-1) ? (int64_t)-errno : (int64_t)rc;
+    return (rc == (off_t)-1) ? (int64_t)i686_host_error(errno) : (int64_t)rc;
 }
 
 int64_t rt_host_fstatat(int dirfd, const char *path, void *linux_statx_out,
@@ -211,12 +212,12 @@ int64_t rt_host_fstatat(int dirfd, const char *path, void *linux_statx_out,
     (void)path;
     (void)linux_statx_out;
     (void)linux_flags;
-    return -ENOSYS;
+    return i686_host_error(ENOSYS);
 }
 
 int64_t rt_host_ftruncate(int fd, int64_t length)
 {
-    return (ftruncate(fd, (off_t)length) == 0) ? 0 : (int64_t)-errno;
+    return (ftruncate(fd, (off_t)length) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_fallocate(int fd, int mode, int64_t offset, int64_t len)
@@ -224,7 +225,7 @@ int64_t rt_host_fallocate(int fd, int mode, int64_t offset, int64_t len)
     (void)mode;
     /* F_ALLOCATECONTIG/F_ALLOCATEALL as zero-fill reservation. */
     if (ftruncate(fd, (off_t)(offset + len)) != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     return 0;
 }
@@ -245,7 +246,7 @@ int64_t rt_host_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
         }
         n = pread(in_fd, chunk, want, off + (off_t)done);
         if (n < 0) {
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         if (n == 0) {
             break;
@@ -253,7 +254,7 @@ int64_t rt_host_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
         while (wdone < (size_t)n) {
             w = write(out_fd, chunk + wdone, (size_t)n - wdone);
             if (w < 0) {
-                return (int64_t)-errno;
+                return (int64_t)i686_host_error(errno);
             }
             wdone += (size_t)w;
         }
@@ -280,7 +281,7 @@ int64_t rt_host_copy_file_range(int fd_in, int64_t *off_in, int fd_out,
         return (int64_t)-EINVAL;
     }
     if (in < 0 || out < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     while ((size_t)done < len) {
         size_t want = len - (size_t)done;
@@ -294,7 +295,7 @@ int64_t rt_host_copy_file_range(int fd_in, int64_t *off_in, int fd_out,
             if (done > 0) {
                 break;
             }
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         if (n == 0) {
             break;
@@ -311,7 +312,7 @@ int64_t rt_host_copy_file_range(int fd_in, int64_t *off_in, int fd_out,
                 if (done > 0) {
                     goto copy_done;
                 }
-                return (int64_t)-errno;
+                return (int64_t)i686_host_error(errno);
             }
             wdone += (size_t)w;
         }
@@ -335,7 +336,7 @@ int64_t rt_host_fsync(int fd, int datasync_only)
     if (rc != 0 && datasync_only != 0) {
         rc = fsync(fd);
     }
-    return (rc == 0) ? 0 : (int64_t)-errno;
+    return (rc == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_getdents64(int fd, void *linux_dirent64_buf, size_t buf_size)
@@ -345,7 +346,7 @@ int64_t rt_host_getdents64(int fd, void *linux_dirent64_buf, size_t buf_size)
     (void)fd;
     (void)linux_dirent64_buf;
     (void)buf_size;
-    return -ENOSYS;
+    return i686_host_error(ENOSYS);
 }
 
 int64_t rt_host_fcntl(int fd, int linux_cmd, uint64_t arg)
@@ -353,19 +354,19 @@ int64_t rt_host_fcntl(int fd, int linux_cmd, uint64_t arg)
     /* Linux F_* numbers differ; the marshal lane translates. Direct
      * pass-through for the handful that coincide (F_DUPFD, F_GETFL...). */
     int rc = fcntl(fd, linux_cmd, (int)arg);
-    return (rc < 0) ? (int64_t)-errno : (int64_t)rc;
+    return (rc < 0) ? (int64_t)i686_host_error(errno) : (int64_t)rc;
 }
 
 int64_t rt_host_ioctl(int fd, uint64_t linux_req, void *arg)
 {
     int rc = ioctl(fd, (unsigned long)linux_req, arg);
-    return (rc < 0) ? (int64_t)-errno : (int64_t)rc;
+    return (rc < 0) ? (int64_t)i686_host_error(errno) : (int64_t)rc;
 }
 
 int64_t rt_host_dup(int oldfd)
 {
     int fd = dup(oldfd);
-    return (fd < 0) ? (int64_t)-errno : (int64_t)fd;
+    return (fd < 0) ? (int64_t)i686_host_error(errno) : (int64_t)fd;
 }
 
 int64_t rt_host_dup3(int oldfd, int newfd, int linux_flags)
@@ -374,7 +375,7 @@ int64_t rt_host_dup3(int oldfd, int newfd, int linux_flags)
     (void)linux_flags;
     fd = dup2(oldfd, newfd);
     if (fd < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     return (int64_t)fd;
@@ -383,7 +384,7 @@ int64_t rt_host_dup3(int oldfd, int newfd, int linux_flags)
 int64_t rt_host_pipe2(int fds[2], int linux_flags)
 {
     if (pipe(fds) != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if ((linux_flags & 02000000) != 0) { /* O_CLOEXEC */
         (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
@@ -399,18 +400,18 @@ int64_t rt_host_pipe2(int fds[2], int linux_flags)
 int64_t rt_host_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz)
 {
     ssize_t n = readlinkat(dirfd, path, buf, bufsiz);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_unlinkat(int dirfd, const char *path, int linux_flags)
 {
     int flags = (linux_flags & 0x200) ? AT_REMOVEDIR : 0;
-    return (unlinkat(dirfd, path, flags) == 0) ? 0 : (int64_t)-errno;
+    return (unlinkat(dirfd, path, flags) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_mkdirat(int dirfd, const char *path, uint32_t mode)
 {
-    return (mkdirat(dirfd, path, (mode_t)mode) == 0) ? 0 : (int64_t)-errno;
+    return (mkdirat(dirfd, path, (mode_t)mode) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_renameat2(int olddirfd, const char *oldpath, int newdirfd,
@@ -421,12 +422,12 @@ int64_t rt_host_renameat2(int olddirfd, const char *oldpath, int newdirfd,
     }
     return (renameat(olddirfd, oldpath, newdirfd, newpath) == 0)
                ? 0
-               : (int64_t)-errno;
+               : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_symlinkat(const char *target, int newdirfd, const char *linkpath)
 {
-    return (symlinkat(target, newdirfd, linkpath) == 0) ? 0 : (int64_t)-errno;
+    return (symlinkat(target, newdirfd, linkpath) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_linkat(int olddirfd, const char *oldpath, int newdirfd,
@@ -434,18 +435,18 @@ int64_t rt_host_linkat(int olddirfd, const char *oldpath, int newdirfd,
 {
     return (linkat(olddirfd, oldpath, newdirfd, newpath, flags) == 0)
                ? 0
-               : (int64_t)-errno;
+               : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_faccessat2(int dirfd, const char *path, int mode, int flags)
 {
-    return (faccessat(dirfd, path, mode, flags) == 0) ? 0 : (int64_t)-errno;
+    return (faccessat(dirfd, path, mode, flags) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_fchmodat(int dirfd, const char *path, uint32_t mode, int flags)
 {
     (void)flags;
-    return (fchmodat(dirfd, path, (mode_t)mode, 0) == 0) ? 0 : (int64_t)-errno;
+    return (fchmodat(dirfd, path, (mode_t)mode, 0) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_fchownat(int dirfd, const char *path, uint32_t uid, uint32_t gid,
@@ -453,7 +454,7 @@ int64_t rt_host_fchownat(int dirfd, const char *path, uint32_t uid, uint32_t gid
 {
     return (fchownat(dirfd, path, (uid_t)uid, (gid_t)gid, flags) == 0)
                ? 0
-               : (int64_t)-errno;
+               : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_utimensat(int dirfd, const char *path,
@@ -468,25 +469,25 @@ int64_t rt_host_utimensat(int dirfd, const char *path,
         tv[0].tv_usec = (suseconds_t)(times[0].tv_nsec / 1000L);
         tv[1].tv_sec = times[1].tv_sec;
         tv[1].tv_usec = (suseconds_t)(times[1].tv_nsec / 1000L);
-        return (lutimes(path, tv) == 0) ? 0 : (int64_t)-errno;
+        return (lutimes(path, tv) == 0) ? 0 : (int64_t)i686_host_error(errno);
     }
     (void)dirfd;
-    return (lutimes(path, NULL) == 0) ? 0 : (int64_t)-errno;
+    return (lutimes(path, NULL) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_getcwd(char *buf, size_t size)
 {
-    return (getcwd(buf, size) == NULL) ? (int64_t)-errno : 0;
+    return (getcwd(buf, size) == NULL) ? (int64_t)i686_host_error(errno) : 0;
 }
 
 int64_t rt_host_chdir(const char *path)
 {
-    return (chdir(path) == 0) ? 0 : (int64_t)-errno;
+    return (chdir(path) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_fchdir(int fd)
 {
-    return (fchdir(fd) == 0) ? 0 : (int64_t)-errno;
+    return (fchdir(fd) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 

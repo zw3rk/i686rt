@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "os/host_errno.h"
 #include "os/backend.h"
 
 #include <errno.h>
@@ -88,7 +89,7 @@ int64_t rt_host_socket(int linux_domain, int linux_type, int protocol)
 {
     int fd = socket(linux_domain, linux_type & 0xff, protocol);
     if (fd < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if ((linux_type & 02000000) != 0) { /* SOCK_CLOEXEC */
         (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -103,7 +104,7 @@ int64_t rt_host_socketpair(int linux_domain, int linux_type, int protocol,
                            int sv[2])
 {
     if (socketpair(linux_domain, linux_type & 0xff, protocol, sv) != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     /* I686-R12-4: mirror the SOCK_CLOEXEC/SOCK_NONBLOCK handling of
      * rt_host_socket on both ends of the pair. */
@@ -122,7 +123,7 @@ int64_t rt_host_socketpair(int linux_domain, int linux_type, int protocol,
 
 int64_t rt_host_bind(int fd, const void *linux_addr, uint32_t addrlen)
 {
-    return (bind(fd, linux_addr, (socklen_t)addrlen) == 0) ? 0 : (int64_t)-errno;
+    return (bind(fd, linux_addr, (socklen_t)addrlen) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_connect(int fd, const void *linux_addr, uint32_t addrlen,
@@ -137,12 +138,12 @@ int64_t rt_host_connect(int fd, const void *linux_addr, uint32_t addrlen,
         return -EINTR;
     }
     rc = connect(fd, linux_addr, (socklen_t)addrlen);
-    return (rc == 0) ? 0 : (int64_t)-errno;
+    return (rc == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_listen(int fd, int backlog)
 {
-    return (listen(fd, backlog) == 0) ? 0 : (int64_t)-errno;
+    return (listen(fd, backlog) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_accept4(int fd, void *linux_addr_out, uint32_t *addrlen_inout,
@@ -160,7 +161,7 @@ int64_t rt_host_accept4(int fd, void *linux_addr_out, uint32_t *addrlen_inout,
     }
     cfd = accept(fd, linux_addr_out, (addrlen_inout != NULL) ? &len : NULL);
     if (cfd < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     /* I686-R12-4: mirror the SOCK_CLOEXEC/SOCK_NONBLOCK handling of
      * rt_host_socket on the accepted fd. */
@@ -190,7 +191,7 @@ int64_t rt_host_sendto(int fd, const void *buf, size_t len, int linux_flags,
         return -EINTR;
     }
     n = sendto(fd, buf, len, linux_flags, linux_dest_addr, (socklen_t)addrlen);
-    return (n < 0) ? (int64_t)-errno : (int64_t)n;
+    return (n < 0) ? (int64_t)i686_host_error(errno) : (int64_t)n;
 }
 
 int64_t rt_host_recvfrom(int fd, void *buf, size_t len, int linux_flags,
@@ -209,7 +210,7 @@ int64_t rt_host_recvfrom(int fd, void *buf, size_t len, int linux_flags,
     n = recvfrom(fd, buf, len, linux_flags, linux_src_addr_out,
                  (addrlen_inout != NULL) ? &len2 : NULL);
     if (n < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if (addrlen_inout != NULL) {
         *addrlen_inout = (uint32_t)len2;
@@ -222,7 +223,7 @@ int64_t rt_host_getsockname(int fd, void *linux_addr_out, uint32_t *addrlen_inou
     socklen_t len = (socklen_t)*addrlen_inout;
     int rc = getsockname(fd, linux_addr_out, &len);
     if (rc != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     *addrlen_inout = (uint32_t)len;
     return 0;
@@ -233,7 +234,7 @@ int64_t rt_host_getpeername(int fd, void *linux_addr_out, uint32_t *addrlen_inou
     socklen_t len = (socklen_t)*addrlen_inout;
     int rc = getpeername(fd, linux_addr_out, &len);
     if (rc != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     *addrlen_inout = (uint32_t)len;
     return 0;
@@ -243,7 +244,7 @@ int64_t rt_host_setsockopt(int fd, int linux_level, int linux_optname,
                            const void *optval, uint32_t optlen)
 {
     int rc = setsockopt(fd, linux_level, linux_optname, optval, (socklen_t)optlen);
-    return (rc == 0) ? 0 : (int64_t)-errno;
+    return (rc == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_getsockopt(int fd, int linux_level, int linux_optname,
@@ -252,7 +253,7 @@ int64_t rt_host_getsockopt(int fd, int linux_level, int linux_optname,
     socklen_t len = (socklen_t)*optlen_inout;
     int rc = getsockopt(fd, linux_level, linux_optname, optval, &len);
     if (rc != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     *optlen_inout = (uint32_t)len;
     return 0;
@@ -260,7 +261,7 @@ int64_t rt_host_getsockopt(int fd, int linux_level, int linux_optname,
 
 int64_t rt_host_shutdown(int fd, int how)
 {
-    return (shutdown(fd, how) == 0) ? 0 : (int64_t)-errno;
+    return (shutdown(fd, how) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 /* ppoll scratch: bounded copy so the wake pipe can join the set
@@ -285,7 +286,7 @@ int64_t rt_host_ppoll(void *linux_pollfds, size_t nfds,
     if (linux_sigmask != NULL) {
         if (pthread_sigmask(SIG_SETMASK, (const sigset_t *)(const void *)linux_sigmask,
                             &old) != 0) {
-            return (int64_t)-errno;
+            return (int64_t)i686_host_error(errno);
         }
         have_mask = 1;
     }
@@ -317,7 +318,7 @@ int64_t rt_host_ppoll(void *linux_pollfds, size_t nfds,
         (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
     }
     if (rc < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;
@@ -337,7 +338,7 @@ int64_t rt_host_epoll_create1(int linux_flags)
     if (set->kq < 0) {
         int e = errno;
         free(set);
-        return -e;
+        return i686_host_error(e);
     }
     return (int64_t)(intptr_t)set; /* opaque handle, not a host fd */
 }
@@ -415,7 +416,7 @@ int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
         n++;
     }
     if (n > 0 && kevent(set->kq, kev, n, NULL, 0, NULL) != 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     return 0;
 }
@@ -447,7 +448,7 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
     }
     n = kevent(set->kq, NULL, 0, evts, maxevents, tsp);
     if (n < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     for (i = 0; i < n && got < maxevents; i++) {
         i686_epoll_slot_t *slot = (i686_epoll_slot_t *)evts[i].udata;
@@ -498,7 +499,7 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
         return -EINTR;
     }
     if (atomic_load(pinned_host_uaddr) != host_endian_val) {
-        return -EAGAIN;
+        return i686_host_error(EAGAIN);
     }
     if (timeout != NULL) {
         if (is_abs_timeout != 0) {
@@ -513,7 +514,7 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
             cur = (uint64_t)now.tv_sec * 1000000u +
                   (uint64_t)now.tv_nsec / 1000u;
             if (target <= cur) {
-                return -ETIMEDOUT;
+                return i686_host_error(ETIMEDOUT);
             }
             target -= cur;
             timeout_us = (target > 0xFFFFFFEu) ? 0xFFFFFFEu : (uint32_t)target;
@@ -539,12 +540,12 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
         return 0;
     }
     if (errno == ETIMEDOUT) {
-        return -ETIMEDOUT;
+        return i686_host_error(ETIMEDOUT);
     }
     if (errno == EINTR) {
         return -EINTR;
     }
-    return (int64_t)-errno;
+    return (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_futex_wake_bitset(_Atomic uint32_t *pinned_host_uaddr,
@@ -560,7 +561,7 @@ int64_t rt_host_futex_wake_bitset(_Atomic uint32_t *pinned_host_uaddr,
     rc = __ulock_wake(I686_UL_COMPARE_AND_WAIT | I686_ULF_WAKE_ALL,
                       (void *)pinned_host_uaddr, 0u);
     if (rc < 0 && errno != ENOENT) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     return 0;
 }
@@ -589,7 +590,7 @@ int64_t rt_host_clock_gettime(int linux_clk_id, struct timespec *tp)
     if (linux_clk_id == 1) { /* CLOCK_MONOTONIC */
         clk = CLOCK_MONOTONIC;
     }
-    return (clock_gettime(clk, tp) == 0) ? 0 : (int64_t)-errno;
+    return (clock_gettime(clk, tp) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_clock_getres(int linux_clk_id, struct timespec *res)
@@ -598,7 +599,7 @@ int64_t rt_host_clock_getres(int linux_clk_id, struct timespec *res)
     if (linux_clk_id == 1) {
         clk = CLOCK_MONOTONIC;
     }
-    return (clock_getres(clk, res) == 0) ? 0 : (int64_t)-errno;
+    return (clock_getres(clk, res) == 0) ? 0 : (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_clock_nanosleep(int linux_clk_id, int linux_flags,
@@ -632,7 +633,7 @@ int64_t rt_host_clock_nanosleep(int linux_clk_id, int linux_flags,
         (void)close(kq);
     }
     if (rc < 0) {
-        return (int64_t)-errno;
+        return (int64_t)i686_host_error(errno);
     }
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;

@@ -70,6 +70,7 @@
  */
 
 #define _GNU_SOURCE /* semtimedop(3) needs __USE_GNU on glibc/musl hosts */
+#include "os/host_errno.h"
 #include "structs_i386.h" /* before sys headers: Darwin sys/signal.h
                            * #defines sa_handler, which would break the
                            * frozen header's sigaction field name. */
@@ -116,7 +117,7 @@ static int shm_range_mapped(const i686_ctx_t *ctx, uint32_t start, uint32_t end)
 
 static int64_t host_ret(long r)
 {
-    return (r < 0) ? -(long)errno : r;
+    return (r < 0) ? i686_host_error(errno) : r;
 }
 
 /* ---- SEMOP / SEMTIMEDOP -------------------------------------------------- */
@@ -221,7 +222,7 @@ static int64_t ipc_semctl(i686_ctx_t *ctx, uint32_t semid, uint32_t semnum,
         }
         long r = semctl((int)semid, (int)semnum, (int)cmd, &h);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         if (cmd != I686_IPC_SET) {
             i686_ipc_semid_to_guest(&h, &g);
@@ -242,7 +243,7 @@ static int64_t ipc_semctl(i686_ctx_t *ctx, uint32_t semid, uint32_t semnum,
         memset(&si, 0, sizeof si);
         long r = semctl((int)semid, (int)semnum, (int)cmd, &si);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         rc = i686_copy_to_guest(ctx, arg, &si, sizeof si);
         if (rc != 0) {
@@ -262,7 +263,7 @@ static int64_t ipc_semctl(i686_ctx_t *ctx, uint32_t semid, uint32_t semnum,
          * (SEMMSL default 32000) cannot be staged. */
         struct semid_ds h;
         if (semctl((int)semid, 0, (int)I686_IPC_STAT, &h) < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         uint32_t nsems = (uint32_t)h.sem_nsems;
         unsigned short dummy = 0;
@@ -301,7 +302,7 @@ static int64_t ipc_semctl(i686_ctx_t *ctx, uint32_t semid, uint32_t semnum,
         if (vals != &dummy) {
             free(vals);
         }
-        return (r < 0) ? -(long)errno : r;
+        return (r < 0) ? i686_host_error(errno) : r;
     }
 
     default:
@@ -372,7 +373,7 @@ static int64_t ipc_msgrcv(i686_ctx_t *ctx, uint32_t qid, uint32_t ptr,
                     (long)(int32_t)msgtyp, (int)msgflg);
     if (r < 0) {
         free(hbuf);
-        return -errno;
+        return i686_host_error(errno);
     }
     uint8_t gbuf[4U + 64U];
     uint8_t *out = (msgsz <= 64U) ? gbuf
@@ -422,7 +423,7 @@ static int64_t ipc_msgctl(i686_ctx_t *ctx, uint32_t qid, uint32_t cmd_raw,
         }
         long r = msgctl((int)qid, (int)cmd, &h);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         if (cmd != I686_IPC_SET) {
             i686_ipc_msqid_to_guest(&h, &g);
@@ -443,7 +444,7 @@ static int64_t ipc_msgctl(i686_ctx_t *ctx, uint32_t qid, uint32_t cmd_raw,
         memset(&mi, 0, sizeof mi);
         long r = msgctl((int)qid, (int)cmd, (struct msqid_ds *)(void *)&mi);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         int rc = i686_copy_to_guest(ctx, buf_va, &mi, sizeof mi);
         if (rc != 0) {
@@ -487,7 +488,7 @@ static int64_t ipc_shmctl(i686_ctx_t *ctx, uint32_t shmid, uint32_t cmd_raw,
         }
         long r = shmctl((int)shmid, (int)cmd, &h);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         if (cmd != I686_IPC_SET) {
             i686_ipc_shmid_to_guest(&h, &g);
@@ -507,7 +508,7 @@ static int64_t ipc_shmctl(i686_ctx_t *ctx, uint32_t shmid, uint32_t cmd_raw,
         memset(&hi, 0, sizeof hi);
         long r = shmctl((int)shmid, (int)cmd, (struct shmid_ds *)(void *)&hi);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         i686_shminfo64_t g;
         g.shmmax  = (uint32_t)hi.shmmax;
@@ -534,7 +535,7 @@ static int64_t ipc_shmctl(i686_ctx_t *ctx, uint32_t shmid, uint32_t cmd_raw,
         memset(&hi, 0, sizeof hi);
         long r = shmctl((int)shmid, (int)cmd, (struct shmid_ds *)(void *)&hi);
         if (r < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         i686_shm_info_t g;
         g.used_ids       = hi.used_ids;
@@ -574,7 +575,7 @@ static int64_t ipc_shmat(i686_ctx_t *ctx, uint32_t shmid, uint32_t shmaddr,
      * do_shmat() would fail for a bad id or missing permissions. */
     struct shmid_ds h;
     if (shmctl((int)shmid, (int)I686_IPC_STAT, &h) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     uint32_t len  = (uint32_t)h.shm_segsz;
     uint32_t size = i686_page_up(len == 0U ? 1U : len);
@@ -601,7 +602,7 @@ static int64_t ipc_shmat(i686_ctx_t *ctx, uint32_t shmid, uint32_t shmaddr,
                           ((shmflg & I686_SHM_RDONLY) != 0U) ? SHM_RDONLY : 0);
     if (scratch == (void *)-1) {
         (void)rt32_vm_munmap(ctx, va, size);
-        return -errno;
+        return i686_host_error(errno);
     }
     int rc = i686_copy_to_guest(ctx, va, scratch, len);
     if (rc != 0) {
@@ -646,7 +647,7 @@ static int64_t ipc_shmdt(i686_ctx_t *ctx, uint32_t shmaddr)
         return rc;
     }
     if (shmdt(e->host) != 0) {
-        return -errno;
+        return i686_host_error(errno);
     }
     uint32_t va = e->va;
     uint32_t size = e->size;
@@ -695,7 +696,7 @@ static int64_t r_ipc(i686_ctx_t *ctx)
     case I686_IPCOP_SHMCTL:
         return ipc_shmctl(ctx, (uint32_t)first, second, ptr);
     default:
-        return -ENOSYS;
+        return i686_host_error(ENOSYS);
     }
 }
 

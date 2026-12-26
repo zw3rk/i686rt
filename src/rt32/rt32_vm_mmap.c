@@ -6,6 +6,7 @@
  */
 
 #define _GNU_SOURCE
+#include "os/host_errno.h"
 #include "rt32_vm_internal.h"
 
 #include <errno.h>
@@ -106,7 +107,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                          host_flags | MAP_FIXED, is_anon ? -1 : fd,
                          is_anon ? 0 : host_off);
         if (res == MAP_FAILED) {
-            return (uint32_t)(-errno);
+            return (uint32_t)(i686_host_error(errno));
         }
     }
 
@@ -215,7 +216,7 @@ static int vm_mprotect_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
         rc = i686_vm32_cover(ctx, addr, (uint32_t)end64, (int)prot);
     } else if (mprotect(i686_guest_ptr(ctx, addr), (size_t)aligned_len,
                         i686_host_prot(ctx, prot)) != 0) {
-        rc = -errno;
+        rc = i686_host_error(errno);
         /* Linux can change earlier VMAs before a later one rejects. */
         (void)i686_vm32_widen_prot(ctx, addr, (uint32_t)end64);
     }
@@ -623,7 +624,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                     }
                     rt32_vm_sync_to_ctx(ctx);
                     rt32_vm_lock_release();
-                    return (uint32_t)(-errno);
+                    return (uint32_t)(i686_host_error(errno));
                 }
             }
             memcpy(i686_guest_ptr(ctx, new_va), i686_guest_ptr(ctx, old_addr),

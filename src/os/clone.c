@@ -8,6 +8,7 @@
  * Fork-style clones retain a private copy of the guest window.
  */
 
+#include "os/host_errno.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -547,7 +548,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
          * newsp and the child keeps the parent's ESP. */
         pid_t pid = fork();
         if (pid < 0) {
-            return -errno;
+            return i686_host_error(errno);
         }
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
