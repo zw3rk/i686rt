@@ -872,11 +872,12 @@ int i686_emit_sse(i686_emit_ctx_t *e, const x86_insn_t *insn)
     case I686_OP_CMPPS:
         return sse_emit_cmpp(e, insn);
     case I686_OP_SFENCE:
-        /* 0F AE /7: store fence; the memory modrm forms are x86 #UD (D2 decline). */
-        if (insn->modrm_mod != 3U) {
+        /* The 0F AE /5-/7 memory forms are not fences. */
+        if (insn->modrm_mod != 3U || insn->pfx_rep || insn->pfx_66) {
             return -1;
         }
-        a64_emit(&e->buf, 0xD5033ABFU); /* dmb ishst */
+        /* DMB ISHST for SFENCE, DMB ISH for LFENCE and MFENCE. */
+        a64_emit(&e->buf, insn->modrm_reg == 7U ? 0xD5033ABFU : 0xD5033BBFU);
         return 0;
     case I686_OP_EMMS: {
         /* ftag = 0xFFFF (all empty); TOP untouched. */
@@ -884,14 +885,6 @@ int i686_emit_sse(i686_emit_ctx_t *e, const x86_insn_t *insn)
         a64_emit_strh_imm_w(&e->buf, SSE_W8, A64_XCTX, 0x18CU);
         return 0;
     }
-    case I686_OP_SETcc_Eb:
-        /* F3 0F 90 = PAUSE (modrm consumed, no write): emit_branch
-         * declines rep-prefixed SETcc, so PAUSE lands here.  Other
-         * rep-prefixed SETcc bytes stay declined. */
-        if (insn->pfx_rep == 1U && insn->modrm_reg == 0U) {
-            return 0; /* NOP */
-        }
-        return -1;
     default:
         break;
     }

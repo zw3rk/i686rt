@@ -182,10 +182,10 @@ static const i686_group_t i686_group_tab[] = {
       { { 5u, 0u, 0u }, { 5u, 0u, 0u }, { 5u, 0u, 0u }, { 5u, 0u, 0u },
         { 0u, 0u, 0u }, { 6u, 0u, 0u }, { 0u, 0u, 0u }, { 6u, 0u, 0u } },
       0x00u },
-    /* 0F AE: FXSAVE /0 and FXRSTOR /1 m512; LDMXCSR /2 and STMXCSR /3 m32 (Phase 5 shared spec); /4-/6 (XSAVE family, LFENCE/MFENCE) declined; SFENCE /7 (RC7b T1) */
+    /* 0F AE: FXSAVE /0 and FXRSTOR /1 m512; LDMXCSR /2 and STMXCSR /3 m32; LFENCE/MFENCE/SFENCE /5-/7 (register only) */
     { 1u, 0xAEu,
       { I686_OP_FXSAVE, I686_OP_FXRSTOR, I686_OP_LDMXCSR, I686_OP_STMXCSR,
-        I686_OP_INVALID, I686_OP_INVALID, I686_OP_INVALID, I686_OP_SFENCE },
+        I686_OP_INVALID, I686_OP_SFENCE, I686_OP_SFENCE, I686_OP_SFENCE },
       { { 6u, 0u, 0u }, { 6u, 0u, 0u }, { 6u, 0u, 0u }, { 6u, 0u, 0u },
         { 0u, 0u, 0u }, { 0u, 0u, 0u }, { 0u, 0u, 0u }, { 0u, 0u, 0u } },
       0x00u },

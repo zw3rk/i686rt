@@ -472,6 +472,7 @@ static int h_movq2dq(i686_ctx_t *ctx, const x86_insn_t *insn)
         mm_wr(ctx, insn->modrm_reg, v);
     } else if (insn->pfx_rep == 1U) {
         uint8_t x[16];
+        if (insn->modrm_mod != 3U) return I686_EXIT_UNDEF;
         v = mm_rd(ctx, insn->modrm_rm);
         memset(x, 0, sizeof x);
         memcpy(x, &v, 8);
@@ -482,13 +483,16 @@ static int h_movq2dq(i686_ctx_t *ctx, const x86_insn_t *insn)
     return sse_done_nocheck(ctx, insn);
 }
 
-static int h_movntdq(i686_ctx_t *ctx, const x86_insn_t *insn)
+/* Packed float stores (0F 2B) require an aligned 128-bit destination.
+ * Use the same checked store as MOVNTDQ, including in DBT fallback. */
+static int h_movnt(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     if (insn->pfx_rep != 0U || insn->modrm_mod == 3U) {
         return I686_EXIT_UNDEF;
     }
-    if (insn->pfx_66 != 0U) {
+    if (insn->op == I686_OP_MOVNTPS || insn->pfx_66 != 0U) {
         uint8_t buf[16];
+        if (insn->op == I686_OP_MOVNTPS) sse_align16(ctx, insn);
         sse_get_xmm(ctx, insn->modrm_reg, buf);
         sse_st(ctx, insn, buf, 16);
     } else {
@@ -503,7 +507,7 @@ static int h_pshiftdq(i686_ctx_t *ctx, const x86_insn_t *insn)
     unsigned imm = insn->imm & 0xFFu;
     unsigned dig = insn->modrm_reg;
 
-    if (insn->pfx_rep != 0U) {
+    if (insn->modrm_mod != 3U || insn->pfx_rep != 0U) {
         return I686_EXIT_UNDEF;
     }
     if (insn->pfx_66 != 0U) {
@@ -659,9 +663,9 @@ static int h_prefetch(i686_ctx_t *ctx, const x86_insn_t *insn)
     return sse_done_nocheck(ctx, insn);
 }
 
-static int h_sfence(i686_ctx_t *ctx, const x86_insn_t *insn)
+static int h_fence(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    if (insn->modrm_mod != 3U) {
+    if (insn->modrm_mod != 3U || insn->pfx_rep || insn->pfx_66) {
         return I686_EXIT_UNDEF;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -798,7 +802,8 @@ void i686_interp_sse_int_init(void)
     i686_interp_register(I686_OP_PADDD, h_paddd);
     i686_interp_register(I686_OP_MOVDQA, h_movdqa);
     i686_interp_register(I686_OP_MOVQ2DQ, h_movq2dq);
-    i686_interp_register(I686_OP_MOVNTDQ, h_movntdq);
+    i686_interp_register(I686_OP_MOVNTDQ, h_movnt);
+    i686_interp_register(I686_OP_MOVNTPS, h_movnt);
     i686_interp_register(I686_OP_PSRLDQ, h_pshiftdq);
     i686_interp_register(I686_OP_PCMPGTB, h_pcmp_gt8);
     i686_interp_register(I686_OP_PCMPEQB, h_pcmp_eq8);
@@ -808,7 +813,7 @@ void i686_interp_sse_int_init(void)
     i686_interp_register(I686_OP_PMAXUB, h_pmaxub);
     i686_interp_register(I686_OP_PSUBB, h_psubb);
     i686_interp_register(I686_OP_PREFETCH, h_prefetch);
-    i686_interp_register(I686_OP_SFENCE, h_sfence);
+    i686_interp_register(I686_OP_SFENCE, h_fence);
     i686_interp_register(I686_OP_LDMXCSR, h_ldmxcsr);
     i686_interp_register(I686_OP_STMXCSR, h_stmxcsr);
     i686_interp_register(I686_OP_EMMS, h_emms);

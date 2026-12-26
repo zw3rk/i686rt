@@ -205,7 +205,7 @@ def contract_ids():
         "FNSAVE",
         # RC7b triage T4b: DA mod=3 register compare forms (glibc/i386
         # float code): DA C0+i FCOM, D0+i FUCOM, D8+i FCOMP.
-        "FCOM_STi", "FUCOM_STi", "FCOMP_STi",
+        "FCOM_STi", "FUCOM_STi", "FCOMP_STi", "FCMOV_STi", "MOVNTPS",
     ]))
     return sections
 
@@ -587,6 +587,7 @@ def build_twob():
                         "66 = 16 bytes, plain = MMX 8")
     t[0xDA] = Desc("PMINUB", ("R32", "RM32"), note="66 = xmm, plain = MMX")
     t[0xDE] = Desc("PMAXUB", ("R32", "RM32"), note="66 = xmm, plain = MMX")
+    t[0x2B] = Desc("MOVNTPS", ("RM32", "R32"), note="MOVNTPS/MOVNTPD m128,xmm")
     t[0xE7] = Desc("MOVNTDQ", ("RM32", "R32"),
                    note="66=MOVNTDQ m128 (#GP on misaligned 16B EA), "
                         "plain=MOVNTQ m64 (8B); NT = plain store here")
@@ -595,11 +596,10 @@ def build_twob():
     # Phase 5 L5c + SSE lanes: EMMS (x87 tag reset, rides the x87
     # handler set) and the 0F AE group /0-/3 (FXSAVE/FXRSTOR m512 from
     # L5c; LDMXCSR/STMXCSR m32 at /2,/3 from the SSE shared spec).
-    # /4-/6 (XSAVE family, LFENCE/MFENCE) stay INVALID; RC7b T1 binds
-    # /7 SFENCE (present after NT-store blocks in the sysroot libc).
+    # The register forms of /5-/7 share the fence handler.
     t[0x77] = Desc("EMMS", modrm=0, note="x87 tag word reset (MMX done)")
     t[0xAE] = group_desc("0F AE group: FXSAVE /0, FXRSTOR /1, "
-                         "LDMXCSR /2, STMXCSR /3, SFENCE /7 "
+                         "LDMXCSR /2, STMXCSR /3, fences /5-/7 "
                          "(see i686_group_tab)")
     return t
 
@@ -738,11 +738,10 @@ def build_groups():
                    "FUCOMIP rides FILD_m64 mod=3"))
     g.append(Group(1, 0xAE,
                    ["FXSAVE", "FXRSTOR", "LDMXCSR", "STMXCSR"]
-                   + ["INVALID", "INVALID", "INVALID", "SFENCE"],
+                   + ["INVALID", "SFENCE", "SFENCE", "SFENCE"],
                    [rm32, rm32, rm32, rm32, non, non, non, non], 0,
                    "0F AE: FXSAVE /0 and FXRSTOR /1 m512; LDMXCSR /2 and "
-                   "STMXCSR /3 m32 (Phase 5 shared spec); /4-/6 (XSAVE "
-                   "family, LFENCE/MFENCE) declined; SFENCE /7 (RC7b T1)"))
+                   "STMXCSR /3 m32; LFENCE/MFENCE/SFENCE /5-/7 (register only)"))
     return g
 
 
@@ -874,18 +873,10 @@ HEADER_NOTES = """\
  *    forms), MOVNTDQ/MOVNTQ (E7), PSRLDQ/PSLLDQ + MMX PSRLQ/PSLLQ (73),
  *    PCMPGTB (64), PCMPEQB (74), PCMPEQD (76), PMOVMSKB (D7), PMINUB
  *    (DA), PMAXUB (DE), PSUBB (F8), PREFETCHh (18; hint-NOP, no memory
- *    access, no faults), and SFENCE via the 0F AE group /7 slot (fence
- *    = no-op in the single-threaded TSO guest model).  66 0F 6F/7F and
- *    the NT stores raise #GP(0) (trapno 13 via the seg-fault path,
- *    eip unadvanced) on misaligned EAs in the interpreter; MOVAPS keeps
- *    its documented v1 no-fault behavior, and the DBT emits plain Q
- *    moves/stores without the alignment check (documented deviation).
- *    Still left INVALID: the three-byte maps 0F 38/0F 3A (SSSE3/SSE4,
- *    CPUID-gated off under the v1 feature set), 0F 01 (RDPKRU/XGETBV,
- *    system class, OSXSAVE-gated), 0F C7 (XSAVEC), 0F AE /4-/6 (XSAVE
- *    family; LFENCE/MFENCE not present in the targets), PCMPEQW 75
- *    (present nowhere in the targets), and every row not appearing in
- *    the sweep (MIN/MAX 5D/5F, SQRT 51-53, PACK/PCMPGTW-D, ...).
+ *    access, no faults), MOVNTPS/MOVNTPD (2B) and the 0F AE register
+ *    fences (/5 LFENCE, /6 MFENCE, /7 SFENCE). Memory forms of these
+ *    fence slots are separate instructions outside the v1 feature set.
+ *    Additional SSE/MMX rows use the decoder's SSEX dispatch.
 """
 
 

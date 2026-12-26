@@ -582,9 +582,11 @@ static int h_maskmov(i686_ctx_t *ctx, const x86_insn_t *insn)
     int xmm = (insn->pfx_66 != 0U);
     unsigned n = xmm ? 16U : 8U;
     unsigned i;
-    uint32_t ea = ctx->gpr[I686_REG_EDI];
+    uint8_t seg = insn->pfx_seg == I686_NONE ? I686_SEG_DS : insn->pfx_seg;
+    uint32_t off = ctx->gpr[I686_REG_EDI];
+    uint32_t ea = ctx->seg_base[seg] + (insn->pfx_addrsize ? off & 0xffffU : off);
 
-    if (insn->modrm_mod != 3U) {
+    if (insn->modrm_mod != 3U || insn->pfx_rep) {
         return I686_EXIT_UNDEF;
     }
     int_vec_dst_fetch(ctx, insn, d, xmm);
@@ -594,6 +596,11 @@ static int h_maskmov(i686_ctx_t *ctx, const x86_insn_t *insn)
     } else {
         uint64_t x = mm_rd(ctx, insn->modrm_rm);
         memcpy(m, &x, 8);
+    }
+    /* Check selected bytes before publishing any store. A later
+     * bridge fault must leave the instruction restartable. */
+    for (i = 0U; i < n; i++) {
+        if (m[i] & 0x80U) i686_seg_check_data(ctx, seg, ea + i, 1, 1);
     }
     for (i = 0U; i < n; i++) {
         if ((m[i] & 0x80U) != 0U) {

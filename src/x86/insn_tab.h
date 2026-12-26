@@ -77,18 +77,10 @@
  *    forms), MOVNTDQ/MOVNTQ (E7), PSRLDQ/PSLLDQ + MMX PSRLQ/PSLLQ (73),
  *    PCMPGTB (64), PCMPEQB (74), PCMPEQD (76), PMOVMSKB (D7), PMINUB
  *    (DA), PMAXUB (DE), PSUBB (F8), PREFETCHh (18; hint-NOP, no memory
- *    access, no faults), and SFENCE via the 0F AE group /7 slot (fence
- *    = no-op in the single-threaded TSO guest model).  66 0F 6F/7F and
- *    the NT stores raise #GP(0) (trapno 13 via the seg-fault path,
- *    eip unadvanced) on misaligned EAs in the interpreter; MOVAPS keeps
- *    its documented v1 no-fault behavior, and the DBT emits plain Q
- *    moves/stores without the alignment check (documented deviation).
- *    Still left INVALID: the three-byte maps 0F 38/0F 3A (SSSE3/SSE4,
- *    CPUID-gated off under the v1 feature set), 0F 01 (RDPKRU/XGETBV,
- *    system class, OSXSAVE-gated), 0F C7 (XSAVEC), 0F AE /4-/6 (XSAVE
- *    family; LFENCE/MFENCE not present in the targets), PCMPEQW 75
- *    (present nowhere in the targets), and every row not appearing in
- *    the sweep (MIN/MAX 5D/5F, SQRT 51-53, PACK/PCMPGTW-D, ...).
+ *    access, no faults), MOVNTPS/MOVNTPD (2B) and the 0F AE register
+ *    fences (/5 LFENCE, /6 MFENCE, /7 SFENCE). Memory forms of these
+ *    fence slots are separate instructions outside the v1 feature set.
+ *    Additional SSE/MMX rows use the decoder's SSEX dispatch.
  */
 
 #ifndef I686RT_X86_INSN_TAB_H
@@ -228,10 +220,10 @@ typedef enum {
     I686_OP_FILD_m64, I686_OP_FCOMIP, I686_OP_FISTP_m64, I686_OP_FXSAVE,
     I686_OP_FXRSTOR, I686_OP_SFENCE, I686_OP_FISTTP_m32, I686_OP_FISTTP_m64,
     I686_OP_FISTTP_m16, I686_OP_FNSAVE, I686_OP_FCOM_STi, I686_OP_FUCOM_STi,
-    I686_OP_FCOMP_STi, I686_OP_FCMOV_STi,
+    I686_OP_FCOMP_STi, I686_OP_FCMOV_STi, I686_OP_MOVNTPS,
 } i686_op_t;
 
-#define I686_OP_COUNT 368u /* including I686_OP_INVALID */
+#define I686_OP_COUNT 369u /* including I686_OP_INVALID */
 
 /* Per-opcode descriptor (frozen in docs/lanes/phase-1.md). */
 typedef struct {
@@ -545,7 +537,7 @@ static const i686_insn_desc_t i686_insn_tab_0f[256] = {
     /* 0x28 */ { I686_OP_MOVAPS, { 3u, 6u, 0u }, 1u, 0u, 0u }, /* 128-bit load (v1: no #GP on unaligned); 66=MOVAPD */
     /* 0x29 */ { I686_OP_MOVAPS, { 6u, 3u, 0u }, 1u, 0u, 0u }, /* 128-bit store; 66=MOVAPD */
     /* 0x2A */ { I686_OP_CVTPI2PS, { 3u, 6u, 0u }, 1u, 0u, 0u }, /* 66=CVTPI2PD, F3=CVTSI2SS, F2=CVTSI2SD */
-    /* 0x2B */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* unassigned */
+    /* 0x2B */ { I686_OP_MOVNTPS, { 6u, 3u, 0u }, 1u, 0u, 0u }, /* MOVNTPS/MOVNTPD m128,xmm */
     /* 0x2C */ { I686_OP_CVTTPS2PI, { 3u, 6u, 0u }, 1u, 0u, 0u }, /* 66=CVTTPD2PI, F3=CVTTSS2SI, F2=CVTTSD2SI */
     /* 0x2D */ { I686_OP_INVALID, { 0u, 0u, 0u }, 0u, 0u, 0u }, /* CVTPS2PI/CVTSS2SI family (0F 2D): not in v1 */
     /* 0x2E */ { I686_OP_UCOMISS, { 3u, 6u, 0u }, 1u, 0u, 0u }, /* 66=UCOMISD */
@@ -676,7 +668,7 @@ static const i686_insn_desc_t i686_insn_tab_0f[256] = {
     /* 0xAB */ { I686_OP_BTS_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u },
     /* 0xAC */ { I686_OP_SHRD_EvIb, { 6u, 3u, 7u }, 1u, 0u, 0u },
     /* 0xAD */ { I686_OP_SHRD_EvCL, { 6u, 3u, 15u }, 1u, 0u, 0u },
-    /* 0xAE */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* 0F AE group: FXSAVE /0, FXRSTOR /1, LDMXCSR /2, STMXCSR /3, SFENCE /7 (see i686_group_tab) */
+    /* 0xAE */ { I686_OP_INVALID, { 0u, 0u, 0u }, 1u, 1u, 0u }, /* 0F AE group: FXSAVE /0, FXRSTOR /1, LDMXCSR /2, STMXCSR /3, fences /5-/7 (see i686_group_tab) */
     /* 0xAF */ { I686_OP_IMUL_GvEv, { 3u, 6u, 0u }, 1u, 0u, 0u },
     /* 0xB0 */ { I686_OP_CMPXCHG_EbGb, { 4u, 1u, 0u }, 1u, 0u, 1u }, /* AL/EAX compare is implicit */
     /* 0xB1 */ { I686_OP_CMPXCHG_EvGv, { 6u, 3u, 0u }, 1u, 0u, 1u }, /* AL/EAX compare is implicit */

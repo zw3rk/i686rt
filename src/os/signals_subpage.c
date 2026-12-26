@@ -298,7 +298,7 @@ static void classify_sse_x87_modrm(const x86_insn_t *insn,
         span_add(acc, ea, op_bytes + 2u, 0x01u);
         return;
     }
-    /* SSE / MMX memory ops */
+    if (op == I686_OP_MOVNTPS) { span_add(acc, ea, 16u, 0x02u); return; }
     if (op == I686_OP_PREFETCH || op == I686_OP_SFENCE || op == I686_OP_EMMS) {
         return;
     }

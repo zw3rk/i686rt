@@ -597,7 +597,7 @@ static int sse_emit_psrldq(i686_emit_ctx_t *e, const x86_insn_t *insn)
     unsigned imm = insn->imm & 0xFFU;
     unsigned dig = insn->modrm_reg;
 
-    if (insn->pfx_opsize == 0U || insn->pfx_rep != 0U) {
+    if (insn->modrm_mod != 3U || insn->pfx_opsize == 0U || insn->pfx_rep != 0U) {
         return -1;
     }
     /* N7: ARM EXT Vd.16B,Vn.16B,Vm.16B,#i extracts
