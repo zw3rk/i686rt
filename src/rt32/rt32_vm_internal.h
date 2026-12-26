@@ -32,8 +32,9 @@
 extern uint32_t g_vm_mmap_cursor;
 
 /* Optional cross-process address-space observer. Operations execute
- * under the VM lock, including the pair around each mapping change. */
-enum vm_event { VM_BEGIN, VM_END, VM_MAP, VM_PROTECT, VM_UNMAP };
+ * under the VM lock, including the pair around each mapping change.
+ * A VM_ALIAS event names the destination. Its VM_BEGIN names the source. */
+enum vm_event { VM_BEGIN, VM_END, VM_MAP, VM_PROTECT, VM_UNMAP, VM_ALIAS };
 typedef void (*vm_observer)(i686_ctx_t *, enum vm_event, uint32_t, uint64_t);
 extern _Atomic(vm_observer) rt32_vm_observer;
 static inline void rt32_vm_notify(i686_ctx_t *ctx, enum vm_event event,

@@ -199,7 +199,6 @@ int i686_shared_remap(i686_ctx_t *ctx, uint32_t src, size_t old_len,
     /* Mixed A2 covers require one retained view per source subpage. */
     struct i686_shared_alias *pending = NULL;
     int rc = -ENOMEM;
-    i686_vm32_subpage_lock();
     for (size_t i = 0; i < keep; i += I686_PAGE_SIZE) {
         uint8_t *word = i686_vm32_shared_word(ctx, src + (uint32_t)i);
         if (!word) { rc = -EFAULT; goto done; }
@@ -222,7 +221,6 @@ int i686_shared_remap(i686_ctx_t *ctx, uint32_t src, size_t old_len,
     rc = i686_vm32_widen_prot(ctx, dst, dst + keep);
 done:
     i686_shared_cancel(pending);
-    i686_vm32_subpage_unlock();
     return rc;
 }
 

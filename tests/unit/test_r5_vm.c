@@ -166,6 +166,29 @@ static void file_peer(void)
     CHECK(i686_vm32_shared_file(C, &dev, &ino, &off) && off == 0);
 }
 
+static void alias_peer(void)
+{
+    CHECK(rt32_vm_mmap2(&cpu, A, H, 3, 0x31, -1, 0) == A);
+    put(A, 'X');
+    pid_t pid = i686_clone_vm(&cpu);
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(rt32_vm_mremap(&cpu, A, 0, H, 3, B) == B);
+        put(B, 'Y');
+        CHECK(byte(A) == 'Y');
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
+    i686_clone_vm_sync(&cpu);
+    CHECK(byte(A) == 'Y' && byte(B) == 'Y');
+    put(A, 'Z');
+    CHECK(byte(B) == 'Z');
+    put(A + P, 'Q');
+    CHECK(!rt32_vm_munmap(&cpu, A, H));
+    CHECK(byte(B) == 'Z' && byte(B + P) == 'Q');
+}
+
 static void remap_peer(void)
 {
     CHECK(rt32_vm_mmap2(&cpu, A, H, 3, 0x32, -1, 0) == A);
@@ -189,7 +212,7 @@ static void remap_peer(void)
 int main(void)
 {
     void (*const cases[])(void) = {readonly_move, private_eof, split_failure, file_alias,
-                                    anon_alias, heap_reuse, discard, file_peer, remap_peer};
+                                    anon_alias, heap_reuse, discard, file_peer, remap_peer, alias_peer};
     int failures = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         pid_t pid = fork();

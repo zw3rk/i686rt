@@ -424,7 +424,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     }
 
     rt32_vm_lock_acquire();
-    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
+    rt32_vm_notify(ctx, VM_BEGIN, old_addr, old_addr + old_aligned);
     rt32_vm_sync_from_ctx(ctx);
 
     uint32_t prot       = 0x3U;
@@ -455,6 +455,12 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                                                        &map_foff, &map_kind,
                                                        NULL) == 0) &&
                               (map_fd >= 0);
+    if (!old_len && !has_file &&
+        !rt32_vm_check_mapped_range_locked(old_addr, old_addr + new_aligned,
+                                           NULL, &orig_flags, NULL, 0)) {
+        rt32_vm_lock_release();
+        return (uint32_t)-EFAULT;
+    }
     if (has_file) {
         hold_fd = dup(map_fd);
         if (hold_fd < 0) {
@@ -567,7 +573,8 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     } else {
         if ((new_addr & (I686_PAGE_SIZE - 1U)) != 0U || new_addr < I686_LOW_GUARD_SIZE ||
             (uint64_t)new_addr + new_aligned > (uint64_t)i686_task_top(ctx) ||
-            ((uint64_t)new_addr < (uint64_t)old_addr + old_aligned &&
+            ((uint64_t)new_addr < (uint64_t)old_addr +
+                                   (old_len || has_file ? old_aligned : new_aligned) &&
              (uint64_t)old_addr < (uint64_t)new_addr + new_aligned)) {
             if (hold_fd >= 0) {
                 (void)close(hold_fd);
@@ -615,7 +622,9 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     }
 
     if (shared && !has_file) {
+        i686_vm32_subpage_lock();
         int rc = i686_shared_remap(ctx, old_addr, old_aligned, new_va, new_aligned);
+        i686_vm32_subpage_unlock();
         if (rc) {
             (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
             rt32_vm_sync_to_ctx(ctx);
@@ -743,7 +752,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     }
     rt32_vm_sync_to_ctx(ctx);
     if (old_len) rt32_vm_notify(ctx, VM_UNMAP, old_addr, old_addr + old_aligned);
-    rt32_vm_notify(ctx, VM_MAP, new_va, new_va + new_aligned);
+    rt32_vm_notify(ctx, !old_len && !has_file ? VM_ALIAS : VM_MAP, new_va, new_va + new_aligned);
     rt32_vm_lock_release();
 
     if (old_len) rt32_vm_invalidate_jit(ctx, old_addr, (uint32_t)(old_addr + old_aligned));

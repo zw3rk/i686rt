@@ -30,7 +30,7 @@
 enum { CHUNKS = 1024, PAGES = 1024 };
 struct change {
     uint64_t version;
-    uint32_t mapping;
+    uint32_t mapping, source;
     uint8_t event, prot, shared;
 };
 struct topology {
@@ -38,7 +38,7 @@ struct topology {
     _Atomic uint64_t version;
     uint32_t brk_base, brk_curr, cursor;
     size_t count;
-    size_t nfiles;
+    size_t nfiles, links;
     uint64_t file_version;
     struct i686_vm_file_view files[I686_FILE_MAX_MAPS];
     i686_region_t regions[I686_MAX_REGIONS];
@@ -52,6 +52,7 @@ static _Atomic(struct topology *) group;
 static _Atomic uint64_t seen;
 static uint8_t *storage;
 static _Thread_local bool locked;
+static _Thread_local uint32_t source;
 static int rights[2];
 
 /* Both ends survive a sharing fork. Keep exactly one bounded snapshot
@@ -229,7 +230,7 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
         unsigned last = (i + 1) * PAGES;
         for (unsigned j = i * PAGES; j < last;) {
             const struct change *c = &g->pages[j];
-            if (c->version <= local) { ++j; continue; }
+            if (c->version <= local || c->event == VM_ALIAS) { ++j; continue; }
             unsigned k = j + 1;
             while (k < last && g->pages[k].version == c->version &&
                    g->pages[k].mapping == c->mapping &&
@@ -262,6 +263,32 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
             j = k;
         }
     }
+    /* Materialize links after their sources, irrespective of VA order.
+     * Each link names its canonical page, so no recursion is necessary. */
+    if (g->links) {
+        for (unsigned i = 0; i < CHUNKS; ++i) {
+            if (g->chunks[i] <= local) continue;
+            unsigned last = (i + 1) * PAGES;
+            for (unsigned j = i * PAGES; j < last;) {
+                const struct change *c = &g->pages[j];
+                if (c->version <= local || c->event != VM_ALIAS) { ++j; continue; }
+                unsigned k = j + 1;
+                while (k < last && g->pages[k].version == c->version &&
+                       g->pages[k].event == VM_ALIAS && g->pages[k].prot == c->prot &&
+                       g->pages[k].source == c->source + (k - j) * I686_PAGE_SIZE) ++k;
+                uint32_t va = j * I686_PAGE_SIZE;
+                size_t len = (k - j) * I686_PAGE_SIZE;
+                i686_shared_commit(NULL, va, va + len);
+                i686_vm_file_flags_clear(va, len, UINT8_MAX);
+                i686_vm_file_flags_add(va, len, 0x80u | I686_PAGE_HOST_SHARED_ANON);
+                i686_vm_file_set_state(va, len, I686_PAGE_ANON);
+                i686_vm_file_set_prot(va, len, c->prot);
+                if (i686_shared_remap(ctx, c->source, 0, va, len) ||
+                    i686_vm32_widen_prot(ctx, va, va + len)) _exit(127);
+                j = k;
+            }
+        }
+    }
     ctx->brk_curr = g->brk_curr;
     ctx->brk_base = g->brk_base;
     ctx->mmap_cursor = g->cursor;
@@ -276,6 +303,52 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
     atomic_store(&seen, version);
 }
 
+/* If an anonymous object's canonical VA is reused, migrate one surviving
+ * view to group storage and redirect any other links to that view. */
+static void unlink_sources(i686_ctx_t *ctx, struct topology *g,
+                           uint32_t start, uint64_t end, uint64_t version)
+{
+    i686_vm32_subpage_lock();
+    for (unsigned i = 0; i < CHUNKS * PAGES; ++i) {
+        struct change *c = &g->pages[i];
+        uint32_t va = i * I686_PAGE_SIZE;
+        if (c->event != VM_ALIAS || (va >= start && va < end) ||
+            c->source < start || c->source >= end) continue;
+        struct change *old = &g->pages[c->source / I686_PAGE_SIZE];
+        if (!old->source) {
+            uint8_t *word = i686_vm32_shared_word(ctx, va);
+            if (!word) _exit(127);
+            if (!(i686_vm_file_flags(va) & I686_PAGE_ALIAS) &&
+                mprotect(i686_guest_ptr(ctx, va & ~(ctx->vm_host_page - 1u)),
+                         ctx->vm_host_page, PROT_READ)) _exit(127);
+            memmove(storage + va, word, I686_PAGE_SIZE);
+            old->source = va;
+            c->event = VM_MAP;
+            c->shared = I686_PAGE_HOST_SHARED_ANON;
+            c->source = 0;
+            --g->links;
+        } else {
+            c->source = old->source;
+        }
+        c->version = g->chunks[i / PAGES] = version;
+    }
+    /* Snapshot every affected page before replacing any host cover.
+     * A single 16 KiB remap may otherwise destroy three unread pages. */
+    for (unsigned i = 0; i < CHUNKS * PAGES; ++i) {
+        const struct change *c = &g->pages[i];
+        if (c->version != version) continue;
+        uint32_t va = i * I686_PAGE_SIZE;
+        if (c->event == VM_ALIAS) {
+            if (i686_shared_remap(ctx, c->source, 0, va, I686_PAGE_SIZE)) _exit(127);
+        } else {
+            i686_shared_commit(NULL, va, va + I686_PAGE_SIZE);
+            i686_vm_file_flags_add(va, I686_PAGE_SIZE, I686_PAGE_HOST_SHARED_ANON);
+            alias(ctx, va, va + I686_PAGE_SIZE, false);
+        }
+    }
+    i686_vm32_subpage_unlock();
+}
+
 static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64_t end)
 {
     struct topology *g = atomic_load(&group);
@@ -284,11 +357,14 @@ static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64
         return;
     }
     if (event == VM_BEGIN) {
+        source = start;
         acquire(g);
         refresh(ctx, g);
         return;
     }
     uint64_t version = atomic_load(&g->version) + 1;
+    if (g->links && event != VM_PROTECT && end > start)
+        unlink_sources(ctx, g, start, end, version);
     for (uint64_t va = start; va < end; va += I686_PAGE_SIZE) {
         unsigned page = (unsigned)(va / I686_PAGE_SIZE);
         struct change *c = &g->pages[page];
@@ -296,8 +372,16 @@ static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64
         /* Later mprotect calls may span consecutive views with unrelated
          * offsets. They change permissions, never the mapping boundary. */
         if (event != VM_PROTECT || !c->event) {
+            if (c->event == VM_ALIAS) --g->links;
             c->event = event;
             c->mapping = start;
+            c->source = 0;
+            if (event == VM_ALIAS) {
+                ++g->links;
+                uint32_t src = source + (uint32_t)(va - start);
+                const struct change *origin = &g->pages[src / I686_PAGE_SIZE];
+                c->source = origin->event == VM_ALIAS ? origin->source : src;
+            }
         }
         uint8_t flags = i686_vm_file_flags((uint32_t)va);
         uint32_t prot = i686_vm_file_prot((uint32_t)va);
@@ -310,8 +394,11 @@ static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64
     if (event != VM_PROTECT && end > start) publish_files(g, version);
     if (event == VM_MAP && end > start) {
         i686_vm32_subpage_lock();
-        if (i686_vm_file_lookup_map(start, NULL, NULL, NULL, NULL))
+        if (i686_vm_file_lookup_map(start, NULL, NULL, NULL, NULL)) {
+            bool shared = (i686_vm_file_flags(start) & I686_PAGE_ALIAS) != 0;
             i686_shared_commit(NULL, start, end);
+            if (shared) i686_vm_file_flags_add(start, end - start, I686_PAGE_HOST_SHARED_ANON);
+        }
         install(ctx, start, end, true);
         i686_vm32_subpage_unlock();
     }
