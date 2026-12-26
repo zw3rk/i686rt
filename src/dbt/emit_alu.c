@@ -383,8 +383,9 @@ static int emit_binop(i686_emit_ctx_t *e, const x86_insn_t *insn,
             a64_emit_sub_reg_w(b, emit_nzcv, SCR_RES, SCR_A, SCR_B,
                                A64_SHIFT_LSL, 0U);
         } else if (kind == ALUK_CMP) {
-            if (emit_nzcv) {
-                a64_emit_sub_reg_w(b, true, SCR_RES, SCR_A, SCR_B,
+            /* Mode 2 still publishes a fault-visible lazy descriptor. */
+            if (emit_nzcv || e->skip_lazy == 2U) {
+                a64_emit_sub_reg_w(b, emit_nzcv, SCR_RES, SCR_A, SCR_B,
                                    A64_SHIFT_LSL, 0U);
             }
         } else {

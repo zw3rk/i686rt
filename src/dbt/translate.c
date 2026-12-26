@@ -641,6 +641,9 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
         if (failed != 0) {
             /* v1 decode-fail shape: UNDEF with arg 0 at the fail PC. */
             i686_emit_exit(&e, I686_EXIT_UNDEF, 0U, fail_pc);
+        } else if (m == 0U) {
+            /* A bridge page-tail stop cannot branch back to itself. */
+            i686_emit_exit(&e, I686_EXIT_UNDEF, 0U, pc);
         } else if (m == I686_DBT_MAX_INSNS || stopped_early != 0) {
             i686_emit_exit(&e, I686_EXIT_BRANCH, 0U, pc);
         }

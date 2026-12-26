@@ -129,7 +129,9 @@ static int seg_fault(i686_ctx_t *ctx, int f, uint16_t sel)
     default:          ctx->exit_arg = 13u; break; /* #GP */
     }
     i686_fault_sig_record(11); /* SIGSEGV */
-    ctx->exit_dest = sel;
+    /* The bridge also reports fault_selector verbatim and masks the
+     * error code separately. Linux sigcontext.err consumes exit_dest. */
+    ctx->exit_dest = ctx->bridge ? sel : (sel & 0xfffcu);
     ctx->fault_addr = 0u;
     return I686_EXIT_FAULT;
 }

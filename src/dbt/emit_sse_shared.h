@@ -884,4 +884,7 @@ static inline void sse_flags_sync(i686_emit_ctx_t *e)
     e->xmm_valid = 0u;
 }
 
+void sse_guard_compare(i686_emit_ctx_t *e, const x86_insn_t *insn,
+                       bool dbl, bool packed);
+
 #endif /* I686RT_DBT_EMIT_SSE_SHARED_H */

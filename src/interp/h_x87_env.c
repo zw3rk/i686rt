@@ -62,7 +62,9 @@ static void read_image(const i686_ctx_t *ctx, uint32_t va, uint8_t *img, size_t 
 static void env_load(i686_ctx_t *ctx, const uint8_t *img, unsigned op16)
 {
     ctx->fctrl = img_rd16(img, 0);
-    ctx->fstat = img_rd16(img, op16 ? 2 : 4);
+    /* ES/B reflect the new exception masks, just as after FLDCW. */
+    ctx->fstat = img_rd16(img, op16 ? 2 : 4) & ~(SW_ES | SW_B);
+    x87_set_exc(ctx, ctx->fstat);
     ctx->ftag = img_rd16(img, op16 ? 4 : 8);
     ctx->x87_top = (ctx->fstat >> 11) & 7U;
     ctx->fpu_ip = op16 ? img_rd16(img, 6) : img_rd32(img, 12);

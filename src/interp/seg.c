@@ -221,8 +221,11 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel)
         return SEG_F_GP;
     }
     f = i686_seg_lookup(ctx, sel, &d);
-    if (reg == I686_SEG_SS && f == SEG_F_NP) return SEG_F_SS;
-    if (f != SEG_F_OK) {
+    /* Lookup returns a decoded descriptor even when P=0. Only an
+     * unallocated slot has no descriptor to validate. */
+    if (f == SEG_F_NP && !d.type && !(d.flags & I686_DESC_SYSTEM))
+        return reg == I686_SEG_SS ? SEG_F_SS : SEG_F_NP;
+    if (f != SEG_F_OK && f != SEG_F_NP) {
         return f;
     }
     /* R7-8: a null selector never loads into CS/SS (#GP(0)); data
@@ -273,6 +276,7 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel)
         }
     }
 
+    if (f == SEG_F_NP) return reg == I686_SEG_SS ? SEG_F_SS : SEG_F_NP;
     ctx->seg_sel[reg] = sel;
     ctx->seg_base[reg] = is_null_sel(sel) ? 0u : d.base;
     if (reg == I686_SEG_CS) {

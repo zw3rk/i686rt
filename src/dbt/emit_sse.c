@@ -701,6 +701,8 @@ static int sse_emit_cmpp(i686_emit_ctx_t *e, const x86_insn_t *insn)
         }
     }
 
+    sse_guard_compare(e, insn, dbl, vec);
+
 /* One compare: vector form -> v0 lanes, scalar form -> v2 low lane. */
 #define SSE_CMP1(vfn, sfn, vd, n, m)                                          \
     do {                                                                      \

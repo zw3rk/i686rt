@@ -6,7 +6,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <fenv.h>
+
 #include "interp/h_x87_internal.h"
+#include "interp/x87_80_internal.h"
 
 #ifndef M_LOG2E
 #define M_LOG2E 1.44269504088896340736
@@ -184,11 +187,7 @@ void i686_x87_op_fxam(i686_ctx_t *ctx)
     set_cc(ctx, c0, c1, c2, c3);
 }
 
-/* D9 E8+i constants.  80-bit mode uses the frozen x87_80 tables; the
- * API has no log2(10)/log10(2) entries (FLDL2T/FLDG2), so those go
- * through x87_80_from_f64 on the double literal (matches the
- * double-rounded constant; exact 64-bit tables are L5d's to add).
- * R7-31: checked (overflow faults with TOP unchanged). */
+/* D9 E8+i constants. Loads round according to RC without raising PE. */
 int i686_x87_op_fld_const(i686_ctx_t *ctx, unsigned rm)
 {
     static const double dc[7] = {
@@ -223,9 +222,14 @@ int i686_x87_op_fld_const(i686_ctx_t *ctx, unsigned rm)
         case 6:
             x87_80_zero(b);
             break;
-        default: /* 1 FLDL2T, 4 FLDLG2 */
-            x87_80_from_f64(b, dc[rm]);
+        default: { /* FLDL2T, FLDLG2: lower significand plus RC increment */
+            unsigned rc = x87_round_mode(ctx);
+            uint64_t mant = rm == 1 ? UINT64_C(0xd49a784bcd1b8afe)
+                                    : UINT64_C(0x9a209a84fbcff798);
+            if (rc == 2 || (rc == 0 && rm == 4)) mant++;
+            xf_out_sig(b, false, mant, (rm == 1 ? 1 : -2) - 63);
             break;
+        }
         }
         if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
@@ -367,8 +371,66 @@ void i686_x87_op_fsqrt(i686_ctx_t *ctx)
             x87_set_f64(ctx, 0, (double)NAN);
             return;
         }
-        x87_set_f64(ctx, 0, sqrt(a));
+        /* Normalize by a power of four so the fused residual cannot
+         * underflow, even at the binary64 subnormal boundary. Its sign
+         * distinguishes rounding up from rounding down for C1. */
+        static const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+        int exponent = 0;
+        double x = a;
+        unsigned exc = d_is_snan(a) ? SW_IE : 0;
+        if (fpclassify(a) == FP_SUBNORMAL) exc |= SW_DE;
+        if (isfinite(a)) {
+            x = frexp(a, &exponent);
+            if (exponent % 2) {
+                x *= 2;
+                exponent--;
+            }
+        }
+        fenv_t saved;
+        (void)feholdexcept(&saved);
+        (void)fesetround(modes[x87_round_mode(ctx)]);
+        volatile double source = x;
+        volatile double root = sqrt(source);
+        double err = isfinite(x) ? fma(-root, root, x) : 0;
+        (void)fesetenv(&saved);
+        if (err != 0) exc |= SW_PE;
+        ctx->fstat = (ctx->fstat & ~SW_C1) | (err < 0 ? SW_C1 : 0);
+        if (x87_exc_raise(ctx, exc) != I686_INTERP_CONTINUE) return;
+        x87_set_f64(ctx, 0, ldexp(root, exponent / 2));
     }
+}
+
+/* Keep the sign separate. The rounded magnitude can be 2^63 even
+ * though the original operand still has a fractional bit. */
+static unsigned round_ext_int(uint8_t value[10], bool *incremented)
+{
+    xf_t a;
+    xf_decode(value, &a);
+    *incremented = false;
+    if (a.unsup) {
+        xf_out_indef(value);
+        return SW_IE;
+    }
+    if (xf_is_nan_cls(&a)) {
+        xf_t quiet;
+        unsigned exc = xf_nan_prop(&quiet, &a, NULL);
+        xf_encode(&quiet, value);
+        return exc;
+    }
+    if (a.cls != X_NUM || a.exp >= 63) return 0;
+
+    bool inexact;
+    uint64_t magnitude;
+    if (a.exp < -1) {
+        inexact = true;
+        magnitude = round_inc(false, false, true, a.sign);
+    } else {
+        magnitude = rnd_sig(u2_fr(a.mant, 0), false, a.exp + 1, a.sign, &inexact);
+    }
+    if (!inexact) return 0;
+    *incremented = magnitude > (a.exp < 0 ? 0 : a.mant >> (63 - a.exp));
+    xf_out_sig(value, a.sign, magnitude, 0);
+    return SW_PE | (xf_is_den(&a) ? SW_DE : 0);
 }
 
 void i686_x87_op_frndint(i686_ctx_t *ctx)
@@ -381,29 +443,11 @@ void i686_x87_op_frndint(i686_ctx_t *ctx)
 
     if (ctx->x87_80) {
         uint8_t a[10];
-        int64_t i;
-        unsigned exc;
-
+        bool incremented;
         x80_set_mode(ctx, 0);
         x87_get_ext80(ctx, 0, a);
-        if (x87_80_is_inf(a) || x87_80_is_nan(a)) {
-            return; /* unchanged */
-        }
-        {
-            /* R7-33: unbiased exponents >= 63 carry no fraction
-             * bits in the 64-bit significand, so the value is
-             * already integral — converting through int64 would
-             * wrongly yield the integer-indefinite value (2^64). */
-            unsigned raw = (unsigned)a[8] |
-                           ((unsigned)a[9] << 8);
-            unsigned exp = raw & 0x7FFFu;
-
-            if (exp != 0x7FFFu && exp >= 16383u + 63u) {
-                return; /* unchanged, no exception */
-            }
-        }
-        exc = x87_80_to_i64(a, &i);
-        x87_80_from_i64(a, i);
+        unsigned exc = round_ext_int(a, &incremented);
+        ctx->fstat = (ctx->fstat & ~SW_C1) | (incremented ? SW_C1 : 0);
         /* R7-30: an unmasked raise inhibits the store below. */
         if (x87_exc_raise(ctx, exc) != I686_INTERP_CONTINUE) {
             return;

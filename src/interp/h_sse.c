@@ -285,11 +285,12 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
     if ((flg & FE_OVERFLOW) != 0) {
         ctx->sse_raised |= MXCSR_OE;
     }
-    if ((flg & FE_UNDERFLOW) != 0) {
-        ctx->sse_raised |= MXCSR_UE;
-        if (sse_ftz(ctx)) {
-            return f64_bits(r) & 0x8000000000000000ull; /* signed zero */
-        }
+    if (flg & FE_UNDERFLOW) ctx->sse_raised |= MXCSR_UE;
+    /* FTZ also flushes exact subnormal results, which do not raise a
+     * host underflow exception. The guest underflow mask enables FTZ. */
+    if (f64_den(f64_bits(r)) && sse_ftz(ctx) && (ctx->mxcsr & (MXCSR_UE << 7))) {
+        ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
+        return f64_bits(r) & 0x8000000000000000ull;
     }
     return f64_bits(r);
 }
@@ -753,6 +754,13 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
     return sse_done_nocheck(ctx, insn);
 }
 
+static uint64_t widen_f32(i686_ctx_t *ctx, uint32_t bits)
+{
+    bits = sse_f32_src(ctx, bits);
+    if (f32_snan(bits)) ctx->sse_raised |= MXCSR_IE;
+    return f64_bits((double)f32_from(bits));
+}
+
 static int h_cvtps2pd(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t dst[16];
@@ -768,7 +776,7 @@ static int h_cvtps2pd(i686_ctx_t *ctx, const x86_insn_t *insn)
         } else {
             sse_ld(ctx, insn, &s, 4);
         }
-        set_lane64(dst, 0, f64_bits((double)f32_from(sse_f32_src(ctx, s))));
+        set_lane64(dst, 0, widen_f32(ctx, s));
     } else if (insn->pfx_rep == 2U) {
         uint64_t s;
         if (insn->modrm_mod == 3U) {
@@ -802,8 +810,8 @@ static int h_cvtps2pd(i686_ctx_t *ctx, const x86_insn_t *insn)
             memcpy(&s0, src, 4);
             memcpy(&s1, src + 4, 4);
         }
-        set_lane64(dst, 0, f64_bits((double)f32_from(sse_f32_src(ctx, s0))));
-        set_lane64(dst, 1, f64_bits((double)f32_from(sse_f32_src(ctx, s1))));
+        set_lane64(dst, 0, widen_f32(ctx, s0));
+        set_lane64(dst, 1, widen_f32(ctx, s1));
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
     if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {

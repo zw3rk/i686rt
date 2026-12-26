@@ -211,6 +211,206 @@ static void translated(i686_ctx_t *c)
 }
 #endif
 
+static void segment_faults(i686_ctx_t *c)
+{
+    i686_segstate_t *st = c->ldt;
+    i686_desc_t *d = &st->ldt[32];
+    uint16_t ss = c->seg_sel[I686_SEG_SS];
+    c->gpr[0] = 3;
+    CHECK(STEP(c, 0x8e,0xd0) == I686_EXIT_FAULT && c->exit_arg == 13 &&
+          c->exit_dest == 0 && c->eip == CODE);
+    c->gpr[0] = 0x107;
+    *d = (i686_desc_t){.type=0x10, .dpl=3}; /* read-only, absent */
+    CHECK(STEP(c, 0x8e,0xd0) == I686_EXIT_FAULT && c->exit_arg == 13);
+    d->type = 0x12;
+    d->dpl = 0;
+    CHECK(STEP(c, 0x8e,0xd0) == I686_EXIT_FAULT && c->exit_arg == 13);
+    CHECK(STEP(c, 0x8e,0xd8) == I686_EXIT_FAULT && c->exit_arg == 13);
+    d->dpl = 3;
+    CHECK(STEP(c, 0x8e,0xd0) == I686_EXIT_FAULT && c->exit_arg == 12 &&
+          c->exit_dest == 0x104 && c->seg_sel[I686_SEG_SS] == ss);
+    CHECK(STEP(c, 0x8e,0xd8) == I686_EXIT_FAULT && c->exit_arg == 11 &&
+          c->exit_dest == 0x104 && c->eip == CODE);
+}
+
+static void env_pending(i686_ctx_t *c)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        uint8_t op = i & 1 ? 0xdd : 0xd9;
+        uint8_t *img = i686_guest_ptr(c, END - 128);
+        c->gpr[0] = END - 128;
+        for (unsigned mask = 0; mask < 2; mask++) {
+            i686_x87_reset(c);
+            memset(img, 0, 128);
+            img[0] = 0x7e | mask;
+            img[1] = 3;
+            img[i < 2 ? 4 : 2] = mask ? 0x81 : 1;
+            img[i < 2 ? 5 : 3] = mask ? 0x80 : 0;
+            CHECK(!(i < 2 ? STEP(c, op,0x20) : STEP(c, 0x66,op,0x20)));
+            CHECK(c->fstat == (mask ? 1 : 0x8081));
+            if (mask) CHECK(!STEP(c, 0x9b));
+            else CHECK(STEP(c, 0x9b) == I686_EXIT_FAULT && c->exit_arg == 16);
+        }
+    }
+}
+
+static void rounding(i686_ctx_t *c)
+{
+    for (unsigned rc = 0; rc < 4; rc++) {
+        i686_x87_reset(c);
+        c->x87_80 = false;
+        c->fctrl |= rc << 10;
+        x87_set_f64(c, 0, 2);
+        CHECK(!STEP(c, 0xd9,0xfa));
+        bool up = rc == 0 || rc == 2;
+        CHECK(x87_get_f64(c, 0) == (up ? 0x1.6a09e667f3bcdp0 : 0x1.6a09e667f3bccp0));
+        CHECK((c->fstat & 0x23f) == (up ? 0x220 : 0x20));
+        x87_set_f64(c, 0, 4);
+        CHECK(!STEP(c, 0xd9,0xfa) && x87_get_f64(c, 0) == 2 && !(c->fstat & 0x200));
+
+        c->x87_80 = true;
+        static const struct { uint8_t op; uint16_t exp; uint64_t floor; } constants[] = {
+            {0xe9, 0x4000, UINT64_C(0xd49a784bcd1b8afe)},
+            {0xec, 0x3ffd, UINT64_C(0x9a209a84fbcff798)}
+        };
+        for (unsigned i = 0; i < 2; i++) {
+            i686_x87_reset(c);
+            c->fctrl |= rc << 10;
+            CHECK(!STEP(c, 0xd9,constants[i].op));
+            uint8_t b[10];
+            uint64_t mant;
+            x87_get_ext80(c, 0, b);
+            memcpy(&mant, b, 8);
+            CHECK(mant == constants[i].floor + (rc == 2 || (rc == 0 && i)) &&
+                  (b[8] | (b[9] << 8)) == constants[i].exp && !(c->fstat & 0x23f));
+        }
+
+        i686_x87_reset(c);
+        c->fctrl |= rc << 10;
+        x87_set_f64(c, 0, -0.25);
+        CHECK(!STEP(c, 0xd9,0xfc));
+        uint8_t b[10], want[10];
+        x87_get_ext80(c, 0, b);
+        x87_80_from_f64(want, rc == 1 ? -1. : -0.);
+        CHECK(!memcmp(b, want, 10) && (c->fstat & 0x23f) == (rc == 1 ? 0x220 : 0x20));
+
+        /* +2^63 - 0.5 is the last fractional positive extended value. */
+        memset(b, 0xff, 8);
+        b[8] = 0x3d;
+        b[9] = 0x40;
+        x87_set_ext80(c, 0, b);
+        c->fstat = 0;
+        CHECK(!STEP(c, 0xd9,0xfc));
+        x87_get_ext80(c, 0, b);
+        if (up) x87_80_from_f64(want, 0x1p63);
+        else x87_80_from_i64(want, INT64_MAX);
+        CHECK(!memcmp(b, want, 10) && (c->fstat & 0x23f) == (up ? 0x220 : 0x20));
+    }
+}
+
+static void double_ftz(i686_ctx_t *c)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t sign = (uint64_t)(i & 1) << 63;
+        uint64_t value = sign | (UINT64_C(1) << 52);
+        double half = 0.5;
+        c->mxcsr = i < 2 ? 0x9f80 : 0x9780; /* FTZ ignored if UE unmasked */
+        memcpy(c->xmm[0], &value, 8);
+        memcpy(c->xmm[1], &half, 8);
+        CHECK(!STEP(c, 0xf2,0x0f,0x59,0xc1));
+        memcpy(&value, c->xmm[0], 8);
+        CHECK(value == (i < 2 ? sign : (sign | (UINT64_C(1) << 51))));
+        CHECK(c->mxcsr == (i < 2 ? 0x9fb0u : 0x9780u));
+    }
+}
+
+#ifndef I686RT_NO_DBT
+#include "interp/flags.h"
+#include "os/host_bridge.h"
+
+static int boot(void *opaque, uint32_t arch, unsigned long op, void *arg)
+{
+    (void)opaque;
+    CHECK(arch == A32H_ARCH_I686);
+    if (op == A32H_X86_SYNC_LDT) return 0;
+    if (op != A32H_X86_BOOT) return -1;
+    a32h_x86_boot_t *b = arg;
+    a32h_darwin_vmap_t *map = (void *)(uintptr_t)b->vmap_ptr;
+    *map = (a32h_darwin_vmap_t){CODE, END - CODE, 5, 0};
+    b->vmap_count = 1;
+    b->x86_features = A32H_X86_FEAT_HAIKU_INT63;
+    b->initial_tid = 1;
+    return 0;
+}
+
+static void precise_exits(i686_ctx_t *c)
+{
+    CHECK(!i686_bridge_boot(c, boot, NULL));
+    if (!c->bridge) return;
+    c->engine = I686_ENGINE_DBT;
+    /* CMP eax,ebx has a live descriptor until ADD ecx,[esi] succeeds. */
+    static const uint8_t program[] = {0x39,0xd8,0x03,0x0e,0xcd,0x63};
+    c->eip = CODE + 0x2000;
+    memcpy(i686_guest_ptr(c, c->eip), program, sizeof program);
+    c->gpr[I686_REG_ESI] = END;
+    c->gpr[I686_REG_EBX] = 1;
+    for (unsigned i = 0; i < 2; i++) {
+        c->gpr[I686_REG_EAX] = i;
+        c->eip = CODE + 0x2000;
+        CHECK(i686_dbt_run(c) == I686_EXIT_FAULT && c->eip == CODE + 0x2002);
+        CHECK((c->lazy_op & 255U) == I686_FOP_SUB && c->lazy_res == i - 1U);
+        i686_flags_materialize(c);
+        CHECK((c->eflags & 0x8d5) == (i ? 0x44u : 0x95u));
+    }
+    for (unsigned i = 1; i <= 15; i++) {
+        c->eip = CODE + 0x2000 - i;
+        CHECK(i686_dbt_run(c) == I686_EXIT_UNDEF && c->eip == CODE + 0x2000 - i);
+    }
+    i686_bridge_close(c);
+}
+
+static void simd_controls(i686_ctx_t *c)
+{
+    static const struct {
+        uint8_t op[5]; uint32_t mxcsr;
+        uint64_t lhs, rhs, result; uint32_t status;
+    } cases[] = {
+        {{0xf3,0x0f,0xc2,0xc1,0}, 0x1fc0, 1, 0, UINT32_MAX, 0},
+        {{0xf3,0x0f,0xc2,0xc1,1}, 0x1f80, 0x7fc00001, 0, 0, 1},
+        {{0x66,0x0f,0xc2,0xc1,0}, 0x1f80, 1, 0, 0, 2},
+        {{0xf3,0x0f,0x5a,0xc1,0x90}, 0x1fc0, 0, 1, 0, 0},
+        {{0x0f,0x5a,0xc1,0x90,0x90}, 0x1f80, 0, UINT64_C(1)<<32, 0, 2},
+        {{0xf3,0x0f,0x5a,0xc1,0x90}, 0x1f80, 0, 0x7f800001, UINT64_C(0x7ff8000020000000), 1},
+        {{0xf3,0x0f,0x2c,0xd1,0x90}, 0x1f84, 0, 0x3fc00000, 1, 32},
+        {{0xf2,0x0f,0x2c,0xd1,0x90}, 0x1f80, 0, UINT64_C(0x3ff8000000000000), 1, 32},
+        {{0xf2,0x0f,0x2c,0xd1,0x90}, 0x1f80, 0, UINT64_C(0x41e0000000000000), 0x80000000, 1}
+    };
+    static const uint8_t stop[] = {0xb8,1,0,0,0,0xcd,0x80};
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint32_t pc = CODE + 0x400 + 64 * i;
+        memcpy(i686_guest_ptr(c, pc), cases[i].op, 5);
+        memcpy(i686_guest_ptr(c, pc + 5), stop, sizeof stop);
+    }
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        c->eip = CODE + 0x400 + 64 * i;
+        c->mxcsr = cases[i].mxcsr;
+        memset(c->xmm, 0, sizeof c->xmm);
+        memcpy(c->xmm[0], &cases[i].lhs, 8);
+        memcpy(c->xmm[1], &cases[i].rhs, 8);
+        uint64_t blocks = c->blocks_executed;
+        CHECK(i686_dbt_run(c) == I686_EXIT_SYSCALL && c->blocks_executed > blocks);
+        uint64_t result;
+        memcpy(&result, c->xmm[0], 8);
+        if (cases[i].op[2] == 0x2c) result = c->gpr[I686_REG_EDX];
+        if (result != cases[i].result || c->mxcsr != (cases[i].mxcsr | cases[i].status)) {
+            fprintf(stderr, "SIMD case %u result %llx MXCSR %x\n", i,
+                    (unsigned long long)result, c->mxcsr);
+            failures++;
+        }
+    }
+}
+#endif
+
 int main(void)
 {
     static i686_ctx_t c;
@@ -227,14 +427,23 @@ int main(void)
         c.x87_80 = i != 0;
         restore(&c);
         x87_status(&c);
+        env_pending(&c);
     }
+    segment_faults(&c);
+    rounding(&c);
     c.x87_80 = false;
+    double_ftz(&c);
     remainders(&c);
     scalar(&c);
 #ifndef I686RT_NO_DBT
+    simd_controls(&c);
     translated(&c);
 #endif
     free(c.ldt);
+    c.ldt = NULL;
+#ifndef I686RT_NO_DBT
+    precise_exits(&c);
+#endif
     i686_vm32_fini(&c);
     CHECK(!munmap(i686_guest_ptr(&c, 0), UINT64_C(1) << 32));
     if (failures) return 1;
