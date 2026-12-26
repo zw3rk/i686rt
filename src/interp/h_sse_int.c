@@ -418,6 +418,7 @@ static int h_movdqa(i686_ctx_t *ctx, const x86_insn_t *insn)
                 mm_wr(ctx, insn->modrm_rm, v);
             } else {
                 sse_st(ctx, insn, &v, 8);
+                ctx->ftag = 0;
             }
         }
         return sse_done_nocheck(ctx, insn);
@@ -467,6 +468,7 @@ static int h_movq2dq(i686_ctx_t *ctx, const x86_insn_t *insn)
         uint8_t x[16];
         if (insn->modrm_mod != 3U) return I686_EXIT_UNDEF;
         v = mm_rd(ctx, insn->modrm_rm);
+        ctx->ftag = 0;
         memset(x, 0, sizeof x);
         memcpy(x, &v, 8);
         sse_set_xmm(ctx, insn->modrm_reg, x);
@@ -492,6 +494,7 @@ static int h_movnt(i686_ctx_t *ctx, const x86_insn_t *insn)
         if (ctx->bridge) i686_seg_check_align(ctx, sse_ea(ctx, insn), 8);
         uint64_t v = mm_rd(ctx, insn->modrm_reg);
         sse_st(ctx, insn, &v, 8);
+        ctx->ftag = 0;
     }
     return sse_done_nocheck(ctx, insn);
 }
@@ -605,6 +608,7 @@ static int h_pmovmskb(i686_ctx_t *ctx, const x86_insn_t *insn)
         n = 16U;
     } else {
         uint64_t m = mm_rd(ctx, insn->modrm_rm);
+        ctx->ftag = 0;
         memset(src, 0, sizeof src);
         memcpy(src, &m, 8);
         n = 8U;

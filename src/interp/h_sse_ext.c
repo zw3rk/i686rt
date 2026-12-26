@@ -571,6 +571,7 @@ static int h_misc(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned k)
             sse_get_xmm(ctx, insn->modrm_rm, v);
         } else {
             uint64_t m = mm_rd(ctx, insn->modrm_rm);
+            ctx->ftag = 0;
             memset(v, 0, sizeof v);
             memcpy(v, &m, 8);
         }
@@ -612,6 +613,7 @@ static int h_maskmov(i686_ctx_t *ctx, const x86_insn_t *insn)
             *(uint8_t *)i686_guest_ptr(ctx, ea + i) = d[i];
         }
     }
+    if (!xmm) ctx->ftag = 0;
     return sse_done_nocheck(ctx, insn);
 }
 

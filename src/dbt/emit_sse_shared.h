@@ -36,7 +36,7 @@
  * path. Packed CVTTPS2PI/CVTTPD2PI replay all invalid or saturated
  * conversions before committing the MMX destination. SSE guest memory
  * loads/stores emit dmb ishld / dmb ish barriers in TSO mode.
- * MMX-writing insns set the x87 tag word to valid (0x0000) and EMMS
+ * MMX register accesses set the x87 tag word to valid (0x0000) and EMMS
  * sets it empty (0xFFFF); fstat.TOP and the x87_st payload otherwise
  * stay untouched.
  */
@@ -718,7 +718,7 @@ static inline void sse_src_d_mmx(i686_emit_ctx_t *e, const x86_insn_t *insn)
     }
 }
 
-/* MMX writes mark the x87 tag word valid (Intel MMX rule). */
+/* MMX register accesses mark the x87 tag word valid (Intel MMX rule). */
 static inline void sse_mmx_tags_valid(i686_emit_ctx_t *e)
 {
     a64_emit_strh_imm_w(&e->buf, 31U, A64_XCTX, 0x18CU);

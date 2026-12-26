@@ -284,6 +284,59 @@ static void nan_payloads(i686_ctx_t *c)
           c->mxcsr == 0x1f81);
 }
 
+static void mmx_reads(i686_ctx_t *c)
+{
+    static const uint8_t ops[][4] = {
+        {0x0f,0x7e,0xca,0x90}, /* MOVD edx,mm1 */
+        {0xf3,0x0f,0xd6,0xc1}, /* MOVQ2DQ xmm0,mm1 */
+        {0x0f,0x2a,0xc1,0x90}, /* CVTPI2PS xmm0,mm1 */
+        {0x66,0x0f,0x2a,0xc1}  /* CVTPI2PD xmm0,mm1 */
+    };
+    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+#ifndef I686RT_NO_DBT
+        static const uint8_t stop[] = {0xb8,1,0,0,0,0xcd,0x80};
+        uint32_t pc = CODE + 0x1000 + 64 * i;
+        memcpy(i686_guest_ptr(c, pc), ops[i], 4);
+        memcpy(i686_guest_ptr(c, pc + 4), stop, sizeof stop);
+#endif
+        for (unsigned native = 0; native < 2; ++native) {
+            i686_x87_reset(c);
+            x87_set_top(c, 5);
+            mmx_set(c, 1, 42);
+            mmx_set(c, 6, 0);
+            c->gpr[I686_REG_EDX] = 0;
+            c->mxcsr = 0x1f80;
+            memset(c->xmm[0], 0, 16);
+            if (!native) {
+                CHECK(!step(c, ops[i], 4));
+            } else {
+#ifndef I686RT_NO_DBT
+                c->eip = pc;
+                CHECK(i686_dbt_run(c) == I686_EXIT_SYSCALL);
+#else
+                break;
+#endif
+            }
+            CHECK(c->ftag == 0 && mmx_get(c, 1) == 42);
+            if (!i) CHECK(c->gpr[I686_REG_EDX] == 42);
+            else if (i == 1) CHECK(low(c) == 42);
+            else if (i == 2) CHECK(low(c) == 0x42280000);
+            else {
+                double d;
+                memcpy(&d, c->xmm[0], 8);
+                CHECK(d == 42.);
+            }
+        }
+    }
+    i686_x87_reset(c);
+    c->gpr[I686_REG_EAX] = END;
+    CHECK(STEP(c, 0x0f,0x7e,0x08) == I686_EXIT_FAULT && c->ftag == 0xffff);
+    c->mxcsr = 0x0f80; /* unmasked precision exception */
+    mmx_set(c, 1, 16777217);
+    CHECK(STEP(c, 0x0f,0x2a,0xc1) == I686_EXIT_FAULT && c->ftag == 0xffff);
+    c->mxcsr = 0x1f80;
+}
+
 static void physical_mmx(i686_ctx_t *c)
 {
     static const uint8_t program[] = {0x0f,0x70,0xc1,0x1b, /* PSHUFW mm0,mm1,reverse */
@@ -641,6 +694,7 @@ int main(void)
     remainders(&c);
     scalar(&c);
     nan_payloads(&c);
+    mmx_reads(&c);
     physical_mmx(&c);
 #ifndef I686RT_NO_DBT
     partial_flags(&c);

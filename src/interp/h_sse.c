@@ -516,6 +516,7 @@ static int h_movq_xmm(i686_ctx_t *ctx, const x86_insn_t *insn)
         } else {
             sse_st(ctx, insn, &v, 4);
         }
+        if (!insn->pfx_66) ctx->ftag = 0;
     }
     return sse_done_nocheck(ctx, insn);
 }
@@ -684,6 +685,7 @@ static int h_cvtpi2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
+    if (!insn->pfx_rep && insn->modrm_mod == 3U) ctx->ftag = 0;
     sse_set_xmm(ctx, insn->modrm_reg, dst);
     return sse_done_nocheck(ctx, insn);
 }
