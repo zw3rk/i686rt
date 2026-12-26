@@ -29,6 +29,7 @@ long syscall(long, ...);
 #include "os/threads.h"
 #include "os/vfork.h"
 #include "os/clone_vm.h"
+#include "os/clone_tls.h"
 #include <time.h>
 
 static uint32_t clone_host_gettid(void)
@@ -136,7 +137,7 @@ void i686_thread_exec_commit(i686_ctx_t *ctx)
     /* Neither the old image's robust list nor its TID word is valid in
      * the replacement address space. */
     ctx->robust_list_head = 0;
-    ctx->robust_list_len = 0;
+    ctx->robust_list_len = 12;
     ctx->clear_child_tid = 0;
     register_leader_locked(ctx);
     s_exec_owner = NULL;
@@ -596,6 +597,11 @@ static int64_t r_clone(i686_ctx_t *ctx)
         ((flags & I686_CLONE_FS) && (flags & (newns | newuser))))
         return -EINVAL;
 
+    struct clone_tls tls;
+    if (flags & I686_CLONE_SETTLS) {
+        int rc = i686_clone_tls_read(ctx, tls_va, &tls);
+        if (rc) return rc;
+    }
     if (!(flags & I686_CLONE_THREAD)) {
         pid_t pid;
         if (flags & I686_CLONE_VFORK)
@@ -607,6 +613,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
         if (pid < 0) return i686_host_error(errno);
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
+            if (flags & I686_CLONE_SETTLS) i686_clone_tls_apply(ctx, &tls);
             if (flags & I686_CLONE_VM) reset_clone_altstack(ctx, flags);
             if (newsp) ctx->gpr[I686_REG_ESP] = newsp;
             /* fork_child reset the inherited registration. Install only
@@ -639,7 +646,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
      * clear_child_tid only when CLONE_CHILD_CLEARTID was passed (else
      * the child would clear the parent's TID word on exit). */
     child->robust_list_head = 0U;
-    child->robust_list_len = 0U;
+    child->robust_list_len = 12U;
     child->clear_child_tid =
         ((flags & I686_CLONE_CHILD_CLEARTID) != 0U) ? child_tid : 0U;
     /* C2-2: the parent's IBTC/RAS cache host pointers must not leak into
@@ -676,17 +683,7 @@ static int64_t r_clone(i686_ctx_t *ctx)
         return -ENOMEM;
     }
 
-    if ((flags & I686_CLONE_SETTLS) != 0U && tls_va != 0U) {
-        /* Kernel-faithful (RC7b T4c): a bad TLS descriptor fails the
-         * clone (-EINVAL/-EFAULT), it is not ignored. */
-        long terr = i686_tls_install(child, tls_va);
-        if (terr != 0) {
-            (void)pthread_mutex_destroy(&ca->mtx);
-            (void)pthread_cond_destroy(&ca->cond);
-            free(child); free(ca);
-            return terr;
-        }
-    }
+    if (flags & I686_CLONE_SETTLS) i686_clone_tls_apply(child, &tls);
     if ((flags & I686_CLONE_PARENT_SETTID) != 0U && parent_tid != 0U) {
         ca->parent_tid_va = parent_tid;
     }
@@ -797,6 +794,8 @@ static void fork_child(void)
         surviving->exec_retire = 0;
         register_leader_locked(surviving);
         surviving->clear_child_tid = 0U;
+        surviving->robust_list_head = 0;
+        surviving->robust_list_len = 12;
         __atomic_store_n(&surviving->pending_signals, 0ULL, __ATOMIC_SEQ_CST);
         memset(surviving->sig_sender, 0, sizeof surviving->sig_sender);
     }
@@ -815,6 +814,7 @@ void i686_threads_main_init(i686_ctx_t *ctx)
     extern void i686_sys_register(long, int64_t (*)(i686_ctx_t *));
     (void)pthread_once(&s_fork_once, fork_register);
     s_thread_ctx = ctx;
+    ctx->robust_list_len = 12;
     (void)pthread_once(&s_wake_once, wake_sig_install);
     atomic_store(&s_alarm_thread, pthread_self());
     atomic_store(&s_signal_leader, ctx);

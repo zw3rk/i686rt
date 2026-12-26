@@ -79,6 +79,7 @@ static int ldt_host_gettid(void)
 #define I686_SEG_SS 2u
 
 #include "os/marshal.h"
+#include "os/clone_tls.h"
 #include "os/syscalls_i386.h"
 
 /* user_desc (16 B): entry_number, base_addr, limit, then the packed
@@ -377,55 +378,41 @@ long i686_sys_set_thread_area(i686_ctx_t *ctx, uint32_t ua)
  * with set_thread_area(243), no segment register is loaded by the
  * kernel.  Returns 0 or a negative errno; the caller must fail the
  * clone on error, like the kernel does. */
+int i686_clone_tls_read(i686_ctx_t *ctx, uint32_t va, struct clone_tls *tls)
+{
+    if (!va || i686_copy_from_guest(ctx, tls->bytes, va, sizeof tls->bytes))
+        return -EFAULT;
+    const uint8_t *ud = tls->bytes;
+    /* Preserve the established glibc TLS_GET_GS normalization. Upper
+     * register residue is outside the 13-bit selector index. */
+    uint32_t entry = le32(ud) & 0x1fffu;
+    store_le32(tls->bytes, entry);
+    if (entry < I686_GDT_TLS_FIRST || entry >= I686_GDT_TLS_FIRST + I686_GDT_TLS_SLOTS)
+        return -EINVAL;
+    uint32_t flags = UD_FLAGS(ud);
+    /* Linux accepts the zero and empty encodings to clear a slot. */
+    if (!le32(ud + 4) && !le32(ud + 8) && (!flags || flags == 0x28)) return 0;
+    if (!UD_32BIT(flags) || UD_CONTENTS(flags) > 1 || UD_NOTPRESENT(flags))
+        return -EINVAL;
+    return 0;
+}
+
+void i686_clone_tls_apply(i686_ctx_t *ctx, const struct clone_tls *tls)
+{
+    i686_desc_t d;
+    const uint8_t *ud = tls->bytes;
+    desc_from_user_desc(ud, &d);
+    if (!le32(ud + 4) && !le32(ud + 8) && !UD_FLAGS(ud))
+        memset(&d, 0, sizeof d);
+    install_tls(ctx, le32(ud) - I686_GDT_TLS_FIRST, &d);
+}
+
 long i686_ldt_clone_settls(i686_ctx_t *ctx, uint32_t ua)
 {
-    uint8_t ud[16];
-    uint32_t entry;
-    uint32_t slot;
-    i686_desc_t d;
-
-    if (i686_copy_from_guest(ctx, ud, ua, sizeof(ud)) != 0) {
-        return -EFAULT;
-    }
-    /* A GDT index is architecturally 13 bits (the segment-register index
-     * field); entries above 0x1FFF do not exist.  glibc's i386
-     * TLS_GET_GS feeds the raw (unmasked) %gs read into
-     * tls_fill_user_desc, relying on the undefined upper bits of its
-     * "=q" asm output — the qemu-i386 oracle gets 7 there, our boot
-     * leaves 0x0021 residue (0x42007).  Mask to the architectural index
-     * width so the kernel-faithful 6..8 validation sees the same entry
-     * the oracle's silicon produces (RC7b T4c). */
-    entry = le32(ud) & 0x1FFFu;
-    if (entry < (uint32_t)I686_GDT_TLS_FIRST ||
-        entry >= (uint32_t)(I686_GDT_TLS_FIRST + I686_GDT_TLS_SLOTS)) {
-        {
-            /* Thread-forensics (RC7b T4c): rejected clone TLS desc. */
-            extern int i686_sigtrace_on(void);
-            if (i686_sigtrace_on()) {
-                (void)fprintf(stderr,
-                              "TLSSET tid=%d ua=%08x desc=%08x %08x %08x "
-                              "%08x gs=%04x REJECTED\n",
-                              ldt_host_gettid(), ua, le32(ud),
-                              le32(ud + 4u), le32(ud + 8u), le32(ud + 12u),
-                              (unsigned)ctx->seg_sel[I686_SEG_GS]);
-            }
-        }
-        return -EINVAL;
-    }
-    slot = entry - (uint32_t)I686_GDT_TLS_FIRST;
-
-    desc_from_user_desc(ud, &d);
-    install_tls(ctx, slot, &d);
-    {
-        /* Thread-forensics (RC7b T4b/T4c). */
-        extern int i686_sigtrace_on(void);
-        if (i686_sigtrace_on()) {
-            (void)fprintf(stderr,
-                          "TLSSET tid=%d entry=%u base=%08x\n",
-                          ldt_host_gettid(), entry, d.base);
-        }
-    }
-    return 0;
+    struct clone_tls tls;
+    int rc = i686_clone_tls_read(ctx, ua, &tls);
+    if (!rc) i686_clone_tls_apply(ctx, &tls);
+    return rc;
 }
 
 long i686_sys_get_thread_area(i686_ctx_t *ctx, uint32_t ua)
