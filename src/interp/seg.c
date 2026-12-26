@@ -393,6 +393,18 @@ static void raise_seg_fault(i686_ctx_t *ctx, uint32_t linear, uint32_t trapno)
     (void)*(volatile uint8_t *)i686_guest_ptr(ctx, 0u);
 }
 
+/* Check CS bounds alone. A valid branch commits before any page fault
+ * fetching its target. The flat GDT code alias spans all 32 bits. */
+void i686_seg_check_code(i686_ctx_t *ctx, uint32_t offset, unsigned bytes)
+{
+    uint16_t sel = ctx->seg_sel[I686_SEG_CS];
+    i686_desc_t d;
+    if (!ctx->v86 && (sel & 4u) &&
+        (i686_seg_lookup(ctx, sel, &d) != SEG_F_OK ||
+         (uint64_t)offset + bytes > (uint64_t)d.limit + 1u))
+        raise_seg_fault(ctx, ctx->seg_base[I686_SEG_CS] + offset, 13u);
+}
+
 static void check_segment(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
                          unsigned bytes, unsigned write)
 {

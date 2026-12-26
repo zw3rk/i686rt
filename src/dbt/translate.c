@@ -606,8 +606,7 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
             break;
         }
         if (i686_aot_ring_count() == ring_insn && e.buf.count > w_start &&
-            (tr_is_regonly(insn) == 0 ||
-             (insn->op >= I686_OP_MOVSb && insn->op <= I686_OP_SCASw))) {
+            tr_is_regonly(insn) == 0) {
             dbt_mem_site_t site;
             memset(&site, 0, sizeof(site));
             site.seq_start_offset = (uint16_t)(w_start * 4U);

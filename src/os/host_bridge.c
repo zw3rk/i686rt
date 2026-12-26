@@ -36,6 +36,7 @@ struct i686_bridge {
     void *opaque;
     uint32_t tid;
     bool child;
+    bool repeating;
     sigjmp_buf checkpoint;
     a32h_x86_cpu_state_t cpu;
     a32h_x86_trap_t trap;
@@ -120,6 +121,9 @@ static uint32_t user_flags(uint32_t flags)
 
 static int set_tls(i686_ctx_t *ctx, unsigned reg, uint16_t sel, uint32_t base)
 {
+    /* A base without a selector requests the per-thread default slot,
+     * both on initial entry and when the host edits a trap snapshot. */
+    if (base && !(sel & 0xfffcu)) sel = reg == I686_SEG_FS ? 0x33 : 0x3b;
     unsigned idx = sel >> 3;
     if (!(sel & 4) && idx >= 6 && idx <= 8) {
         i686_desc_t tls = {base, UINT32_MAX, 0x13, 3, 1, I686_DESC_PRESENT | I686_DESC_G};
@@ -147,8 +151,8 @@ int i686_bridge_thread(i686_ctx_t *child, const i686_ctx_t *parent,
     memset(child->ibtc, 0, sizeof(child->ibtc));
     memset(child->ras, 0, sizeof(child->ras));
     child->ras_top = 0;
-    if (set_tls(child, I686_SEG_FS, fs ? 0x33 : 0, fs) ||
-        set_tls(child, I686_SEG_GS, gs ? 0x3b : 0, gs)) {
+    if (set_tls(child, I686_SEG_FS, 0, fs) ||
+        set_tls(child, I686_SEG_GS, 0, gs)) {
         i686_bridge_close(child);
         return -1;
     }
@@ -219,10 +223,8 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
         i686_seg_load(ctx, I686_SEG_SS, boot.initial_ss ? boot.initial_ss : 0x2b) ||
         i686_seg_load(ctx, I686_SEG_DS, boot.initial_ds ? boot.initial_ds : 0x2b) ||
         i686_seg_load(ctx, I686_SEG_ES, boot.initial_es ? boot.initial_es : 0x2b) ||
-        set_tls(ctx, I686_SEG_FS, boot.initial_fs ? boot.initial_fs :
-                (boot.initial_fs_base ? 0x33 : 0), boot.initial_fs_base) ||
-        set_tls(ctx, I686_SEG_GS, boot.initial_gs ? boot.initial_gs :
-                (boot.initial_gs_base ? 0x3b : 0), boot.initial_gs_base)) goto fail;
+        set_tls(ctx, I686_SEG_FS, boot.initial_fs, boot.initial_fs_base) ||
+        set_tls(ctx, I686_SEG_GS, boot.initial_gs, boot.initial_gs_base)) goto fail;
     for (unsigned i = 0; i < boot.vmap_count; i++) {
         const a32h_darwin_vmap_t *m = maps + i;
         if (rt32_vm_record_region(ctx, m->va, m->va + m->len, m->prot,
@@ -332,13 +334,8 @@ void i686_bridge_fault(i686_ctx_t *ctx, uint32_t vector, uint16_t sel, uint32_t 
 
 void i686_bridge_access(i686_ctx_t *ctx, uint32_t va, unsigned bytes, unsigned kind)
 {
-    if (kind == A32H_DFAULT_EXEC && (ctx->seg_sel[I686_SEG_CS] & 4)) {
-        i686_desc_t d;
-        uint32_t off = va - ctx->seg_base[I686_SEG_CS];
-        if (i686_seg_lookup(ctx, ctx->seg_sel[I686_SEG_CS], &d) ||
-            (uint64_t)off + bytes > (uint64_t)d.limit + 1)
-            i686_bridge_fault(ctx, 13, 0, va);
-    }
+    if (kind == A32H_DFAULT_EXEC)
+        i686_seg_check_code(ctx, va - ctx->seg_base[I686_SEG_CS], bytes);
     if ((uint64_t)va + bytes > (1ULL << 32))
         i686_bridge_fault(ctx, 13, 0, va);
     ctx->bridge->trap.fault_kind = kind;
@@ -362,19 +359,26 @@ int i686_bridge_gate(i686_ctx_t *ctx, uint16_t sel, unsigned bytes, uint32_t nex
     const i686_desc_t *d = &st->ldt[sel >> 3];
     struct i686_bridge *b = ctx->bridge;
     uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
-    if ((bytes != 2 && bytes != 4) || d->d_bit > sizeof(b->cpu.gate_args) / bytes)
+    uint8_t args[sizeof(b->cpu.gate_args)];
+    if ((bytes != 2 && bytes != 4) || d->d_bit > sizeof(args) / bytes)
         i686_bridge_fault(ctx, 13, sel, 0);
     for (unsigned i = 0; i < d->d_bit; i++) {
         uint32_t sp = (ctx->gpr[I686_REG_ESP] + i * bytes) & mask;
         uint32_t va = ctx->seg_base[I686_SEG_SS] + sp;
         i686_seg_check_data(ctx, I686_SEG_SS, va, bytes, 0);
-        memcpy(b->cpu.gate_args + i * bytes, i686_guest_ptr(ctx, va), bytes);
+        memcpy(args + i * bytes, i686_guest_ptr(ctx, va), bytes);
     }
+    memcpy(b->cpu.gate_args, args, d->d_bit * bytes);
     b->cpu.gate_arg_bytes = d->d_bit * bytes;
     b->trap.trap_cookie = st->gate_id[sel >> 3];
     ctx->exit_arg = A32H_X86_CALL_GATE;
     ctx->exit_dest = next;
     return I686_EXIT_SVC;
+}
+
+void i686_bridge_begin_rep(i686_ctx_t *ctx)
+{
+    ctx->bridge->repeating = true;
 }
 
 /* Keep the checkpoint inside the translator. No callback can jump back
@@ -384,12 +388,16 @@ static int step(i686_ctx_t *ctx, bool allow_dbt)
     struct i686_bridge *b = ctx->bridge;
     uint32_t gpr[8], flags = i686_flags_read(ctx);
     memcpy(gpr, ctx->gpr, sizeof(gpr));
+    b->repeating = false;
     ctx->exit_arg = ctx->exit_dest = ctx->fault_addr = 0;
     if (sigsetjmp(b->checkpoint, 1)) {
         i686_fault_disarm();
         i686_vm32_exec_leave();
         i686_split_lock_release_if_held();
-        memcpy(ctx->gpr, gpr, sizeof(gpr));
+        /* REP handlers commit registers only after each element succeeds.
+         * Keep that progress (including LODS's accumulator), but restore
+         * entry flags for a fault during REPE/REPNE comparisons. */
+        if (!b->repeating) memcpy(ctx->gpr, gpr, sizeof(gpr));
         ctx->eflags = flags;
         ctx->lazy_op = I686_FOP_NONE;
         if (!b->trap.exit_reason) {

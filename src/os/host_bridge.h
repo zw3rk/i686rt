@@ -23,6 +23,7 @@ int i686_bridge_run(i686_ctx_t *, int32_t *status);
 int i686_bridge_slim(i686_ctx_t *, uint64_t window);
 
 /* Interpreter hooks. Checked accesses unwind to the current step on fault. */
+void i686_bridge_begin_rep(i686_ctx_t *);
 void i686_bridge_access(i686_ctx_t *, uint32_t va, unsigned bytes, unsigned kind);
 void i686_bridge_fault(i686_ctx_t *, uint32_t vector, uint16_t sel, uint32_t va);
 int i686_bridge_gate(i686_ctx_t *, uint16_t sel, unsigned bytes, uint32_t next);

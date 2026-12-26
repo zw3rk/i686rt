@@ -15,14 +15,14 @@
  * - Segments: the source side (ESI) defaults to DS and honors pfx_seg;
  *   the destination side (EDI) is always ES and never overridable (x86
  *   rule).  STOS/SCAS touch only the ES side; LODS only the DS side.
- * - REP (F3) / REPNE (F2): the count lives in ECX (CX under the 66
- *   prefix, zero-extended on decrement); a zero count executes nothing.
+ * - REP (F3) / REPNE (F2): the count lives in ECX (CX under the 67
+ *   prefix, upper half preserved). A zero count executes nothing.
  *   REPE/REPNE termination conditions apply only to CMPS/SCAS and are
  *   evaluated from the ZF of the just-recorded lazy SUB (computed from
  *   the operands, which is exactly the materialized ZF derivation).
  *   MOVS/STOS/LODS never touch flags.
  * - 0x67 (16-bit addressing): ESI/EDI wrap at 64 KiB and write back
- *   zero-extended, matching SI/DI semantics.
+ *   with their upper halves preserved.
  *
  * Handlers return I686_INTERP_CONTINUE and advance ctx->eip by insn->len
  * (frozen interp.h contract).  Registration rides i686_interp_mov_init
@@ -34,6 +34,7 @@
 
 #include "interp/interp.h"
 #include "interp/flags.h"
+#include "os/host_bridge.h"
 
 /* 0xFF sentinel in the frozen x86_insn_t ("no segment override"). */
 #define I686_NONE 0xFFU
@@ -138,10 +139,11 @@ static int32_t str_step(const i686_ctx_t *ctx, unsigned width)
     return ((ctx->eflags & I686_EF_DF) != 0U) ? -(int32_t)width : (int32_t)width;
 }
 
-/* Iteration count for a plain (non-REP) execution. */
-static uint32_t iteration_count(const i686_ctx_t *ctx, const x86_insn_t *insn)
+static uint32_t iteration_count(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    return (insn->pfx_rep != 0U) ? rep_count_get(ctx, insn) : 1U;
+    if (!insn->pfx_rep) return 1U;
+    if (ctx->bridge) i686_bridge_begin_rep(ctx);
+    return rep_count_get(ctx, insn);
 }
 
 /* ------------------------------------------------------------------ */

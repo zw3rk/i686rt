@@ -394,8 +394,9 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
         }
         return;
     }
-    if (ctx->bridge && (fault_site.flags & I686_SITE_STORE))
-        ctx->exit_arg = A32H_DFAULT_WRITE;
+    if (ctx->bridge)
+        ctx->exit_arg = (fault_site.flags & I686_SITE_STORE) ?
+                        A32H_DFAULT_WRITE : A32H_DFAULT_READ;
     if (fault_site.guest_pc_delta != I686_SITE_PC_UNKNOWN) {
         ctx->eip = base + (uint32_t)fault_site.guest_pc_delta;
     }

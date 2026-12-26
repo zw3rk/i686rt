@@ -33,6 +33,7 @@
 
 #include <stdint.h>
 
+#include "dbt/aot/aot.h"
 #include "dbt/emit.h"
 
 #define L3S_NONE 0xFFU
@@ -110,42 +111,35 @@ static void l3s_emit_cset_w11(i686_emit_ctx_t *e, unsigned cond)
                  (31U << 5) | L3S_W11);
 }
 
-/* Load width-sized operand from [x20, wAddr uxtw] into wR with TSO
- * load-acquire ordering when e->tso is active (I686-R2-8). */
-static void l3s_guest_load(i686_emit_ctx_t *e, unsigned w_r,
-                           unsigned w_addr, unsigned bytes)
+/* Each guest access has its own fault PC. In particular MOVS can
+ * fault on either side, before the index registers have advanced. */
+static void l3s_memory(i686_emit_ctx_t *e, const x86_insn_t *insn,
+                       unsigned reg, unsigned addr, unsigned bytes, bool store)
 {
     a64_buf_t *b = &e->buf;
-
-    if (bytes == 1U) {
-        a64_emit_guest_ldrb_w(b, w_r, w_addr);
-    } else if (bytes == 2U) {
-        a64_emit_guest_ldrh_w(b, w_r, w_addr);
+    uint16_t pc = (uint16_t)(b->count * 4U);
+    if (store) {
+        if (bytes == 1U) a64_emit_guest_strb_w(b, reg, addr);
+        else if (bytes == 2U) a64_emit_guest_strh_w(b, reg, addr);
+        else a64_emit_guest_str_w(b, reg, addr);
     } else {
-        a64_emit_guest_ldr_w(b, w_r, w_addr);
+        if (bytes == 1U) a64_emit_guest_ldrb_w(b, reg, addr);
+        else if (bytes == 2U) a64_emit_guest_ldrh_w(b, reg, addr);
+        else a64_emit_guest_ldr_w(b, reg, addr);
     }
-    if (e->tso) {
-        a64_emit(b, 0xD50339BFU); /* dmb ishld */
-    }
-}
-
-/* Store width-sized operand from wR into [x20, wAddr uxtw] with TSO
- * store-release ordering when e->tso is active (I686-R2-8). */
-static void l3s_guest_store(i686_emit_ctx_t *e, unsigned w_r,
-                            unsigned w_addr, unsigned bytes)
-{
-    a64_buf_t *b = &e->buf;
-
-    if (bytes == 1U) {
-        a64_emit_guest_strb_w(b, w_r, w_addr);
-    } else if (bytes == 2U) {
-        a64_emit_guest_strh_w(b, w_r, w_addr);
-    } else {
-        a64_emit_guest_str_w(b, w_r, w_addr);
-    }
-    if (e->tso) {
-        a64_emit(b, 0xD5033BBFU); /* dmb ish */
-    }
+    if (e->tso) a64_emit(b, store ? 0xD5033BBFU : 0xD50339BFU); /* dmb ish/ishld */
+    dbt_mem_site_t site = {
+        .seq_start_offset = pc,
+        .host_insn_offset = pc,
+        .cont_insn_offset = (uint16_t)(b->count * 4U),
+        .guest_pc_delta = (uint16_t)(e->insn_pc - e->guest_eip),
+        .insn_word = insn->op,
+        .width = (uint8_t)bytes,
+        .flags = store ? I686_SITE_STORE : 0,
+        .val_or_dst_reg = (uint8_t)reg,
+        .addr_base_reg = addr == L3S_A0 ? I686_REG_ESI : I686_REG_EDI
+    };
+    (void)i686_aot_note_stack_site(&site);
 }
 
 /* Materialize all six SUBS-derived x86 flags (CF/PF/AF/ZF/SF/OF; CF = !C
@@ -232,8 +226,8 @@ int i686_emit_string(i686_emit_ctx_t *e, const x86_insn_t *insn)
         bytes = l3s_bytes(insn, insn->op == I686_OP_MOVSw);
         l3s_src_addr(e, insn);
         l3s_dst_addr(e);
-        l3s_guest_load(e, L3S_W10, L3S_A0, bytes);
-        l3s_guest_store(e, L3S_W10, L3S_A1, bytes);
+        l3s_memory(e, insn, L3S_W10, L3S_A0, bytes, false);
+        l3s_memory(e, insn, L3S_W10, L3S_A1, bytes, true);
         l3s_bump_df(e, true, true, (uint16_t)bytes);
         return 0;
 
@@ -241,7 +235,7 @@ int i686_emit_string(i686_emit_ctx_t *e, const x86_insn_t *insn)
     case I686_OP_STOSw:
         bytes = l3s_bytes(insn, insn->op == I686_OP_STOSw);
         l3s_dst_addr(e);
-        l3s_guest_store(e, I686_REG_EAX, L3S_A1, bytes);
+        l3s_memory(e, insn, I686_REG_EAX, L3S_A1, bytes, true);
         l3s_bump_df(e, false, true, (uint16_t)bytes);
         return 0;
 
@@ -250,13 +244,13 @@ int i686_emit_string(i686_emit_ctx_t *e, const x86_insn_t *insn)
         bytes = l3s_bytes(insn, insn->op == I686_OP_LODSw);
         l3s_src_addr(e, insn);
         if (bytes == 1U) {
-            l3s_guest_load(e, L3S_W10, L3S_A0, 1U);
+            l3s_memory(e, insn, L3S_W10, L3S_A0, 1U, false);
             a64_emit_bfm_w(b, I686_REG_EAX, L3S_W10, 0U, 7U);
         } else if (bytes == 2U) {
-            l3s_guest_load(e, L3S_W10, L3S_A0, 2U);
+            l3s_memory(e, insn, L3S_W10, L3S_A0, 2U, false);
             a64_emit_bfm_w(b, I686_REG_EAX, L3S_W10, 0U, 15U);
         } else {
-            l3s_guest_load(e, I686_REG_EAX, L3S_A0, 4U);
+            l3s_memory(e, insn, I686_REG_EAX, L3S_A0, 4U, false);
         }
         /* LODSB/LODSW merge into AL/AX via BFI, preserving upper EAX bits (I686-R2-10). */
         l3s_bump_df(e, true, false, (uint16_t)bytes);
@@ -267,8 +261,8 @@ int i686_emit_string(i686_emit_ctx_t *e, const x86_insn_t *insn)
         bytes = l3s_bytes(insn, insn->op == I686_OP_CMPSw);
         l3s_src_addr(e, insn);
         l3s_dst_addr(e);
-        l3s_guest_load(e, 12U, L3S_A0, bytes); /* [DS:ESI] */
-        l3s_guest_load(e, 13U, L3S_A1, bytes); /* [ES:EDI] */
+        l3s_memory(e, insn, 12U, L3S_A0, bytes, false); /* [DS:ESI] */
+        l3s_memory(e, insn, 13U, L3S_A1, bytes, false); /* [ES:EDI] */
         l3s_compare_and_store_flags(e, bytes);
         l3s_bump_df(e, true, true, (uint16_t)bytes);
         return 0;
@@ -284,7 +278,7 @@ int i686_emit_string(i686_emit_ctx_t *e, const x86_insn_t *insn)
         } else {
             a64_emit_mov_w(b, 12U, I686_REG_EAX);
         }
-        l3s_guest_load(e, 13U, L3S_A1, bytes); /* [ES:EDI] */
+        l3s_memory(e, insn, 13U, L3S_A1, bytes, false); /* [ES:EDI] */
         l3s_compare_and_store_flags(e, bytes);
         l3s_bump_df(e, false, true, (uint16_t)bytes);
         return 0;

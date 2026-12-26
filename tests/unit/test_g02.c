@@ -27,10 +27,10 @@
 #define GS 0x70000u
 
 typedef struct {
-    uint32_t features, redirect, new_gs, action, flush;
+    uint32_t features, redirect, new_fs, new_gs, action, flush;
     a32h_x86_trap_t trap;
     a32h_x86_cpu_state_t cpu;
-    bool invalid, clear;
+    bool invalid, clear, null_tls;
 } mock_t;
 
 static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
@@ -84,7 +84,8 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
             {STACK, 7, 2, 3, 0, 1, 8, 0},
             {STACK, 0xabc, 0, 3, 0, 1, 9, 0},
             {STACK, 0xffff, 2, 0, 0, 1, 10, 0},
-            {0, 0, 12, 0, 0, 5, 11, 0}
+            {0, 0, 12, 0, 0, 5, 11, 0},
+            {0, 0, 12, 0, 0, 4, 12, 0}
         };
         memcpy(e, table, sizeof(table));
         s->count = sizeof(table) / sizeof(table[0]);
@@ -100,6 +101,11 @@ static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
     m->trap = *t;
     m->cpu = *s;
     if (m->redirect) s->eip = m->redirect;
+    if (m->null_tls) {
+        s->seg_sel[I686_SEG_FS] = 0;
+        s->seg_sel[I686_SEG_GS] = 3; /* null with RPL 3 */
+    }
+    if (m->new_fs) s->tls_fs_base = m->new_fs;
     if (m->new_gs) s->tls_gs_base = m->new_gs;
     s->eflags |= I686_EF_IOPL | I686_EF_VM;
     t->reply_action = m->action;
@@ -140,7 +146,7 @@ static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t 
 static void descriptors(i686_ctx_t *c, mock_t *m)
 {
     i686_segstate_t *st = c->ldt;
-    CHECK(st->ldt_bm[0] == 0xffeu && st->host_generation == 1);
+    CHECK(st->ldt_bm[0] == 0x1ffeu && st->host_generation == 1);
     m->invalid = true;
     CHECK(i686_bridge_sync_ldt(c) < 0 && st->ldt[1].base == CODE16 && st->ldt[2].base == STACK);
     m->invalid = false;
@@ -203,12 +209,29 @@ static void gates(i686_ctx_t *c, mock_t *m)
     }
     CHECK(!i686_seg_load(c, I686_SEG_SS, SEL(8)));
     fault(c, m, 12, 0);
+    /* Two readable words followed by a stack limit fault. Even the
+     * unused bytes of the trap snapshot must stay clear. */
+    const uint8_t empty[sizeof(m->cpu.gate_args)] = {0};
+    PUT(c, STACK, 1,2,3,4,5,6,7,8);
+    c->gpr[4] = 0;
+    fault(c, m, 12, 0);
+    CHECK(!m->cpu.gate_arg_bytes && !memcmp(m->cpu.gate_args, empty, sizeof(empty)));
     CHECK(!i686_seg_load(c, I686_SEG_SS, 0x2b));
+    c->gpr[4] = 0x8fffc;
+    PUT(c, 0x8fffc, 5,6,7,8);
+    fault(c, m, 14, 4);
+    CHECK(m->trap.fault_va == 0x90000 && !m->cpu.gate_arg_bytes &&
+          !memcmp(m->cpu.gate_args, empty, sizeof(empty)));
+    c->gpr[4] = SP;
     PUT(c, CODE, 0x9a,0,0,0,0,SEL(7),0);
     fault(c, m, 11, SEL(7) & ~3u);
     CHECK(m->trap.fault_selector == SEL(7));
     PUT(c, CODE, 0x9a,0,0,0,0,SEL(11),0);
     fault(c, m, 13, SEL(11) & ~3u);
+    /* Both inaccessible and absent. Privilege wins over presence. */
+    PUT(c, CODE, 0x9a,0,0,0,0,SEL(12),0);
+    fault(c, m, 13, SEL(12) & ~3u);
+    CHECK(m->trap.fault_selector == SEL(12));
     PUT(c, CODE, 0xea,0,1,0,0,SEL(1),0);
     fault(c, m, 13, 0);
     PUT(c, CODE, 0xa1,0,0,9,0);
@@ -226,6 +249,128 @@ static void gates(i686_ctx_t *c, mock_t *m)
     PUT(c, CODE, 0x0f,0x0b);
     run(c, m, CODE, A32H_DEXIT_ILLEGAL);
     CHECK(m->trap.x86_trapno == 6);
+}
+
+static void repeated_faults(i686_ctx_t *c, mock_t *m)
+{
+    /* REP MOVSB crosses the ES limit. Widen ES, change the bytes already
+     * copied and resume at the saved PC. Replaying them would be visible. */
+    CHECK(!i686_seg_load(c, I686_SEG_ES, SEL(8)));
+    PUT(c, CODE, 0xf3,0xa4,0xcc);
+    PUT(c, FS, 1,2,3,4);
+    PUT(c, STACK + 6, 0,0,0,0);
+    c->gpr[1] = 4;
+    c->gpr[6] = FS;
+    c->gpr[7] = 6;
+    fault(c, m, 13, 0);
+    CHECK(m->cpu.gpr[1] == 2 && m->cpu.gpr[6] == FS + 2 && m->cpu.gpr[7] == 8);
+    CHECK(!memcmp(i686_guest_ptr(c, STACK + 6), "\1\2\0\0", 4));
+    PUT(c, FS, 9,9);
+    CHECK(!i686_seg_load(c, I686_SEG_ES, SEL(2)));
+    run(c, m, c->eip, A32H_DEXIT_BKPT);
+    CHECK(!c->gpr[1] && c->gpr[6] == FS + 4 && c->gpr[7] == 10);
+    CHECK(!memcmp(i686_guest_ptr(c, STACK + 6), "\1\2\3\4", 4));
+    CHECK(!i686_seg_load(c, I686_SEG_ES, 0x2b));
+
+    PUT(c, CODE, 0xf3,0xaa);
+    c->gpr[0] = 0xab;
+    c->gpr[1] = 3;
+    c->gpr[7] = 0x7fffe;
+    fault(c, m, 14, 7);
+    CHECK(c->gpr[1] == 1 && c->gpr[7] == 0x80000);
+    CHECK(!memcmp(i686_guest_ptr(c, 0x7fffe), "\xab\xab", 2));
+
+    /* A non-string fault must still undo partial register updates.
+     * POPAD loads EDI and ESI before the third slot faults. */
+    PUT(c, CODE, 0x61);
+    c->gpr[4] = 0x8fff8;
+    uint32_t saved[8];
+    memcpy(saved, c->gpr, sizeof(saved));
+    fault(c, m, 14, 4);
+    CHECK(!memcmp(m->cpu.gpr, saved, sizeof(saved)));
+    c->gpr[4] = SP;
+}
+
+static void transfer_faults(i686_ctx_t *c, mock_t *m)
+{
+    CHECK(!i686_seg_load(c, I686_SEG_CS, SEL(1)));
+    /* The active CS ends at 0xff. All four targets are 0x100. */
+    PUT(c, CODE16, 0xe8,0xfd,0);
+    PUT(c, CODE16 + 8, 0xff,0xd0);
+    PUT(c, CODE16 + 16, 0xc3);
+    PUT(c, CODE16 + 24, 0xc2,8,0);
+    PUT(c, SP - 2, 0xde,0xad,0,1);
+    c->gpr[0] = 0x100;
+    for (unsigned ip = 0; ip <= 24; ip += 8) {
+        run(c, m, ip, A32H_DEXIT_FAULT);
+        CHECK(m->trap.x86_trapno == 13 && m->trap.x86_errcode == 0);
+        CHECK(m->cpu.eip == ip && m->cpu.gpr[4] == SP);
+        CHECK(!memcmp(i686_guest_ptr(c, SP - 2), "\xde\xad\0\1", 4));
+    }
+    CHECK(!i686_seg_load(c, I686_SEG_CS, 0x23));
+    /* IRETD must validate the full offset even for a D=0 target. */
+    PUT(c, CODE, 0xcf);
+    PUT(c, SP, 0,0,1,0, SEL(1),0,0,0, 2,4,0,0);
+    c->eflags = 0x203;
+    fault(c, m, 13, 0);
+    CHECK(m->cpu.seg_sel[I686_SEG_CS] == 0x23 && !m->cpu.seg_base[I686_SEG_CS] &&
+          m->cpu.cs_d && m->cpu.eflags == 0x203);
+    c->gpr[4] = 0x8fff8;
+    PUT(c, 0x8fff8, 0,0,0,0, SEL(1),0,0,0);
+    fault(c, m, 14, 4);
+    CHECK(m->trap.fault_va == 0x90000 && m->cpu.seg_sel[I686_SEG_CS] == 0x23 &&
+          m->cpu.cs_d && m->cpu.eflags == 0x203);
+    c->gpr[4] = SP;
+    PUT(c, SP, 0x40,0,0,0);
+    PUT(c, CODE16 + 0x40, 0xcc);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(!c->cs_d && c->eip == 0x41 && c->gpr[4] == SP + 12 && c->eflags == 0x402);
+    CHECK(!i686_seg_load(c, I686_SEG_CS, 0x23));
+    c->eflags = 0x203;
+    c->gpr[4] = SP;
+}
+
+static void enter_faults(i686_ctx_t *c, mock_t *m)
+{
+    const uint8_t guard[] = {1,2,3,4,5,6,7,8};
+    /* The second display read falls below the mapped window. */
+    PUT(c, CODE, 0xc8,0,0,3);
+    memcpy(i686_guest_ptr(c, SP - 8), guard, sizeof(guard));
+    c->gpr[5] = CODE + 4;
+    fault(c, m, 14, 4);
+    CHECK(m->trap.fault_va == CODE - 4 && c->gpr[5] == CODE + 4);
+    CHECK(!memcmp(i686_guest_ptr(c, SP - 8), guard, sizeof(guard)));
+
+    /* A final push or just the local allocation reaches a read-only page. */
+    c->gpr[4] = 0x40008;
+    c->gpr[5] = SP;
+    memcpy(i686_guest_ptr(c, 0x40000), guard, sizeof(guard));
+    PUT(c, CODE, 0xc8,0,0,2);
+    fault(c, m, 14, 7);
+    CHECK(m->trap.fault_va == 0x3fffc && c->gpr[5] == SP);
+    CHECK(!memcmp(i686_guest_ptr(c, 0x40000), guard, sizeof(guard)));
+    PUT(c, CODE, 0xc8,8,0,0);
+    fault(c, m, 14, 7);
+    CHECK(m->trap.fault_va == 0x3fffc && c->gpr[5] == SP);
+    CHECK(!memcmp(i686_guest_ptr(c, 0x40000), guard, sizeof(guard)));
+
+    CHECK(!i686_seg_load(c, I686_SEG_SS, SEL(8)));
+    c->gpr[4] = 0xabcd0008;
+    c->gpr[5] = 8;
+    memcpy(i686_guest_ptr(c, STACK), guard, sizeof(guard));
+    PUT(c, CODE, 0xc8,0,0,2);
+    fault(c, m, 12, 0);
+    CHECK(c->gpr[5] == 8 && !memcmp(i686_guest_ptr(c, STACK), guard, sizeof(guard)));
+    CHECK(!i686_seg_load(c, I686_SEG_SS, 0x2b));
+
+    /* Each overlapping display read must observe the previous push. */
+    c->gpr[4] = c->gpr[5] = SP;
+    PUT(c, CODE, 0xc8,4,0,3,0xcc);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    const uint32_t frame[] = {SP - 4, SP, SP, SP};
+    CHECK(c->gpr[4] == SP - 20 && c->gpr[5] == SP - 4);
+    CHECK(!memcmp(i686_guest_ptr(c, SP - 16), frame, sizeof(frame)));
+    c->gpr[4] = SP;
 }
 
 static void wrap(i686_ctx_t *c, mock_t *m)
@@ -281,6 +426,47 @@ static void thunk(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m)
 #endif
 }
 
+#ifndef I686RT_NO_DBT
+static void dbt_string_faults(i686_ctx_t *c, mock_t *m)
+{
+    /* Preserve a committed prefix and force real host protection faults
+     * at the translated stores. Use separate PCs to keep both blocks. */
+    uint32_t pc = CODE + 0x4000;
+    PUT(c, pc, 0xba,1,0,0,0, 0xaa,0xcc);           /* MOV EDX,1 + STOSB */
+    PUT(c, pc + 16, 0xba,2,0,0,0, 0xa5,0xcc);      /* MOV EDX,2 + MOVSD */
+    CHECK(!mprotect(i686_guest_ptr(c, 0x80000), 0x10000, PROT_READ));
+    CHECK(c->engine == I686_ENGINE_DBT && i686_seg_dbt_eligible(c));
+    c->gpr[6] = FS;
+    c->gpr[7] = 0x80000;
+    for (unsigned i = 0; i < 2; i++, pc += 16) {
+        size_t start = i686_aot_ring_count();
+        run(c, m, pc, A32H_DEXIT_FAULT);
+        CHECK(m->cpu.eip == pc + 5 && m->cpu.gpr[2] == i + 1);
+        CHECK(m->cpu.gpr[6] == FS && m->cpu.gpr[7] == 0x80000);
+        CHECK(m->trap.fault_va == 0x80000 && m->trap.x86_trapno == 14 &&
+              m->trap.fault_kind == A32H_DFAULT_WRITE && m->trap.x86_errcode == 7);
+        dbt_mem_site_t store;
+        CHECK(i686_aot_ring_at(start + i, &store));
+        CHECK((store.flags & I686_SITE_STORE) && store.guest_pc_delta == 5 &&
+              store.width == (i ? 4 : 1));
+        if (i) {
+            dbt_mem_site_t load;
+            CHECK(i686_aot_ring_at(start, &load));
+            CHECK(!(load.flags & I686_SITE_STORE) && load.guest_pc_delta == 5 &&
+                  load.width == 4 && load.host_insn_offset < store.host_insn_offset &&
+                  load.cont_insn_offset <= store.seq_start_offset);
+            /* The same MOVS block now faults before reaching the store. */
+            c->gpr[6] = 0x90000;
+            run(c, m, pc, A32H_DEXIT_FAULT);
+            CHECK(m->cpu.eip == pc + 5 && m->trap.fault_va == 0x90000 &&
+                  m->trap.x86_trapno == 14 && m->trap.x86_errcode == 4 &&
+                  m->trap.fault_kind == A32H_DFAULT_READ);
+        }
+    }
+    CHECK(!mprotect(i686_guest_ptr(c, 0x80000), 0x10000, PROT_READ | PROT_WRITE));
+}
+#endif
+
 static void tls(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m, uint8_t vector)
 {
     uint32_t pc = CODE + (vector == 0x63 ? 0xc000 : 0x8000);
@@ -289,11 +475,23 @@ static void tls(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m, uint8_t vector)
         0x65,0x8b,0x0d,4,0,0,0,0xcd,vector,0x0f,0x34);
     PUT(c, FS, 1,2,3,4);
     PUT(c, FS + 16, 5,6,7,8);
+    m->null_tls = true;
+    m->new_fs = FS + 16;
+    m->new_gs = GS + 16;
     run(c, m, pc, A32H_DEXIT_SVC_TRAP);
     CHECK(m->trap.trap_vector == vector && m->trap.tid == 42);
     CHECK(m->cpu.eip == pc + 21 && c->eip == pc + 23);
     CHECK(m->cpu.tls_fs_base == FS && m->cpu.tls_gs_base == GS);
     CHECK(c->gpr[1] == 0x04030201);
+    CHECK(c->seg_sel[I686_SEG_FS] == 0x33 && c->seg_sel[I686_SEG_GS] == 0x3b);
+    m->new_fs = FS;
+    m->new_gs = GS;
+    run(c, m, pc, A32H_DEXIT_SVC_TRAP);
+    CHECK(m->cpu.tls_fs_base == FS + 16 && m->cpu.tls_gs_base == GS + 16);
+    CHECK(c->gpr[1] == 0x08070605 && !memcmp(i686_guest_ptr(c, GS + 20),
+                                            i686_guest_ptr(c, FS + 16), 4));
+    m->new_fs = m->new_gs = 0;
+    m->null_tls = false;
 #ifndef I686RT_NO_DBT
     peer->engine = I686_ENGINE_DBT;
 #endif
@@ -355,8 +553,14 @@ int main(int argc, char **argv)
         if (!i) {
             descriptors(&cpu, &m);
             gates(&cpu, &m);
+            repeated_faults(&cpu, &m);
+            transfer_faults(&cpu, &m);
+            enter_faults(&cpu, &m);
             wrap(&cpu, &m);
             thunk(&cpu, &peer, &m);
+#ifndef I686RT_NO_DBT
+            dbt_string_faults(&peer, &m);
+#endif
         }
         tls(&cpu, &peer, &m, i ? 0x63 : 0x81);
         int32_t status = 0;

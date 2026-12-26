@@ -234,6 +234,23 @@ static int h_seg_pop_gs(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* Far transfers                                                       */
 /* ------------------------------------------------------------------ */
 
+static int check_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d, uint32_t off)
+{
+    if ((d->type & 0x18u) != 0x18u ||
+        (!(d->type & 4) && (d->dpl != 3 || (sel & 3) != 3)))
+        return seg_fault(ctx, SEG_F_GP, sel);
+    if (off > d->limit) return seg_fault(ctx, SEG_F_GP, 0);
+    return I686_INTERP_CONTINUE;
+}
+
+static void commit_code_target(i686_ctx_t *ctx, uint16_t sel, const i686_desc_t *d, uint32_t off)
+{
+    ctx->seg_sel[I686_SEG_CS] = sel;
+    ctx->seg_base[I686_SEG_CS] = d->base;
+    ctx->cs_d = d->d_bit;
+    ctx->eip = off;
+}
+
 /* CPL stays 3. Same-level guest gates use the caller's SS:SP and leave
  * parameters in place. A host gate gets a bounded copy instead of a frame. */
 static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
@@ -241,10 +258,13 @@ static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
 {
     i686_desc_t d;
     int f = i686_seg_lookup(ctx, sel, &d);
+    /* Lookup returns the decoded gate even on #NP. At CPL 3 the gate
+     * must be accessible to ring 3 before presence is considered. */
+    if ((d.flags & I686_DESC_SYSTEM) &&
+        (!ctx->bridge || d.dpl != 3 || (d.type != 4 && d.type != 12)))
+        return seg_fault(ctx, SEG_F_GP, sel);
     if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
     if (d.flags & I686_DESC_SYSTEM) {
-        if (!ctx->bridge || d.dpl != 3 || (d.type != 4 && d.type != 12))
-            return seg_fault(ctx, SEG_F_GP, sel);
         width = d.type == 4 ? 16 : 32;
         if (d.flags & I686_DESC_HOST_GATE) {
             if (!call) return seg_fault(ctx, SEG_F_GP, sel);
@@ -255,10 +275,8 @@ static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
         f = i686_seg_lookup(ctx, sel, &d);
         if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
     }
-    if ((d.type & 0x18u) != 0x18u ||
-        (!(d.type & 4) && (d.dpl != 3 || (sel & 3) != 3)))
-        return seg_fault(ctx, SEG_F_GP, sel);
-    if (off > d.limit) return seg_fault(ctx, SEG_F_GP, 0);
+    int r = check_code_target(ctx, sel, &d, off);
+    if (r != I686_INTERP_CONTINUE) return r;
 
     if (call) {
         unsigned bytes = width / 8;
@@ -272,10 +290,7 @@ static int transfer(i686_ctx_t *ctx, uint16_t sel, uint32_t off, unsigned width,
         mem_store(ctx, ss + sp2, next, width);
         stack_set_sp(ctx, sp2);
     }
-    ctx->seg_sel[I686_SEG_CS] = sel;
-    ctx->seg_base[I686_SEG_CS] = d.base;
-    ctx->cs_d = d.d_bit;
-    ctx->eip = off;
+    commit_code_target(ctx, sel, &d, off);
     return I686_INTERP_CONTINUE;
 }
 
@@ -306,26 +321,45 @@ static int h_seg_far(i686_ctx_t *ctx, const x86_insn_t *insn)
     return transfer(ctx, sel, off, width, ctx->eip + insn->len, true);
 }
 
-int i686_far_ret(i686_ctx_t *ctx, unsigned discard, bool operand32)
+/* RETF and same-level IRET share the offset and selector slots. Read
+ * the whole frame before validating CS, including the optional flags. */
+static int return_frame(i686_ctx_t *ctx, unsigned width, unsigned discard, bool iret)
 {
-    unsigned width = operand32 ? 32 : 16;
     unsigned bytes = width / 8;
     uint32_t ss = ctx->seg_base[I686_SEG_SS];
     uint32_t sp = stack_get_sp(ctx);
-    uint32_t sp2 = (sp + bytes) & (ctx->ss_b ? UINT32_MAX : 0xffffu);
+    uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
+    uint32_t sp2 = (sp + bytes) & mask;
+    uint32_t next = (sp2 + bytes) & mask;
+    uint32_t flags = 0;
     i686_desc_t d;
     i686_seg_check_data(ctx, I686_SEG_SS, ss + sp, bytes, 0);
-    i686_seg_check_data(ctx, I686_SEG_SS, ss + sp2, bytes, 0);
     uint32_t off = mem_load(ctx, ss + sp, width);
+    i686_seg_check_data(ctx, I686_SEG_SS, ss + sp2, bytes, 0);
     uint16_t sel = (uint16_t)mem_load(ctx, ss + sp2, width);
+    if (iret) {
+        i686_seg_check_data(ctx, I686_SEG_SS, ss + next, bytes, 0);
+        flags = mem_load(ctx, ss + next, width);
+        next += bytes;
+    }
     int f = i686_seg_lookup(ctx, sel, &d);
     if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
-    if (off > d.limit) return seg_fault(ctx, SEG_F_GP, 0);
-    f = i686_seg_load(ctx, I686_SEG_CS, sel);
-    if (f != SEG_F_OK) return seg_fault(ctx, f, sel);
-    stack_set_sp(ctx, sp2 + bytes + discard);
-    ctx->eip = off;
+    int r = check_code_target(ctx, sel, &d, off);
+    if (r != I686_INTERP_CONTINUE) return r;
+
+    commit_code_target(ctx, sel, &d, off);
+    stack_set_sp(ctx, next + discard);
+    if (iret) {
+        ctx->eflags = (flags & 0x00fdffffu) | 2u;
+        if (ctx->bridge) ctx->eflags &= ~I686_EF_IOPL;
+        ctx->lazy_op = I686_FOP_NONE;
+    }
     return I686_INTERP_CONTINUE;
+}
+
+int i686_far_ret(i686_ctx_t *ctx, unsigned discard, bool operand32)
+{
+    return return_frame(ctx, operand32 ? 32 : 16, discard, false);
 }
 
 static int h_seg_retf(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -373,47 +407,8 @@ static int h_query(i686_ctx_t *ctx, const x86_insn_t *insn)
  * iret (Phase 8). */
 static int h_seg_iret(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    unsigned width;
-    uint32_t new_eip;
-    uint32_t flg;
-    uint16_t sel;
-    int f;
-
-    if (ctx->v86 != 0u) {
-        return I686_EXIT_UNDEF;
-    }
-    /* R7-13: all three slots peeked and CS validated before anything
-     * commits; a fault leaves ESP/CS/EFLAGS untouched. */
-    width = opnd_width(insn);
-    {
-        unsigned bytes = width / 8U;
-        uint32_t mask = (ctx->ss_b != 0u) ? 0xFFFFFFFFu : 0xFFFFu;
-        uint32_t ss = ctx->seg_base[I686_SEG_SS];
-        uint32_t sp = stack_get_sp(ctx);
-        uint32_t sp2 = (sp + bytes) & mask;
-        uint32_t sp3 = (sp2 + bytes) & mask;
-        uint32_t next = (sp3 + bytes) & mask;
-
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + sp, bytes, 0u);
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + sp2, bytes, 0u);
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + sp3, bytes, 0u);
-        new_eip = mem_load(ctx, ss + sp, width);
-        sel = (uint16_t)mem_load(ctx, ss + sp2, width);
-        flg = mem_load(ctx, ss + sp3, width);
-        f = i686_seg_load(ctx, I686_SEG_CS, sel);
-        if (f != SEG_F_OK) {
-            return seg_fault(ctx, f, sel);
-        }
-        stack_set_sp(ctx, next);
-    }
-    ctx->eip = (width == 16U) ? (new_eip & 0xFFFFu) : new_eip;
-    if (ctx->cs_d == 0U) {
-        ctx->eip &= 0xFFFFu;
-    }
-    ctx->eflags = (flg & 0x00FDFFFFu) | 0x2u; /* bit 1 always set */
-    if (ctx->bridge) ctx->eflags &= ~I686_EF_IOPL;
-    ctx->lazy_op = I686_FOP_NONE;
-    return I686_INTERP_CONTINUE;
+    if (ctx->v86) return I686_EXIT_UNDEF;
+    return return_frame(ctx, opnd_width(insn), 0, true);
 }
 
 /* ------------------------------------------------------------------ */

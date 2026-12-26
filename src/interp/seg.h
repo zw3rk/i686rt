@@ -113,6 +113,7 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel);
 bool i686_seg_dbt_eligible(const i686_ctx_t *ctx);
 bool i686_seg_tile(uint32_t flat, uint16_t *sel, uint16_t *offset);
 void i686_seg_check_data(i686_ctx_t *, uint8_t, uint32_t, unsigned, unsigned);
+void i686_seg_check_code(i686_ctx_t *, uint32_t offset, unsigned bytes);
 bool i686_seg_flat_cs(const i686_ctx_t *ctx);
 
 /* R7-43: instruction-specific alignment check (#GP(0) via the seg

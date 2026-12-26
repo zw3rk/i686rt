@@ -16,6 +16,7 @@
 #include "i686rt.h"
 #include "interp/flags.h"
 #include "interp/interp.h"
+#include "interp/seg.h"
 #include "x86/decode.h"
 
 /* Bit-test family handlers live in h_bit.c but register from here. */
@@ -85,9 +86,6 @@ static uint32_t mem_load(const i686_ctx_t *ctx, uint32_t va, unsigned width)
  * pointer is an offset from the SS base.  R7-11: the pointer width
  * follows SS.B (16-bit stacks wrap SP mod 64K, upper ESP preserved)
  * and every access is SS-limit-checked. */
-extern void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
-                                unsigned bytes, unsigned write);
-
 static uint32_t stack_get_sp(i686_ctx_t *ctx)
 {
     uint32_t esp = ctx->gpr[I686_REG_ESP];
@@ -120,22 +118,12 @@ static void stack_push(i686_ctx_t *ctx, uint32_t val, unsigned width)
     stack_set_sp(ctx, sp);
 }
 
-static uint32_t stack_pop(i686_ctx_t *ctx, unsigned width)
+static uint32_t stack_peek(i686_ctx_t *ctx, unsigned width)
 {
     unsigned bytes = width / 8U;
-    uint32_t sp = stack_get_sp(ctx);
-    uint32_t linear;
-    uint32_t v;
-    uint32_t next = sp + bytes;
-
-    if (ctx->ss_b == 0u) {
-        next &= 0xFFFFu;
-    }
-    linear = ctx->seg_base[I686_SEG_SS] + sp;
+    uint32_t linear = ctx->seg_base[I686_SEG_SS] + stack_get_sp(ctx);
     i686_seg_check_data(ctx, I686_SEG_SS, linear, bytes, 0u);
-    v = mem_load(ctx, linear, width);
-    stack_set_sp(ctx, next);
-    return v;
+    return mem_load(ctx, linear, width);
 }
 
 /* ------------------------------------------------------------------ */
@@ -178,45 +166,43 @@ static int h_jcc(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* CALL / RET                                                          */
 /* ------------------------------------------------------------------ */
 
-static int h_call_rel(i686_ctx_t *ctx, const x86_insn_t *insn)
+static int near_call(i686_ctx_t *ctx, const x86_insn_t *insn, uint32_t target)
 {
     unsigned width = opnd_width(insn);
-    uint32_t next = next_eip_of(ctx, insn);
-
-    stack_push(ctx, next, width);
-    set_eip(ctx, next + sext_rel(insn), width);
+    if (width == 16U) target &= 0xffffu;
+    i686_seg_check_code(ctx, target, 1);
+    stack_push(ctx, next_eip_of(ctx, insn), width);
+    ctx->eip = target;
     return I686_INTERP_CONTINUE;
+}
+
+static int h_call_rel(i686_ctx_t *ctx, const x86_insn_t *insn)
+{
+    return near_call(ctx, insn, next_eip_of(ctx, insn) + sext_rel(insn));
 }
 
 static int h_call_ev(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    unsigned width = opnd_width(insn);
-    uint32_t next = next_eip_of(ctx, insn);
-    uint32_t target = x86_rm_read(ctx, insn, width); /* read before push */
+    return near_call(ctx, insn, x86_rm_read(ctx, insn, opnd_width(insn)));
+}
 
-    stack_push(ctx, next, width);
-    set_eip(ctx, target, width);
+static int near_ret(i686_ctx_t *ctx, unsigned width, uint32_t discard)
+{
+    uint32_t target = stack_peek(ctx, width);
+    i686_seg_check_code(ctx, target, 1);
+    stack_set_sp(ctx, stack_get_sp(ctx) + width / 8U + discard);
+    ctx->eip = target;
     return I686_INTERP_CONTINUE;
 }
 
 static int h_ret(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    unsigned width = opnd_width(insn);
-    uint32_t target = stack_pop(ctx, width);
-
-    set_eip(ctx, target, width);
-    return I686_INTERP_CONTINUE;
+    return near_ret(ctx, opnd_width(insn), 0);
 }
 
 static int h_ret_iw(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    unsigned width = opnd_width(insn);
-    uint32_t target = stack_pop(ctx, width);
-
-    /* imm (I16, zero-extended) adjusts ESP only after the pop. */
-    stack_set_sp(ctx, stack_get_sp(ctx) + insn->imm);
-    set_eip(ctx, target, width);
-    return I686_INTERP_CONTINUE;
+    return near_ret(ctx, opnd_width(insn), insn->imm);
 }
 
 /* ------------------------------------------------------------------ */

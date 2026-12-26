@@ -522,64 +522,84 @@ static int h_popa(i686_ctx_t *ctx, const x86_insn_t *insn)
     return interp_done(ctx, insn);
 }
 
-/*
- * ENTER imm16, imm8 (C8).  Decoder assumption (documented for S1
- * alignment): the two immediates are packed right-aligned in insn->imm
- * as imm16 | (imm8 << 16) with imm_size = 3.  The level is masked to
- * 5 bits per the architecture.  Full frame-copy semantics (any level):
- *   push EBP; frame := ESP;
- *   for i = 1..level-1: EBP -= w; push [SS:EBP];   (copy of the caller
- *   display, read from the ORIGINAL EBP minus i*w)
- *   push frame; EBP := frame; ESP -= imm16.
- */
+/* The bridge checks page permissions as part of the SS check. Native
+ * execution normally relies on a host fault, which would be too late
+ * after the first push. Consult the same guest page map up front. */
+static bool enter_access(i686_ctx_t *ctx, uint32_t offset, unsigned len, bool write)
+{
+    extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint32_t *);
+    extern void i686_fault_sig_record(int);
+    uint32_t va = ctx->seg_base[I686_SEG_SS] + offset;
+    i686_seg_check_data(ctx, I686_SEG_SS, va, len, write);
+    if (ctx->bridge) return true;
+    while (len) {
+        uint32_t prot;
+        if (!i686_fault_region_prot(ctx, va, &prot, NULL) || !(prot & (write ? 2u : 1u))) {
+            ctx->fault_addr = va;
+            ctx->exit_arg = 14;
+            ctx->exit_dest = 0;
+            i686_fault_sig_record(11);
+            return false;
+        }
+        unsigned n = 4096u - (va & 4095u);
+        if (len <= n) break;
+        va += n;
+        len -= n;
+    }
+    return true;
+}
+
+/* ENTER imm16, imm8 (C8). SS.B selects the stack and display address
+ * width. Operand size selects the slot width and BP/EBP writeback. */
 static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     unsigned w = opsz(insn);
-    unsigned bytes = w / 8U; /* RC-U3: byte width, not bit width */
+    unsigned bytes = w / 8U;
     uint32_t size = insn->imm & 0xffffU;
     uint32_t level = (insn->imm >> 16) & 0x1fU;
-    uint32_t ebp = ctx->gpr[I686_REG_EBP];
+    uint32_t mask = ctx->ss_b ? UINT32_MAX : 0xffffu;
     uint32_t ss = ctx->seg_base[I686_SEG_SS];
-    uint32_t esp = stack_get_sp(ctx);
-    uint32_t frame;
-    uint32_t mask = (ctx->ss_b != 0u) ? 0xFFFFFFFFu : 0xFFFFu;
+    uint32_t frame = (stack_get_sp(ctx) - bytes) & mask;
+    uint32_t esp = frame;
+    uint32_t ebp = ctx->gpr[I686_REG_EBP];
+    uint32_t slots[32];
 
-    /* R7-12: pushes run at the OPERAND width while SP arithmetic runs
-     * at the STACK (SS.B) width; EBP/BP writes and frame traversal run
-     * at the operand width.  Fault-safe: frame accesses run against the
-     * local esp/ebp; ctx ESP/EBP commit only after the last faultable
-     * access (catch restores). */
-    esp = (esp - bytes) & mask;
-    i686_seg_check_data(ctx, I686_SEG_SS, ss + esp, bytes, 1u);
-    mem_write(ctx, ss + esp, bytes, x86_reg_read(ctx, I686_REG_EBP, w));
-    frame = esp;
-    for (uint32_t i = 1U; i < level; i++) {
-        uint32_t disp;
-        uint32_t fea;
-        /* R7-12: the display walk uses the STACK size for the frame
-         * register (BP with 16-bit wrap on a 16-bit stack, full EBP
-         * otherwise) and the OPERAND size for the step.  SDM ENTER:
-         * op32/stack16 does BP -= 4, op16/stack32 does EBP -= 2. */
-        if (ctx->ss_b == 0u) {
-            ebp = (ebp & 0xFFFF0000u) | ((ebp - bytes) & 0xFFFFu);
+    if (!enter_access(ctx, frame, bytes, true)) return I686_EXIT_FAULT;
+    slots[0] = x86_reg_read(ctx, I686_REG_EBP, w);
+    for (unsigned i = 1; i <= level; i++) {
+        if (i == level) {
+            slots[i] = frame;
         } else {
-            ebp -= bytes;
+            ebp = (ebp - bytes) & mask;
+            if (!enter_access(ctx, ebp, bytes, false)) return I686_EXIT_FAULT;
+            slots[i] = mem_read(ctx, ss + ebp, bytes);
+            /* An overlapping display sees prior pushes, even for an
+             * unaligned source. Forward those bytes without storing. */
+            for (unsigned j = 0; j < bytes; j++) {
+                uint32_t distance = (frame + bytes - 1u - (ebp + j)) & mask;
+                if (distance < i * bytes) {
+                    unsigned shift = (bytes - 1u - distance % bytes) * 8u;
+                    uint32_t v = (slots[distance / bytes] >> shift) & 0xffu;
+                    slots[i] = (slots[i] & ~(0xffu << (8u * j))) | (v << (8u * j));
+                }
+            }
         }
-        fea = (ctx->ss_b == 0u) ? (ebp & 0xFFFFu) : ebp;
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + fea, bytes, 0u);
-        disp = mem_read(ctx, ss + fea, bytes);
         esp = (esp - bytes) & mask;
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + esp, bytes, 1u);
-        mem_write(ctx, ss + esp, bytes, disp);
+        if (!enter_access(ctx, esp, bytes, true)) return I686_EXIT_FAULT;
     }
-    if (level > 0U) {
-        esp = (esp - bytes) & mask;
-        i686_seg_check_data(ctx, I686_SEG_SS, ss + esp, bytes, 1u);
-        mem_write(ctx, ss + esp, bytes, frame);
+
+    /* Check the local allocation too, splitting at SP wrap. */
+    uint32_t bottom = (esp - size) & mask;
+    if (size > esp) {
+        if (!enter_access(ctx, bottom, size - esp, true)) return I686_EXIT_FAULT;
+        size = esp;
     }
-    /* R7-12: 66 ENTER writes BP (upper EBP preserved), not full EBP. */
+    if (size && !enter_access(ctx, esp - size, size, true)) return I686_EXIT_FAULT;
+
+    for (unsigned i = 0; i <= level; i++)
+        mem_write(ctx, ss + ((frame - i * bytes) & mask), bytes, slots[i]);
     x86_reg_write(ctx, I686_REG_EBP, w, frame);
-    stack_set_sp(ctx, (esp - size) & mask);
+    stack_set_sp(ctx, bottom);
     return interp_done(ctx, insn);
 }
 
