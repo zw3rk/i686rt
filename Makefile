@@ -92,8 +92,14 @@ test: check ## Run the host test suite (line limits + Wave U3 host checks)
 
 check: check-line-limits test-u3 test-dbt-active ## Run line limits + host unit tests (RC-U3)
 
-test-p0-lima: ## Phase 0 Lima placeholder; the real RC0 check is nix build .#i686rt
-	@echo "phase 0: no test yet (RC0 = nix build)"
+test-p0-lima: build ## Verify Linux arm64 static PIE and startup on Lima (requires readelf)
+	@test "$$(uname -sm)" = "Linux aarch64"
+	@readelf -h $(I686RT_BIN) | grep -Eq 'Type:.*DYN'
+	@readelf -h $(I686RT_BIN) | grep -Eq 'Machine:.*AArch64'
+	@readelf -l $(I686RT_BIN) >$(BUILD_DIR)/program-headers.txt
+	@! grep -q INTERP $(BUILD_DIR)/program-headers.txt
+	@I686RT_HOST=none timeout --kill-after=5s 10s $(I686RT_BIN) --version
+	@echo "P0-I686 OK"
 
 clean: ## Remove build artifacts
 	rm -rf $(BUILD_DIR)
@@ -102,10 +108,13 @@ clean: ## Remove build artifacts
 ##  Phase 1 — i386 fixtures and checks (docker linux/386 oracle, E06)  ##
 ## ------------------------------------------------------------------ ##
 
-fixtures: tools/build_fixture.sh tests/hello.c tests/test_p1_isa.c ## Build i386 static ELF fixtures into _build (docker, linux/386)
-	@mkdir -p $(BUILD_DIR)
-	tools/build_fixture.sh tests/hello.c $(BUILD_DIR)/hello
-	tools/build_fixture.sh tests/test_p1_isa.c $(BUILD_DIR)/test_p1_isa
+fixtures: $(BUILD_DIR)/hello $(BUILD_DIR)/test_p1_isa ## Build static i386 fixtures (Docker linux/386)
+
+$(BUILD_DIR)/hello: tests/hello.c tools/build_fixture.sh
+	tools/build_fixture.sh $< $@
+
+$(BUILD_DIR)/test_p1_isa: tests/test_p1_isa.c $(wildcard tests/test_p1_isa_cases.c) tools/build_fixture.sh
+	tools/build_fixture.sh $< $@
 
 test-p1-fixture: fixtures ## Run test_p1_isa under the native i386 docker oracle (must print PASS)
 	docker run --rm --platform linux/386 -v "$(CURDIR)/$(BUILD_DIR)":/w alpine:3.20 /w/test_p1_isa
@@ -147,7 +156,7 @@ test-p3-lima: fixtures busybox ## RC3 differential: test_p1_isa + busybox echo s
 	  cat $(BUILD_DIR)/difftest-p1.log; echo "FAIL: test_p1_isa difftest not EQUAL"; exit 1; }; \
 	out=$$(PATH="$(CURDIR)/$(BUILD_DIR)/bb:$$PATH" \
 	  tools/difftest.sh $(BUILD_DIR)/busybox-i686 sh -c 'echo ok'); \
-	case "$$out" in *DIFFTEST: EQUAL*) ;; *) \
+	case "$$out" in *"DIFFTEST: EQUAL"*) ;; *) \
 	  printf '%s\n' "$$out"; echo "FAIL: busybox difftest not EQUAL"; exit 1;; esac; \
 	case "$$out" in *ok*) ;; *) \
 	  printf '%s\n' "$$out"; echo "FAIL: busybox output missing ok"; exit 1;; esac; \
@@ -339,15 +348,37 @@ h3-coremark: ## Assemble tests/hardening/h3-coremark.md from the committed CoreM
 
 .PHONY: h3-coremark
 
+## ------------------------------------------------------------------ ##
+##  Integrated host regressions                                        ##
+## ------------------------------------------------------------------ ##
+
+.PHONY: check-full test-exec-vm test-threads test-epoll test-recipes
+# Run natively with the host compiler on Darwin arm64, Linux arm64 or
+# Linux x86_64 (interpreter only). Prebuild hello or provide Docker linux/386.
+check-full: check test-g02 test-x87 test-x87-cli test-exec-vm test-threads test-epoll test-recipes ## Full host matrix (i386 hello fixture or Docker required)
+
+test-recipes: ## Parse Phase 3 and check CLI dependencies with a fresh build path
+	@mkdir -p $(BUILD_DIR)
+	@$(MAKE) --no-print-directory -n test-p3-lima >$(BUILD_DIR)/p3-recipe.sh
+	@/bin/sh -n $(BUILD_DIR)/p3-recipe.sh
+	@$(MAKE) --no-print-directory -n BUILD_DIR=$(BUILD_DIR)/fixture-check test-x87-cli >$(BUILD_DIR)/cli-recipe.sh
+	@grep -q 'tools/build_fixture.sh tests/hello.c .*fixture-check/hello' $(BUILD_DIR)/cli-recipe.sh
+	@echo "RECIPES OK"
+
+test-epoll: ## Verify native epoll stride and full i386 event cookies
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) -DI686_TEST_EPOLL_ONLY tests/unit/test_l2e.c src/os/sys_misc_conv.c -o $(BUILD_DIR)/test_l2e_epoll
+	timeout --kill-after=5s 10s ./$(BUILD_DIR)/test_l2e_epoll
+
 $(BUILD_DIR)/test_exec_vm: tests/unit/test_exec_vm.c $(G02_RUNTIME) $(HDRS)
 	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(G02_RUNTIME) -pthread -lm -o $@
 
-test-exec-vm: $(BUILD_DIR)/test_exec_vm
+test-exec-vm: $(BUILD_DIR)/test_exec_vm ## Exercise exec replacement, VM and syscall errors
 	timeout --kill-after=5s 30s ./$<
 
 THREAD_RUNTIME := $(filter-out %/os/clone.o,$(G02_RUNTIME))
 $(BUILD_DIR)/test_threads: tests/unit/test_threads.c src/os/clone.c $(THREAD_RUNTIME) $(HDRS)
 	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(THREAD_RUNTIME) -pthread -lm -o $@
 
-test-threads: $(BUILD_DIR)/test_threads
+test-threads: $(BUILD_DIR)/test_threads ## Exercise clone, exit, wait4 and robust futex ownership
 	timeout --kill-after=5s 30s ./$<

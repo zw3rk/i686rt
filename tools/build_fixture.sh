@@ -53,9 +53,15 @@ fi
 
 cname="i686rt-fixture-$$-$(date +%s)"
 cleanup_container() {
-    docker rm -f "$cname" >/dev/null 2>&1 || true
+    timeout --kill-after=5s 15s docker rm -f "$cname" >/dev/null 2>&1 || :
+    if timeout --kill-after=5s 10s docker inspect "$cname" >/dev/null 2>&1; then
+        echo "fixture container still running: $cname" >&2
+        exit 1
+    fi
 }
-trap cleanup_container EXIT INT TERM HUP
+trap cleanup_container EXIT
+trap 'exit 130' INT TERM HUP
+echo "Building fixture in $cname"
 
 timeout --kill-after=30s 120s docker run --rm \
     --name "$cname" \
@@ -63,7 +69,7 @@ timeout --kill-after=30s 120s docker run --rm \
     --platform linux/386 \
     -v "$root":/w \
     alpine:3.20 \
-    sh -c "apk add --no-cache gcc musl-dev >/dev/null &&
+    timeout -k 5 100 sh -c "apk add --no-cache gcc musl-dev >/dev/null &&
            cd /w &&
            cc -std=c11 -Wall -Wextra -ffreestanding -static -nostdlib -O2 \
               -march=i686 -mno-mmx -mno-sse -mno-sse2 \

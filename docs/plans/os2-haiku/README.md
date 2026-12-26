@@ -54,6 +54,15 @@ words or dwords for host-marked gates. Other vectors cover `FS` and `GS`,
 SMC invalidation and AOT block isolation. The x86_64 host target is
 interpreter-only.
 
+Run `make -j4 check-full` on Darwin arm64 or Linux arm64 with a native C
+compiler, Make and GNU timeout. Linux x86_64 runs the interpreter-only
+variant. The target includes `check`, G02, both x87 modes, CLI precedence,
+exec and VM regressions, thread lifecycle, native epoll packing and Make
+recipe checks. The CLI test uses `_build/hello`. If missing or stale, Make
+builds it with Docker (linux/386 Alpine and package access required).
+On Linux arm64, `make test-p0-lima CC=gcc` also checks the static PIE
+with `readelf` and runs its version command.
+
 Use `sh tests/parity_suite.sh` on Darwin with the existing Linux fixtures.
 It runs `make check build-darwin` in one invocation so the U3 checks run once.
 
