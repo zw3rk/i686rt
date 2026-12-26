@@ -85,11 +85,20 @@ static int64_t host_sysinfo(uint8_t *out112)
 static int64_t host_prlimit64(int64_t pid, int resource, const uint8_t *new16,
                               uint8_t *old16)
 {
-    (void)pid;
-    (void)resource;
-    (void)new16;
-    (void)old16;
-    return i686_host_error(ENOSYS);
+    if (pid && pid != getpid()) return i686_host_error(ENOSYS);
+    struct rlimit r;
+    if (old16) {
+        if (getrlimit(resource, &r)) return i686_host_error(errno);
+        wr_le64(old16, r.rlim_cur == RLIM_INFINITY ? UINT64_MAX : r.rlim_cur);
+        wr_le64(old16 + 8, r.rlim_max == RLIM_INFINITY ? UINT64_MAX : r.rlim_max);
+    }
+    if (new16) {
+        uint64_t cur = rd_le64(new16), max = rd_le64(new16 + 8);
+        r.rlim_cur = cur == UINT64_MAX ? RLIM_INFINITY : cur;
+        r.rlim_max = max == UINT64_MAX ? RLIM_INFINITY : max;
+        if (setrlimit(resource, &r)) return i686_host_error(errno);
+    }
+    return 0;
 }
 
 #endif /* __linux__ */
@@ -550,23 +559,25 @@ static int64_t do_fcntl(i686_ctx_t *ctx, int fcntl64_entry)
     }
 
     if (flock_bytes != 0) {
-        uint8_t host_fl[I686_HOST_FLOCK_SZ];
+        _Alignas(struct flock) uint8_t host_fl[I686_HOST_FLOCK_SZ];
         uint8_t guest_fl[24];
         int e = i686_copy_from_guest(ctx, guest_fl, arg, (size_t)flock_bytes);
         if (e != 0) return e;
+        if (rd_le16(guest_fl) > 2) return -EINVAL;
         if (flock_bytes == 16) {
             i686_flock32_to_host(host_fl, guest_fl);
         } else {
             i686_flock64_to_host(host_fl, (const i686_flock64_t *)(const void *)guest_fl);
         }
         r = fixup((int64_t)fcntl((int)fd, hcmd, host_fl));
-        if (r >= 0) {
+        if (r >= 0 && (cmd == I686_FC_GETLK || cmd == I686_FC_GETLK64 ||
+                       cmd == I686_FC_OFD_GETLK)) {
             if (flock_bytes == 16) {
                 i686_flock32_from_host(guest_fl, host_fl);
             } else {
                 i686_flock64_from_host((i686_flock64_t *)(void *)guest_fl, host_fl);
             }
-            (void)i686_copy_to_guest(ctx, arg, guest_fl, (size_t)flock_bytes);
+            return i686_copy_to_guest(ctx, arg, guest_fl, (size_t)flock_bytes);
         }
         return r;
     }
@@ -618,42 +629,57 @@ static int64_t r_fcntl64(i686_ctx_t *ctx)
 /* rlimits                                                              */
 /* ------------------------------------------------------------------ */
 
-static int64_t do_getrlimit(i686_ctx_t *ctx)
+static int host_resource(uint32_t resource)
 {
-    uint32_t resource = ctx->gpr[I686_REG_EBX];
+#ifdef __APPLE__
+    static const int ids[] = { RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK,
+        RLIMIT_CORE, RLIMIT_RSS, RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS };
+    return resource < sizeof ids / sizeof *ids ? ids[resource] : -1;
+#else
+    return resource < I686_RLIM_NLIMITS ? (int)resource : -1;
+#endif
+}
+
+static int64_t do_getrlimit(i686_ctx_t *ctx, bool legacy)
+{
+    int resource = host_resource(ctx->gpr[I686_REG_EBX]);
     uint32_t rlim_va = ctx->gpr[I686_REG_ECX];
     struct rlimit hr;
     i686_rlimit_t gr;
 
-    if (resource >= I686_RLIM_NLIMITS) {
+    if (resource < 0) {
         return -EINVAL;
     }
     if (getrlimit((int)resource, &hr) != 0) {
         return i686_host_error(errno);
     }
     i686_rlimit_h2g(&gr, (uint64_t)hr.rlim_cur, (uint64_t)hr.rlim_max);
+    if (legacy) {
+        if (gr.rlim_cur > INT32_MAX) gr.rlim_cur = INT32_MAX;
+        if (gr.rlim_max > INT32_MAX) gr.rlim_max = INT32_MAX;
+    }
     return i686_copy_to_guest(ctx, rlim_va, &gr, sizeof(gr));
 }
 
 static int64_t r_getrlimit(i686_ctx_t *ctx)
 {
-    return do_getrlimit(ctx);
+    return do_getrlimit(ctx, true);
 }
 
 static int64_t r_ugetrlimit(i686_ctx_t *ctx)
 {
-    return do_getrlimit(ctx);
+    return do_getrlimit(ctx, false);
 }
 
 static int64_t r_setrlimit(i686_ctx_t *ctx)
 {
-    uint32_t resource = ctx->gpr[I686_REG_EBX];
+    int resource = host_resource(ctx->gpr[I686_REG_EBX]);
     uint32_t rlim_va = ctx->gpr[I686_REG_ECX];
     i686_rlimit_t gr;
     struct rlimit hr;
     uint64_t cur, max;
 
-    if (resource >= I686_RLIM_NLIMITS) {
+    if (resource < 0) {
         return -EINVAL;
     }
     {
@@ -671,12 +697,12 @@ static int64_t r_setrlimit(i686_ctx_t *ctx)
 
 static int64_t r_prlimit64(i686_ctx_t *ctx)
 {
-    uint32_t resource = ctx->gpr[I686_REG_ECX];
+    int resource = host_resource(ctx->gpr[I686_REG_ECX]);
     uint32_t new_va = ctx->gpr[I686_REG_EDX];
     uint32_t old_va = ctx->gpr[I686_REG_ESI];
     uint8_t new16[16], old16[16];
 
-    if (resource >= I686_RLIM_NLIMITS) {
+    if (resource < 0) {
         return -EINVAL;
     }
     if (new_va != 0u) {

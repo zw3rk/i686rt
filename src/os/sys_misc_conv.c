@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "sys_misc_internal.h"
 
 /* fd_set re-pack: guest 32-bit words -> host 64-bit words, bits >= n
@@ -62,47 +65,45 @@ void i686_epoll_unpack_guest(uint8_t *dst, const uint8_t *src, int n)
     }
 }
 
-/* struct flock conversions.  Guest 16-byte compat flock (i32 off_t,
- * sign-extended like get_compat_flock) and the frozen 24-byte
- * i686_flock64_t -> 32-byte LP64 host flock. */
-void i686_flock32_to_host(uint8_t *host32, const uint8_t *guest16)
+/* Keep native padding and lock type values out of both i386 layouts. */
+static void unpack_lock(uint8_t *host, const uint8_t *g, bool wide)
 {
-    memset(host32, 0, I686_HOST_FLOCK_SZ);
-    wr_le16(host32, rd_le16(guest16));
-    wr_le16(host32 + 2, rd_le16(guest16 + 2));
-    wr_le64(host32 + 8, (uint64_t)(int64_t)(int32_t)rd_le32(guest16 + 4));
-    wr_le64(host32 + 16, (uint64_t)(int64_t)(int32_t)rd_le32(guest16 + 8));
-    wr_le32(host32 + 24, rd_le32(guest16 + 12));
+    static const short types[] = {F_RDLCK, F_WRLCK, F_UNLCK};
+    uint16_t type = rd_le16(g);
+    struct flock fl = {0};
+    fl.l_type = type < 3 ? types[type] : -1;
+    fl.l_whence = (short)rd_le16(g + 2);
+    fl.l_start = wide ? (int64_t)rd_le64(g + 4) : (int32_t)rd_le32(g + 4);
+    fl.l_len = wide ? (int64_t)rd_le64(g + 12) : (int32_t)rd_le32(g + 8);
+    fl.l_pid = (int32_t)rd_le32(g + (wide ? 20 : 12));
+    memcpy(host, &fl, sizeof fl);
 }
 
-void i686_flock32_from_host(uint8_t *guest16, const uint8_t *host32)
+static void pack_lock(uint8_t *g, const uint8_t *host, bool wide)
 {
-    wr_le16(guest16, rd_le16(host32));
-    wr_le16(guest16 + 2, rd_le16(host32 + 2));
-    wr_le32(guest16 + 4, (uint32_t)rd_le64(host32 + 8));
-    wr_le32(guest16 + 8, (uint32_t)rd_le64(host32 + 16));
-    wr_le32(guest16 + 12, rd_le32(host32 + 24));
+    struct flock fl;
+    memcpy(&fl, host, sizeof fl);
+    wr_le16(g, fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2);
+    wr_le16(g + 2, (uint16_t)fl.l_whence);
+    if (wide) {
+        wr_le64(g + 4, (uint64_t)fl.l_start);
+        wr_le64(g + 12, (uint64_t)fl.l_len);
+    } else {
+        wr_le32(g + 4, (uint32_t)fl.l_start);
+        wr_le32(g + 8, (uint32_t)fl.l_len);
+    }
+    wr_le32(g + (wide ? 20 : 12), (uint32_t)fl.l_pid);
 }
 
-void i686_flock64_to_host(uint8_t *host32, const i686_flock64_t *g)
+void i686_flock32_to_host(uint8_t *h, const uint8_t *g) { unpack_lock(h, g, false); }
+void i686_flock32_from_host(uint8_t *g, const uint8_t *h) { pack_lock(g, h, false); }
+void i686_flock64_to_host(uint8_t *h, const i686_flock64_t *g)
 {
-    const uint8_t *gb = (const uint8_t *)g;
-    memset(host32, 0, I686_HOST_FLOCK_SZ);
-    wr_le16(host32, rd_le16(gb));
-    wr_le16(host32 + 2, rd_le16(gb + 2));
-    wr_le64(host32 + 8, rd_le64(gb + 4));
-    wr_le64(host32 + 16, rd_le64(gb + 12));
-    wr_le32(host32 + 24, rd_le32(gb + 20));
+    unpack_lock(h, (const uint8_t *)g, true);
 }
-
-void i686_flock64_from_host(i686_flock64_t *g, const uint8_t *host32)
+void i686_flock64_from_host(i686_flock64_t *g, const uint8_t *h)
 {
-    uint8_t *gb = (uint8_t *)g;
-    wr_le16(gb, rd_le16(host32));
-    wr_le16(gb + 2, rd_le16(host32 + 2));
-    wr_le64(gb + 4, rd_le64(host32 + 8));
-    wr_le64(gb + 12, rd_le64(host32 + 16));
-    wr_le32(gb + 20, rd_le32(host32 + 24));
+    pack_lock((uint8_t *)g, h, true);
 }
 
 /* rlimit u32 pair <-> u64 pair with the kernel compat infinity mapping:
@@ -124,123 +125,96 @@ void i686_rlimit_h2g(i686_rlimit_t *g, uint64_t cur, uint64_t max)
                                               : (uint32_t)max;
 }
 
-/* Guest->host and host->guest O_ translation over the single shared
- * map (I686_GO_* guest aliases, I686_HO_* host aliases in
- * sys_misc_internal.h onto src/os/sys_pass_internal.h).  O_DIRECT,
- * O_DIRECTORY and O_NOFOLLOW are swapped; O_LARGEFILE is guest-only
- * (the 64-bit host has no such bit) and maps to nothing.  Full opens
- * go through i686_open_flags_to_host (src/os/sys_pass_fs.c), which
- * owns the table; these converters serve the fcntl GETFL/SETFL paths. */
-/* The three encodings that differ are extracted from the input side
- * before any output bit is set: guest DIRECTORY shares its number with
- * host DIRECT (and vice versa), so an in-place swap would alias. */
-static uint32_t oflags_swap_g2h(uint32_t g)
-{
-    uint32_t h =
-        g & ~((uint32_t)I686_GO_DIRECT | (uint32_t)I686_GO_DIRECTORY |
-              (uint32_t)I686_GO_NOFOLLOW);
-    if ((g & (uint32_t)I686_GO_DIRECT) != 0U) {
-        h |= (uint32_t)I686_HO_DIRECT;
-    }
-    if ((g & (uint32_t)I686_GO_DIRECTORY) != 0U) {
-        h |= (uint32_t)I686_HO_DIRECTORY;
-    }
-    if ((g & (uint32_t)I686_GO_NOFOLLOW) != 0U) {
-        h |= (uint32_t)I686_HO_NOFOLLOW;
-    }
-    return h;
-}
+/* Both open and F_GETFL/F_SETFL use the compiler target's constants.
+ * Separate composite flags from their shared bits (SYNC includes DSYNC,
+ * TMPFILE includes DIRECTORY). LP64 hosts need no LARGEFILE flag. */
+static const struct { uint32_t guest, host; } oflags[] = {
+    {I686_O_CREAT, O_CREAT}, {I686_O_EXCL, O_EXCL},
+    {I686_O_NOCTTY, O_NOCTTY}, {I686_O_TRUNC, O_TRUNC},
+    {I686_O_APPEND, O_APPEND}, {I686_O_NONBLOCK, O_NONBLOCK},
+    {I686_O_DSYNC, O_DSYNC}, {I686_O_FASYNC, O_ASYNC},
+    {I686_O_DIRECTORY, O_DIRECTORY}, {I686_O_NOFOLLOW, O_NOFOLLOW},
+    {I686_O_CLOEXEC, O_CLOEXEC}, {I686_O__SYNC, O_SYNC & ~O_DSYNC},
+#ifdef __linux__
+    {I686_O_DIRECT, O_DIRECT}, {I686_O_NOATIME, O_NOATIME},
+    {I686_O_PATH, O_PATH}, {I686_O__TMPFILE, O_TMPFILE & ~O_DIRECTORY},
+#endif
+};
 
 uint32_t i686_oflags_g2h(uint32_t g)
 {
-    uint32_t known =
-        g & (uint32_t)I686_O_KNOWN & ~(uint32_t)I686_GO_LARGEFILE;
-    return oflags_swap_g2h(known);
+    uint32_t h = g & I686_O_ACCMODE;
+    for (size_t i = 0; i < sizeof oflags / sizeof *oflags; ++i)
+        if (g & oflags[i].guest) h |= oflags[i].host;
+    return h;
 }
 
-static uint32_t oflags_swap_h2g(uint32_t h)
+long i686_open_flags_to_host(uint32_t g)
 {
-    uint32_t g =
-        h & ~((uint32_t)I686_HO_DIRECT | (uint32_t)I686_HO_DIRECTORY |
-              (uint32_t)I686_HO_NOFOLLOW);
-    if ((h & (uint32_t)I686_HO_DIRECT) != 0U) {
-        g |= (uint32_t)I686_GO_DIRECT;
-    }
-    if ((h & (uint32_t)I686_HO_DIRECTORY) != 0U) {
-        g |= (uint32_t)I686_GO_DIRECTORY;
-    }
-    if ((h & (uint32_t)I686_HO_NOFOLLOW) != 0U) {
-        g |= (uint32_t)I686_GO_NOFOLLOW;
-    }
-    return g;
+    if (g & ~(uint32_t)I686_O_KNOWN) return -EINVAL;
+#ifdef __APPLE__
+    if (g & (I686_O_DIRECT | I686_O_PATH | I686_O__TMPFILE)) return -95;
+#endif
+    return i686_oflags_g2h(g);
 }
-
-/* L2f owns the full table (src/os/sys_pass_fs.c). */
-long i686_open_flags_to_host(uint32_t guest_flags);
 
 uint32_t i686_oflags_h2g(uint32_t h)
 {
-    return oflags_swap_h2g(h) & (uint32_t)I686_O_KNOWN;
+    uint32_t g = h & O_ACCMODE;
+    for (size_t i = 0; i < sizeof oflags / sizeof *oflags; ++i)
+        if (h & oflags[i].host) g |= oflags[i].guest;
+    return g;
 }
 
-/* F_SETFL argument subset (kernel SETFL_MASK + FASYNC), guest bits
- * translated to host (O_DIRECT moves; O_LARGEFILE is a 64-bit no-op). */
 uint32_t i686_setfl_to_host(uint32_t g)
 {
-    uint32_t allowed = g & (uint32_t)I686_SETFL_ALLOWED;
-    allowed &= ~(uint32_t)I686_GO_LARGEFILE;
-    return oflags_swap_g2h(allowed);
+    return i686_oflags_g2h(g & I686_SETFL_ALLOWED);
 }
 
-/* Guest fcntl cmd -> host cmd.  fcntl64_entry selects the fcntl64(221)
- * entry point (accepts the F_*64 and F_OFD_* cmds with 24-byte
- * flock64); the plain fcntl(55) entry rejects them with -EINVAL exactly
- * like the kernel's compat do_fcntl/do_compat_fcntl64 split.
- * *flock_bytes receives 0, 16 or 24 (guest struct flock width).
- * Returns the host cmd or -1 when the kernel would return -EINVAL. */
-int i686_fcntl_cmd_to_host(uint32_t cmd, int fcntl64_entry, int *flock_bytes)
+int i686_fcntl_cmd_to_host(uint32_t cmd, int wide, int *bytes)
 {
-    *flock_bytes = 0;
+    static const int locks[] = {F_GETLK, F_SETLK, F_SETLKW};
+    *bytes = 0;
     switch (cmd) {
-    case I686_FC_DUPFD:
-    case I686_FC_GETFD:
-    case I686_FC_SETFD:
-    case I686_FC_GETFL:
-    case I686_FC_SETFL:
-    case I686_FC_SETOWN:
-    case I686_FC_GETOWN:
+    case I686_FC_DUPFD: return F_DUPFD;
+    case I686_FC_DUPFD_CLOEXEC: return F_DUPFD_CLOEXEC;
+    case I686_FC_GETFD: return F_GETFD;
+    case I686_FC_SETFD: return F_SETFD;
+    case I686_FC_GETFL: return F_GETFL;
+    case I686_FC_SETFL: return F_SETFL;
+    case I686_FC_GETOWN: return F_GETOWN;
+    case I686_FC_SETOWN: return F_SETOWN;
+    case I686_FC_GETLK:
+    case I686_FC_SETLK:
+    case I686_FC_SETLKW:
+        *bytes = 16;
+        return locks[cmd - I686_FC_GETLK];
+    case I686_FC_GETLK64:
+    case I686_FC_SETLK64:
+    case I686_FC_SETLKW64:
+        if (!wide) return -1;
+        *bytes = 24;
+        return locks[cmd - I686_FC_GETLK64];
+#ifdef F_OFD_GETLK
+    case I686_FC_OFD_GETLK:
+    case I686_FC_OFD_SETLK:
+    case I686_FC_OFD_SETLKW:
+        if (!wide) return -1;
+        *bytes = 24;
+        return cmd == I686_FC_OFD_GETLK ? F_OFD_GETLK :
+               cmd == I686_FC_OFD_SETLK ? F_OFD_SETLK : F_OFD_SETLKW;
+#endif
+#ifdef __linux__
     case I686_FC_SETSIG:
     case I686_FC_GETSIG:
     case I686_FC_SETOWN_EX:
     case I686_FC_GETOWN_EX:
     case I686_FC_GETOWNER_UIDS:
-    case I686_FC_DUPFD_CLOEXEC:
     case I686_FC_SETPIPE_SZ:
     case I686_FC_GETPIPE_SZ:
         return (int)cmd;
-    case I686_FC_GETLK:
-    case I686_FC_SETLK:
-    case I686_FC_SETLKW:
-        *flock_bytes = 16;
-        return (int)cmd;
-    case I686_FC_GETLK64:
-    case I686_FC_SETLK64:
-    case I686_FC_SETLKW64:
-        if (!fcntl64_entry) {
-            return -1;
-        }
-        *flock_bytes = 24; /* convert_fcntl_cmd(): F_GETLK64 -> F_GETLK */
-        return (int)(cmd - (I686_FC_GETLK64 - I686_FC_GETLK));
-    case I686_FC_OFD_GETLK:
-    case I686_FC_OFD_SETLK:
-    case I686_FC_OFD_SETLKW:
-        if (!fcntl64_entry) {
-            return -1;
-        }
-        *flock_bytes = 24;
-        return (int)cmd;
-    default:
-        return -1;
+#endif
+    default: return -1;
     }
 }
 

@@ -131,14 +131,14 @@ static long sys_pipe2(i686_ctx_t *ctx, uint32_t fds_va, uint32_t flags)
 {
     int fds[2];
 
-    if ((flags & ~(uint32_t)(HOST_O_NONBLOCK | HOST_O_CLOEXEC)) != 0U) {
+    if ((flags & ~(uint32_t)(I686_O_NONBLOCK | I686_O_CLOEXEC)) != 0U) {
         return -EINVAL;
     }
 #ifdef __APPLE__
     if (pipe(fds) < 0) {
         return i686_host_error(errno);
     }
-    if ((flags & HOST_O_NONBLOCK) != 0U) {
+    if ((flags & I686_O_NONBLOCK) != 0U) {
         if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 ||
             fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) {
             int e = errno;
@@ -147,7 +147,7 @@ static long sys_pipe2(i686_ctx_t *ctx, uint32_t fds_va, uint32_t flags)
             return i686_host_error(e);
         }
     }
-    if ((flags & HOST_O_CLOEXEC) != 0U) {
+    if ((flags & I686_O_CLOEXEC) != 0U) {
         (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
         (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     }

@@ -3,6 +3,7 @@
 #include "interp/seg.h"
 #include "os/threads.h"
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include "interp/interp.h"
 #include "os/marshal.h"
@@ -475,6 +476,44 @@ static void clone_topology(void)
     CHECK(waitpid(isolated, &status, 0) == isolated && !status);
 }
 
+static void file_abi(int fd)
+{
+    int pair[2];
+    REQUIRE(!pipe(pair));
+    CHECK(!call(55, pair[0], 4, 04000));
+    CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
+    REQUIRE(!fcntl(pair[1], F_SETFL, O_NONBLOCK));
+    CHECK((call(55, pair[1], 3, 0) & 04003) == 04001);
+    close(pair[0]);
+    close(pair[1]);
+
+    uint32_t *data = i686_guest_ptr(&cpu, DATA);
+    for (unsigned wide = 0; wide <= 1; ++wide) {
+        memset(data, 0, 24);
+        data[0] = 1; /* Linux F_WRLCK */
+        data[1] = 12;
+        data[wide ? 3 : 2] = 4;
+        CHECK(!call(wide ? 221 : 55, fd, wide ? 13 : 6, DATA));
+        CHECK(!call(wide ? 221 : 55, fd, wide ? 12 : 5, DATA));
+        CHECK(data[0] == 2 && data[1] == 12 && data[wide ? 3 : 2] == 4);
+        data[0] = 2;
+        CHECK(!call(wide ? 221 : 55, fd, wide ? 13 : 6, DATA));
+    }
+
+    const int limits[] = {RLIMIT_FSIZE, RLIMIT_NOFILE, RLIMIT_MEMLOCK};
+    const unsigned guest[] = {1, 7, 8};
+    for (unsigned i = 0; i < 3; ++i) {
+        struct rlimit r;
+        REQUIRE(!getrlimit(limits[i], &r));
+        for (unsigned old = 0; old <= 1; ++old) {
+            uint32_t cap = old ? INT32_MAX : UINT32_MAX;
+            CHECK(!call(old ? 76 : 191, guest[i], DATA, 0));
+            CHECK(data[0] == (r.rlim_cur > cap ? cap : r.rlim_cur));
+            CHECK(data[1] == (r.rlim_max > cap ? cap : r.rlim_max));
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     char path[] = "_build/exec-XXXXXX";
@@ -488,6 +527,7 @@ int main(int argc, char **argv)
     i686_threads_main_init(&cpu);
     REQUIRE(rt32_vm_mmap2(&cpu, DATA, PAGE, 3, 0x32, -1, 0) == DATA);
     image(fd, TEXT, 0);
+    file_abi(fd);
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "clone")) clone_topology();
     if (argc == 1 || !strcmp(argv[1], "all") || !strcmp(argv[1], "syscalls")) {
         fault_info(fd);

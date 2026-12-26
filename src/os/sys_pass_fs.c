@@ -8,45 +8,6 @@
 #include "os/host_errno.h"
 #include "sys_pass_internal.h"
 
-long i686_open_flags_to_host(uint32_t guest_flags)
-{
-    static const struct { uint32_t guest, host; } map[] = {
-        { I686_O_CREAT,     HOST_O_CREAT },
-        { I686_O_EXCL,      HOST_O_EXCL },
-        { I686_O_NOCTTY,    HOST_O_NOCTTY },
-        { I686_O_TRUNC,     HOST_O_TRUNC },
-        { I686_O_APPEND,    HOST_O_APPEND },
-        { I686_O_NONBLOCK,  HOST_O_NONBLOCK },
-        { I686_O_DSYNC,     HOST_O_DSYNC },
-        { I686_O_FASYNC,    HOST_O_FASYNC },
-        { I686_O_DIRECT,    HOST_O_DIRECT },
-        { I686_O_DIRECTORY, HOST_O_DIRECTORY },
-        { I686_O_NOFOLLOW,  HOST_O_NOFOLLOW },
-        { I686_O_NOATIME,   HOST_O_NOATIME },
-        { I686_O_CLOEXEC,   HOST_O_CLOEXEC },
-        { I686_O__SYNC,     HOST_O__SYNC },
-        { I686_O_PATH,      HOST_O_PATH },
-        { I686_O__TMPFILE,  HOST_O__TMPFILE },
-    };
-
-    uint32_t host = guest_flags & I686_O_ACCMODE;
-
-    guest_flags &= ~I686_O_ACCMODE;
-    if ((guest_flags & I686_O_LARGEFILE) != 0U) {
-        guest_flags &= ~I686_O_LARGEFILE;
-    }
-    for (size_t i = 0U; i < sizeof map / sizeof map[0]; i++) {
-        if ((guest_flags & map[i].guest) != 0U) {
-            host |= map[i].host;
-            guest_flags &= ~map[i].guest;
-        }
-    }
-    if (guest_flags != 0U) {
-        return -EINVAL;
-    }
-    return (long)host;
-}
-
 long i686_getcwd_store(i686_ctx_t *ctx, uint32_t buf_va, uint32_t size,
                        const char *cwd, size_t cwd_len)
 {

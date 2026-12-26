@@ -132,24 +132,6 @@ int pipe2(int [2], int);
 #define I686_O_PATH      010000000
 #define I686_O__TMPFILE  020000000
 
-/* Host (aarch64 Linux kernel) equivalents */
-#define HOST_O_CREAT     0x40u
-#define HOST_O_EXCL      0x80u
-#define HOST_O_NOCTTY    0x100u
-#define HOST_O_TRUNC     0x200u
-#define HOST_O_APPEND    0x400u
-#define HOST_O_NONBLOCK  0x800u
-#define HOST_O_DSYNC     0x1000u
-#define HOST_O_FASYNC    0x2000u
-#define HOST_O_DIRECT    0x10000u
-#define HOST_O_DIRECTORY 0x4000u
-#define HOST_O_NOFOLLOW  0x8000u
-#define HOST_O_NOATIME   0x40000u
-#define HOST_O_CLOEXEC   0x80000u
-#define HOST_O__SYNC     0x100000u
-#define HOST_O_PATH      0x200000u
-#define HOST_O__TMPFILE  0x400000u
-
 /* ioctl request numbers */
 #define REQ_TCGETS     0x5401u
 #define REQ_TCSETS     0x5402u

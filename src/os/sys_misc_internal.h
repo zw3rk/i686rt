@@ -62,50 +62,6 @@
 #define L2E_NR_pselect6     308U
 #define L2E_NR_pselect6_time64 413U
 
-/* O_ flag aliases onto the single canonical map in
- * src/os/sys_pass_internal.h (guest i386 I686_O_*, host aarch64 Linux
- * HOST_O_*).  O_DIRECT (guest 0x4000, host 0x10000), O_DIRECTORY
- * (guest 0x10000, host 0x4000) and O_NOFOLLOW (guest 0x20000, host
- * 0x8000) differ between guest and host (on Darwin hosts the <fcntl.h>
- * constants apply); the rest are bit-identical.  The host has no
- * O_LARGEFILE (64-bit: always large); the guest bit maps to nothing. */
-#define I686_GO_ACCMODE   I686_O_ACCMODE
-#define I686_GO_CREAT     I686_O_CREAT
-#define I686_GO_EXCL      I686_O_EXCL
-#define I686_GO_NOCTTY    I686_O_NOCTTY
-#define I686_GO_TRUNC     I686_O_TRUNC
-#define I686_GO_APPEND    I686_O_APPEND
-#define I686_GO_NONBLOCK  I686_O_NONBLOCK
-#define I686_GO_DSYNC     I686_O_DSYNC
-#define I686_GO_FASYNC    I686_O_FASYNC
-#define I686_GO_DIRECT    I686_O_DIRECT
-#define I686_GO_LARGEFILE I686_O_LARGEFILE
-#define I686_GO_DIRECTORY I686_O_DIRECTORY
-#define I686_GO_NOFOLLOW  I686_O_NOFOLLOW
-#define I686_GO_NOATIME   I686_O_NOATIME
-#define I686_GO_CLOEXEC   I686_O_CLOEXEC
-#define I686_GO_OSYNC     I686_O__SYNC
-#define I686_GO_PATH      I686_O_PATH
-#define I686_GO_TMPFILE   I686_O__TMPFILE
-
-#define I686_HO_ACCMODE   I686_O_ACCMODE
-#define I686_HO_CREAT     HOST_O_CREAT
-#define I686_HO_EXCL      HOST_O_EXCL
-#define I686_HO_NOCTTY    HOST_O_NOCTTY
-#define I686_HO_TRUNC     HOST_O_TRUNC
-#define I686_HO_APPEND    HOST_O_APPEND
-#define I686_HO_NONBLOCK  HOST_O_NONBLOCK
-#define I686_HO_DSYNC     HOST_O_DSYNC
-#define I686_HO_FASYNC    HOST_O_FASYNC
-#define I686_HO_DIRECT    HOST_O_DIRECT
-#define I686_HO_DIRECTORY HOST_O_DIRECTORY
-#define I686_HO_NOFOLLOW  HOST_O_NOFOLLOW
-#define I686_HO_NOATIME   HOST_O_NOATIME
-#define I686_HO_CLOEXEC   HOST_O_CLOEXEC
-#define I686_HO_OSYNC     HOST_O__SYNC
-#define I686_HO_PATH      HOST_O_PATH
-#define I686_HO_TMPFILE   HOST_O__TMPFILE
-
 #define I686_O_KNOWN                                                         \
     (I686_O_ACCMODE | I686_O_CREAT | I686_O_EXCL | I686_O_NOCTTY |           \
      I686_O_TRUNC | I686_O_APPEND | I686_O_NONBLOCK | I686_O_DSYNC |         \
@@ -118,21 +74,7 @@
     (I686_O_APPEND | I686_O_NONBLOCK | I686_O_DIRECT | I686_O_NOATIME |      \
      I686_O_FASYNC)
 
-/* Identical encodings stay pinned; the three that differ are pinned to
- * their distinct values on each side. */
-_Static_assert(I686_GO_CREAT == I686_HO_CREAT, "i386/aarch64 O_CREAT differ");
-_Static_assert(I686_GO_APPEND == I686_HO_APPEND, "i386/aarch64 O_APPEND differ");
-_Static_assert(I686_GO_NONBLOCK == I686_HO_NONBLOCK, "O_NONBLOCK differs");
-_Static_assert(I686_GO_CLOEXEC == I686_HO_CLOEXEC, "O_CLOEXEC differs");
-_Static_assert(I686_GO_NOATIME == I686_HO_NOATIME, "O_NOATIME differs");
-_Static_assert(I686_GO_DIRECT != I686_HO_DIRECT, "O_DIRECT must differ");
-_Static_assert(I686_GO_DIRECTORY != I686_HO_DIRECTORY, "O_DIRECTORY must differ");
-_Static_assert(I686_GO_NOFOLLOW != I686_HO_NOFOLLOW, "O_NOFOLLOW must differ");
-_Static_assert(I686_GO_DIRECT == I686_HO_DIRECTORY, "DIRECT/DIRECTORY swap");
-_Static_assert(I686_GO_DIRECTORY == I686_HO_DIRECT, "DIRECTORY/DIRECT swap");
-
-/* fcntl commands (identical numbering; the *64 cmds map down on the
- * 64-bit host — see i686_fcntl_cmd_to_host). */
+/* i386 fcntl commands. */
 #define I686_FC_DUPFD           0u
 #define I686_FC_GETFD           1u
 #define I686_FC_SETFD           2u
@@ -158,7 +100,7 @@ _Static_assert(I686_GO_DIRECTORY == I686_HO_DIRECT, "DIRECTORY/DIRECT swap");
 #define I686_FC_SETPIPE_SZ      1031u
 #define I686_FC_GETPIPE_SZ      1032u
 
-/* flock(2) LOCK_* and flock l_type: identical on both sides. */
+/* flock(2) LOCK_* values. */
 #define I686_LOCK_SH 1
 #define I686_LOCK_EX 2
 #define I686_LOCK_NB 4
@@ -188,9 +130,8 @@ _Static_assert(I686_GO_DIRECTORY == I686_HO_DIRECT, "DIRECTORY/DIRECT swap");
 
 /* Guest RLIMIT: rlim_t is u32; infinity is 0xFFFFFFFF. */
 #define I686_GRLIM_INFINITY 0xFFFFFFFFu
-/* Host RLIM_INFINITY (u64 ~0). */
-#define I686_HRLIM_INFINITY 0xFFFFFFFFFFFFFFFFull
-/* RLIM_NLIMITS: 16 on both (asm-generic/resource.h, same on i386). */
+#define I686_HRLIM_INFINITY ((uint64_t)RLIM_INFINITY)
+/* Linux i386 resource count. */
 #define I686_RLIM_NLIMITS 16u
 
 /* EPOLL_CTL_*: 1/2/3 on both sides (linux/eventpoll.h). */
@@ -204,7 +145,7 @@ _Static_assert(I686_GO_DIRECTORY == I686_HO_DIRECT, "DIRECTORY/DIRECT swap");
 #define I686_FD_BYTES   128u
 
 #define I686_HOST_EPOLL_SZ  sizeof(i686_host_epoll_event_t)
-#define I686_HOST_FLOCK_SZ  32u
+#define I686_HOST_FLOCK_SZ  sizeof(struct flock)
 #define I686_HOST_SYSINFO_SZ 112u
 
 #ifdef __linux__
