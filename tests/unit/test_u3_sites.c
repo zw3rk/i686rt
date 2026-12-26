@@ -156,7 +156,12 @@ static void t_aot_roundtrip(void)
     memmove(buf + 1, buf, n);
     CHECK(!i686_aot_read_block(buf + 1, n, NULL, NULL, rsites, 2),
           "aot misaligned site address rejected");
+    CHECK(!i686_aot_read_block(buf + 1, n, NULL, NULL, NULL, 0),
+          "aot metadata check rejects misalignment");
     memmove(buf, buf + 1, n);
+    _Alignas(dbt_mem_site_t) uint8_t shifted[512];
+    CHECK(!i686_aot_write_block(shifted + 1, sizeof shifted - 1, 0, code, sizeof code, sites, 2, 5),
+          "aot writer rejects misalignment");
 
     /* Corruption anywhere rejects the whole entry. */
     buf[n / 2] ^= 0xFFu;

@@ -9,7 +9,7 @@ typedef struct {
     pthread_t owner;
     pthread_mutex_t lock;
     pthread_cond_t done;
-    bool started, exited;
+    bool started, exited, retire_ldt, tls_alias;
 } service_t;
 
 static int service(void *opaque, uint32_t arch, unsigned long op, void *arg)
@@ -25,16 +25,36 @@ static int service(void *opaque, uint32_t arch, unsigned long op, void *arg)
         v[2] = (a32h_darwin_vmap_t){0xffffc000, m->top_len, 3, 0};
         b->vmap_count = m->top_len ? 3 : 2;
         b->initial_tid = 100;
+        if (m->retire_ldt) b->initial_ds = SEL(32);
+        if (m->tls_alias) {
+            b->initial_ds = b->initial_fs = 0x33;
+            b->initial_fs_base = FS;
+        }
         b->entry_eip = CODE;
         b->entry_esp = SP;
         b->x86_features = A32H_X86_FEAT_HAIKU_INT63;
         return 0;
     }
-    if (op == A32H_X86_SYNC_LDT) return 0;
+    if (op == A32H_X86_SYNC_LDT) {
+        if (m->retire_ldt) {
+            a32h_x86_ldt_sync_t *sync = arg;
+            sync->flags = A32H_X86_LDT_REPLACE;
+            if (!sync->generation++) {
+                a32h_x86_ldt_entry_t *entry = (void *)(uintptr_t)sync->entries_ptr;
+                *entry = (a32h_x86_ldt_entry_t){STACK, 0xffff, 2, 3, 1, 1, 32, 0};
+                sync->count = 1;
+            }
+        }
+        return 0;
+    }
     CHECK(op == A32H_X86_TRAP);
     a32h_x86_trap_t *t = arg;
     a32h_x86_cpu_state_t *s = (void *)(uintptr_t)t->cpu_state_ptr;
-    if (m->top_len) {
+    if (m->tls_alias) {
+        CHECK(s->seg_base[I686_SEG_DS] == FS);
+        s->seg_sel[I686_SEG_DS] = s->seg_sel[I686_SEG_FS] = 0x43;
+        s->tls_fs_base = GS;
+    } else if (m->top_len) {
         CHECK(t->exit_reason == A32H_DEXIT_SVC_TRAP);
         t->reply_action = A32H_DACT_SYNC_VM_PROT;
         t->prot_va = 0xfffff000;
@@ -63,6 +83,12 @@ static int service(void *opaque, uint32_t arch, unsigned long op, void *arg)
         CHECK(!pthread_mutex_lock(&m->lock));
         if (t->exit_reason == A32H_DEXIT_THREAD_EXIT) {
             CHECK(m->started && !m->exited && t->exit_status == 19);
+            if (m->retire_ldt) {
+                CHECK(s->seg_sel[I686_SEG_DS] == SEL(32));
+                CHECK(s->seg_limit[I686_SEG_DS] == 0xffff && s->seg_base[I686_SEG_DS] == STACK);
+                t->reply_action = A32H_DACT_EXIT_PROCESS;
+                t->exit_status = 77;
+            }
             m->exited = true;
             CHECK(!pthread_cond_signal(&m->done));
         } else {
@@ -71,6 +97,7 @@ static int service(void *opaque, uint32_t arch, unsigned long op, void *arg)
             CHECK(s->tls_fs_base == FS && s->tls_gs_base == GS);
             m->started = true;
             t->reply_action = m->exit_process ? A32H_DACT_EXIT_PROCESS : A32H_DACT_EXIT_THREAD;
+            if (m->retire_ldt) t->reply_action |= A32H_DACT_SYNC_LDT;
             t->exit_status = 19;
         }
         CHECK(!pthread_mutex_unlock(&m->lock));
@@ -147,6 +174,17 @@ static void lifecycle(i686_ctx_t *c)
         CHECK(m.started && m.exited == (i == 0));
     }
     c->engine = I686_ENGINE_INTERP;
+    m.exit_parent = m.retire_ldt = true;
+    m.exit_process = m.started = m.exited = false;
+    CHECK(!i686_bridge_boot(c, service, &m));
+    CHECK(i686_bridge_run(c, &status) == 1 && status == 77 && m.exited);
+    i686_bridge_close(c);
+    m.retire_ldt = false;
+    m.tls_alias = true;
+    CHECK(!i686_bridge_boot(c, service, &m));
+    CHECK(!i686_bridge_run(c, &status));
+    CHECK(c->seg_base[I686_SEG_DS] == GS && c->seg_sel[I686_SEG_DS] == 0x43);
+    i686_bridge_close(c);
     CHECK(!mprotect(i686_guest_ptr(c, CODE), 0x4000, PROT_READ | PROT_WRITE));
     CHECK(!pthread_cond_destroy(&m.done));
     CHECK(!pthread_mutex_destroy(&m.lock));

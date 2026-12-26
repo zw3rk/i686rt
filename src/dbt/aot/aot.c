@@ -225,7 +225,7 @@ size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
         return 0u;
     }
     need = sizeof(hdr) + code_len + site_count * sizeof(*sites);
-    if (cap < need) {
+    if (cap < need || (site_count && (uintptr_t)(buf + off + code_len) % _Alignof(dbt_mem_site_t))) {
         return 0u;
     }
     hdr.personality = ctx ? ctx->personality : I686_LINUX;
@@ -283,8 +283,8 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
     }
     crc = aot_crc32(buf, need);
     const uint8_t *table = buf + sizeof(hdr) + hdr.code_len;
-    if (crc != hdr.crc32 || (out_sites && hdr.site_count &&
-                             (hdr.site_count > capacity ||
+    if (crc != hdr.crc32 || (hdr.site_count &&
+                             ((out_sites && hdr.site_count > capacity) ||
                               (uintptr_t)table % _Alignof(dbt_mem_site_t)))) {
         return 0u;
     }

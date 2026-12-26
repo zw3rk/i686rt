@@ -284,12 +284,12 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
     if (features & A32H_X86_FEAT_UNRESERVE_LDT_LOW32) st->ldt_bm[0] = 0;
     if ((!ctx->has_host_info || (ctx->host_info.caps & A32H_CAP_X86_SYNC_LDT)) &&
         i686_bridge_sync_ldt(ctx)) goto fail;
-    if (i686_seg_load(ctx, I686_SEG_CS, boot.initial_cs ? boot.initial_cs : 0x23) ||
+    if (set_tls(ctx, boot.initial_fs, boot.initial_fs_base,
+                boot.initial_gs, boot.initial_gs_base, true) ||
+        i686_seg_load(ctx, I686_SEG_CS, boot.initial_cs ? boot.initial_cs : 0x23) ||
         i686_seg_load(ctx, I686_SEG_SS, boot.initial_ss ? boot.initial_ss : 0x2b) ||
         i686_seg_load(ctx, I686_SEG_DS, boot.initial_ds ? boot.initial_ds : 0x2b) ||
-        i686_seg_load(ctx, I686_SEG_ES, boot.initial_es ? boot.initial_es : 0x2b) ||
-        set_tls(ctx, boot.initial_fs, boot.initial_fs_base,
-                boot.initial_gs, boot.initial_gs_base, true)) goto fail;
+        i686_seg_load(ctx, I686_SEG_ES, boot.initial_es ? boot.initial_es : 0x2b)) goto fail;
     ctx->bridge->ldt_generation = st->gen;
     for (unsigned i = 0; i < boot.vmap_count; i++) {
         const a32h_darwin_vmap_t *m = maps + i;
@@ -371,9 +371,9 @@ static int reload_segments(i686_ctx_t *ctx, const uint16_t *selectors)
 static int resume(i686_ctx_t *ctx, uint32_t next)
 {
     const a32h_x86_cpu_state_t *s = &ctx->bridge->cpu;
-    if (reload_segments(ctx, s->seg_sel) ||
-        set_tls(ctx, s->seg_sel[I686_SEG_FS], s->tls_fs_base,
-                s->seg_sel[I686_SEG_GS], s->tls_gs_base, false)) return -1;
+    if (set_tls(ctx, s->seg_sel[I686_SEG_FS], s->tls_fs_base,
+                s->seg_sel[I686_SEG_GS], s->tls_gs_base, false) ||
+        reload_segments(ctx, s->seg_sel)) return -1;
     memcpy(ctx->gpr, s->gpr, sizeof(s->gpr));
     ctx->eip = s->eip == ctx->eip ? next : s->eip;
     ctx->eflags = user_flags(s->eflags);
@@ -613,7 +613,10 @@ static int run_locked(i686_ctx_t *ctx, int32_t *status)
     }
     if (t->x86_trapno != 14) t->fault_kind = 0;
     snapshot(ctx);
-    uint32_t next = b->cpu.next_eip;
+    /* The callback can edit the reply and another CPU can replace the LDT
+     * while the lock is dropped. Keep the retiring CPU's original image. */
+    a32h_x86_cpu_state_t stopped = b->cpu;
+    uint32_t next = stopped.next_eip;
     pthread_mutex_unlock(&root->lock);
     int rc = exchange_trap(ctx);
     pthread_mutex_lock(&root->lock);
@@ -646,6 +649,8 @@ static int run_locked(i686_ctx_t *ctx, int32_t *status)
     if (!(action & A32H_DACT_EXIT_THREAD) && resume(ctx, next)) return -1;
     if ((action & A32H_DACT_SPAWN_THREAD) && spawn(ctx, t)) return -1;
     if (!(action & A32H_DACT_EXIT_THREAD)) return 0;
+    b->cpu = stopped;
+    b->cpu.next_eip = stopped.eip;
     *status = t->exit_status;
     return 1;
 }
@@ -666,16 +671,17 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     return rc;
 }
 
-static int thread_exit_locked(i686_ctx_t *ctx, int32_t status)
+static int thread_exit_locked(i686_ctx_t *ctx, int32_t status, bool stopped)
 {
-    if (reload_segments(ctx, ctx->seg_sel)) return -1;
     struct i686_bridge *b = ctx->bridge;
-    memset(&b->cpu, 0, sizeof(b->cpu));
     b->trap = (a32h_x86_trap_t){
         .arch = A32H_ARCH_I686, .tid = b->tid, .exit_reason = A32H_DEXIT_THREAD_EXIT,
         .exit_status = status, .cpu_state_ptr = (uintptr_t)&b->cpu
     };
-    snapshot(ctx);
+    if (!stopped) {
+        memset(&b->cpu, 0, sizeof(b->cpu));
+        snapshot(ctx);
+    }
     struct i686_bridge *root = b->root;
     pthread_mutex_unlock(&root->lock);
     int rc = exchange_trap(ctx);
@@ -692,7 +698,7 @@ int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
     if (!ctx || !ctx->bridge) return -1;
     struct i686_bridge *root = ctx->bridge->root;
     pthread_mutex_lock(&root->lock);
-    int rc = thread_exit_locked(ctx, status);
+    int rc = thread_exit_locked(ctx, status, false);
     pthread_mutex_unlock(&root->lock);
     return rc;
 }
@@ -707,7 +713,7 @@ static void *worker_main(void *arg)
     do {
         rc = run_locked(ctx, &status);
     } while (!rc);
-    if (!root->stopping && rc > 0) rc = thread_exit_locked(ctx, status);
+    if (!root->stopping && rc > 0) rc = thread_exit_locked(ctx, status, true);
     if (!root->stopping && rc) {
         root->stopping = true;
         root->status = 1;
