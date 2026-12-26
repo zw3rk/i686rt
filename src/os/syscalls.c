@@ -43,6 +43,7 @@
 #include "interp/interp.h"
 #include "os/marshal.h"
 #include "os/threads.h"
+#include "os/clone_vm.h"
 #include "os/vfork.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -396,6 +397,7 @@ long i686_handle_syscall(i686_ctx_t *ctx)
         s_systrace = getenv("I686RT_SYSTRACE") != NULL;
     }
 
+    i686_clone_vm_sync(ctx);
     ctx->syscalls_executed++;
 
     i686_syscalls_init_once();
