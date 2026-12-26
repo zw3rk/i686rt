@@ -81,6 +81,11 @@ bool rt32_vm_range_overlaps_locked(uint32_t start, uint32_t end);
 bool rt32_vm_check_mapped_range_locked(uint32_t start, uint32_t end,
                                        uint32_t *out_prot, uint32_t *out_flags,
                                        char *out_name, size_t name_sz);
-int rt32_vm_find_free_gap_locked(uint64_t aligned_len, uint32_t *out_va);
+static inline uint32_t rt32_mmap_top(const i686_ctx_t *ctx)
+{
+    return i686_task_top(ctx) < RT32_MMAP_TOP_32 ? i686_task_top(ctx) : RT32_MMAP_TOP_32;
+}
+
+int rt32_vm_find_free_gap_locked(uint32_t top, uint64_t aligned_len, uint32_t *out_va);
 
 #endif /* I686RT_RT32_VM_INTERNAL_H */

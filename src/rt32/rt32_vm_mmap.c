@@ -25,7 +25,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     }
 
     uint64_t aligned_len = rt32_page_align_up((uint64_t)len);
-    if (aligned_len == 0ULL || aligned_len > (uint64_t)I686_TASK_SIZE_TOP) {
+    if (aligned_len == 0ULL || aligned_len > (uint64_t)i686_task_top(ctx)) {
         return (uint32_t)(-ENOMEM);
     }
 
@@ -46,7 +46,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
         if ((addr & (I686_PAGE_SIZE - 1U)) != 0U || addr < I686_LOW_GUARD_SIZE) {
             return (uint32_t)(-EINVAL);
         }
-        if ((uint64_t)addr + aligned_len > (uint64_t)I686_TASK_SIZE_TOP) {
+        if ((uint64_t)addr + aligned_len > (uint64_t)i686_task_top(ctx)) {
             return (uint32_t)(-ENOMEM);
         }
         if ((flags & RT32_MAP_FIXED_NOREPLACE) != 0U &&
@@ -59,11 +59,11 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
         uint32_t hint_va = i686_page_down(addr);
         if (addr != 0U &&
             hint_va >= RT32_MMAP_BASE_32 &&
-            (uint64_t)hint_va + aligned_len <= (uint64_t)RT32_MMAP_TOP_32 &&
+            (uint64_t)hint_va + aligned_len <= (uint64_t)rt32_mmap_top(ctx) &&
             !rt32_vm_range_overlaps_locked(hint_va,
                                            (uint32_t)((uint64_t)hint_va + aligned_len))) {
             target_va = hint_va;
-        } else if (rt32_vm_find_free_gap_locked(aligned_len, &target_va) != 0) {
+        } else if (rt32_vm_find_free_gap_locked(rt32_mmap_top(ctx), aligned_len, &target_va) != 0) {
             return (uint32_t)(-ENOMEM);
         } else {
             update_cursor = true;
@@ -206,29 +206,23 @@ static int vm_mprotect_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     if (rt32_vm_can_mprotect_locked(addr, (uint32_t)end64) != 0) {
         return -ENOMEM;
     }
-    if (ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u) {
-        if (rt32_vm_mprotect_regions_locked(addr, (uint32_t)end64,
-                                            prot & 0x7U) != 0) {
-            return -ENOMEM;
-        }
-        if (i686_vm32_widen_prot(ctx, addr, (uint32_t)end64) != 0) {
-            return -EIO;
-        }
-        return 0;
+    /* Capacity is preflighted under the VM lock. Leave both VMA and
+     * mirror untouched until the host accepts the proposed protection. */
+    bool subpage = ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u;
+    int rc = 0;
+    if (subpage) {
+        i686_vm32_subpage_lock();
+        rc = i686_vm32_cover(ctx, addr, (uint32_t)end64, (int)prot);
+    } else if (mprotect(i686_guest_ptr(ctx, addr), (size_t)aligned_len,
+                        i686_host_prot(ctx, prot)) != 0) {
+        rc = -errno;
+        /* Linux can change earlier VMAs before a later one rejects. */
+        (void)i686_vm32_widen_prot(ctx, addr, (uint32_t)end64);
     }
-
-    /* VMA first (I686-R9-7): on region-slot exhaustion the host page is
-     * never touched, so the VMA table and host permissions cannot diverge. */
-    if (rt32_vm_mprotect_regions_locked(addr, (uint32_t)end64,
-                                        prot & 0x7U) != 0) {
-        return -ENOMEM;
-    }
-
-    if (mprotect(i686_guest_ptr(ctx, addr), (size_t)aligned_len,
-                 i686_host_prot(ctx, prot)) != 0) {
-        return -errno;
-    }
-    return 0;
+    if (!rc && rt32_vm_mprotect_regions_locked(addr, (uint32_t)end64, prot))
+        rc = -ENOMEM;
+    if (subpage) i686_vm32_subpage_unlock();
+    return rc;
 }
 
 int rt32_vm_mprotect(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot)
@@ -350,7 +344,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         (uint64_t)old_addr + old_aligned > (uint64_t)I686_TASK_SIZE_TOP) {
         return (uint32_t)(-EINVAL);
     }
-    if (new_aligned == 0ULL || new_aligned > (uint64_t)I686_TASK_SIZE_TOP) {
+    if (new_aligned == 0ULL || new_aligned > (uint64_t)i686_task_top(ctx)) {
         return (uint32_t)(-ENOMEM);
     }
 
@@ -415,7 +409,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
 
         uint32_t old_end = (uint32_t)((uint64_t)old_addr + old_aligned);
         uint64_t new_end = (uint64_t)old_addr + new_aligned;
-        if (new_end <= (uint64_t)I686_TASK_SIZE_TOP &&
+        if (new_end <= (uint64_t)i686_task_top(ctx) &&
             !rt32_vm_range_overlaps_locked(old_end, (uint32_t)new_end)) {
             uint32_t ext_flags = (has_file ? keep_flags : anon_flags) | RT32_MAP_FIXED;
             int      ext_fd    = has_file ? map_fd : -1;
@@ -466,7 +460,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                 }
                 uint32_t ext_end = (uint32_t)new_end;
                 if (g_vm_mmap_cursor >= old_addr && g_vm_mmap_cursor < ext_end &&
-                    ext_end <= RT32_MMAP_TOP_32) {
+                    ext_end <= rt32_mmap_top(ctx)) {
                     g_vm_mmap_cursor = ext_end;
                 }
                 rt32_vm_sync_to_ctx(ctx);
@@ -488,7 +482,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         }
     } else {
         if ((new_addr & (I686_PAGE_SIZE - 1U)) != 0U || new_addr < I686_LOW_GUARD_SIZE ||
-            (uint64_t)new_addr + new_aligned > (uint64_t)I686_TASK_SIZE_TOP ||
+            (uint64_t)new_addr + new_aligned > (uint64_t)i686_task_top(ctx) ||
             ((uint64_t)new_addr < (uint64_t)old_addr + old_aligned &&
              (uint64_t)old_addr < (uint64_t)new_addr + new_aligned)) {
             if (hold_fd >= 0) {

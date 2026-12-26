@@ -566,10 +566,10 @@ bool rt32_vm_check_mapped_range_locked(uint32_t start, uint32_t end,
     return false;
 }
 
-int rt32_vm_find_free_gap_locked(uint64_t aligned_len, uint32_t *out_va)
+int rt32_vm_find_free_gap_locked(uint32_t top, uint64_t aligned_len, uint32_t *out_va)
 {
     if (aligned_len == 0ULL ||
-        aligned_len > (uint64_t)(RT32_MMAP_TOP_32 - RT32_MMAP_BASE_32)) {
+        aligned_len > (uint64_t)(top - RT32_MMAP_BASE_32)) {
         return -1;
     }
 
@@ -577,7 +577,7 @@ int rt32_vm_find_free_gap_locked(uint64_t aligned_len, uint32_t *out_va)
     if (cursor_cand < (uint64_t)RT32_MMAP_BASE_32) {
         cursor_cand = (uint64_t)RT32_MMAP_BASE_32;
     }
-    if (cursor_cand + aligned_len <= (uint64_t)RT32_MMAP_TOP_32 &&
+    if (cursor_cand + aligned_len <= (uint64_t)top &&
         !rt32_vm_range_overlaps_locked((uint32_t)cursor_cand,
                                        (uint32_t)(cursor_cand + aligned_len))) {
         *out_va = (uint32_t)cursor_cand;
@@ -597,7 +597,7 @@ int rt32_vm_find_free_gap_locked(uint64_t aligned_len, uint32_t *out_va)
         cand = r_end;
     }
 
-    if (cand + aligned_len > (uint64_t)RT32_MMAP_TOP_32) {
+    if (cand + aligned_len > (uint64_t)top) {
         return -1;
     }
 
@@ -725,39 +725,30 @@ int rt32_vm_record_region(i686_ctx_t *ctx, uint32_t start, uint32_t end,
     return rc;
 }
 
-void rt32_vm_reset_for_exec(i686_ctx_t *ctx)
+int rt32_vm_reset_for_exec(i686_ctx_t *ctx)
 {
+    /* Replace the old mapping in one operation, preserving the reservation.
+     * G=0 leaves the low host guard outside the owned window. */
+    uint32_t start = ctx->guest_base ? 0U : I686_LOW_GUARD_SIZE;
     rt32_vm_lock_acquire();
-    size_t w = 0U;
-    for (size_t r = 0U; r < g_vm_region_count; r++) {
-        if (strcmp(g_vm_regions[r].name, "[vdso]") == 0) {
-            g_vm_regions[w] = g_vm_regions[r];
-            w++;
-        }
+    if (mmap(i686_guest_ptr(ctx, start), RT32_WINDOW_SIZE - start, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        rt32_vm_lock_release();
+        return -1;
     }
-    g_vm_region_count = w;
-    g_vm_brk_base  = 0U;
-    g_vm_brk_curr  = 0U;
+    g_vm_root_ctx = ctx;
+    g_vm_region_count = 0U;
+    g_vm_brk_base = ctx->brk_base = 0U;
+    g_vm_brk_curr = ctx->brk_curr = 0U;
     g_vm_mmap_cursor = RT32_MMAP_BASE_32;
-    i686_vm_file_untrack_map(0U, 0xFFFFF000U);
-    rt32_vm_file_sync_prot_locked(0U, 0x80000000U);
-    rt32_vm_file_sync_prot_locked(0x80000000U, 0xFFFFF000U);
+    ctx->vdso_base = 0U;
+    int rc = i686_vm_file_untrack_map(0U, RT32_WINDOW_SIZE);
+    rt32_vm_file_sync_prot_locked(0U, 0xFFFFF000U);
     i686_vm_file_set_prot(0xFFFFF000U, 0x1000U, 0U);
     i686_vm_file_flags_clear(0xFFFFF000U, 0x1000U, 0x80u);
+    rt32_vm_sync_to_ctx(ctx);
     rt32_vm_lock_release();
-
-    (void)munmap((void *)(uintptr_t)I686_LOW_GUARD_SIZE,
-                 (size_t)(RT32_WINDOW_SIZE - (uint64_t)I686_LOW_GUARD_SIZE));
-
-    ctx->brk_base    = 0U;
-    ctx->brk_curr    = 0U;
-    ctx->mmap_cursor = RT32_MMAP_BASE_32;
-    ctx->vdso_base   = 0U;
-    ctx->region_count = (w <= I686_MAX_REGIONS) ? w : I686_MAX_REGIONS;
-    ctx->vm_reserved[0] = (uint64_t)atomic_load_explicit(&g_vm_epoch, memory_order_acquire);
-    if (ctx->region_count > 0U) {
-        memcpy(ctx->regions, g_vm_regions, ctx->region_count * sizeof(i686_region_t));
-    }
+    return rc;
 }
 
 uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
@@ -770,7 +761,7 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
 
     uint32_t brk_limit = (g_vm_brk_base < RT32_MMAP_BASE_32)
                              ? RT32_MMAP_BASE_32
-                             : RT32_MMAP_TOP_32;
+                             : rt32_mmap_top(ctx);
     uint64_t old_page64;
     uint64_t new_page64;
     if (new_brk == 0U || new_brk < g_vm_brk_base || new_brk > brk_limit) {

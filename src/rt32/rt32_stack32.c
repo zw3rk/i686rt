@@ -79,7 +79,11 @@ int rt32_stack_setup(i686_ctx_t *ctx, const rt32_elf_info_t *elf_info,
      * to its own int $0x80 trampoline (E07) — never fatal. */
     uint32_t vdso_mapped = i686_vdso_map(ctx);
 
-    uint32_t stack_base = RT32_STACK_TOP - RT32_STACK_SIZE;
+    uint32_t top = i686_task_top(ctx) < RT32_STACK_TOP ? i686_task_top(ctx) : RT32_STACK_TOP;
+    uint32_t stack_base = top - RT32_STACK_SIZE;
+    for (size_t i = 0; i < ctx->region_count; i++) {
+        if (ctx->regions[i].start < top && ctx->regions[i].end > stack_base) return -1;
+    }
     void *host_stack = i686_guest_ptr(ctx, stack_base);
     void *res = mmap(host_stack, RT32_STACK_SIZE, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -87,12 +91,12 @@ int rt32_stack_setup(i686_ctx_t *ctx, const rt32_elf_info_t *elf_info,
         fprintf(stderr, "i686rt: failed to map guest stack: %s\n", strerror(errno));
         return -1;
     }
-    ctx->stack_top  = RT32_STACK_TOP;
+    ctx->stack_top  = top;
     ctx->stack_base = stack_base;
-    rt32_vm_record_region(ctx, stack_base, RT32_STACK_TOP,
-                         (uint32_t)(PROT_READ | PROT_WRITE), 0x12U, "[stack]");
+    if (rt32_image_record(ctx, stack_base, top,
+                         (uint32_t)(PROT_READ | PROT_WRITE), 0x12U, "[stack]") != 0) return -1;
 
-    uint32_t sp = RT32_STACK_TOP - 64U;
+    uint32_t sp = top - 64U;
 
     uint8_t rand_bytes[16];
     if (rt_host_getrandom(rand_bytes, sizeof(rand_bytes), 0) != (ssize_t)sizeof(rand_bytes)) {

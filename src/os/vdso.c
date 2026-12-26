@@ -363,20 +363,23 @@ uint32_t i686_vdso_map(i686_ctx_t *ctx)
     uint32_t span = g_vdso.span;
     uint32_t map_len = (span + gran - 1U) & ~(gran - 1U);
     uint32_t base = 0U;
-    uint32_t cand = (VDSO_SHELF_TOP - map_len) & ~(gran - 1U);
+    uint32_t top = i686_task_top(ctx) < VDSO_SHELF_TOP ?
+                   i686_task_top(ctx) - 0x800000U : VDSO_SHELF_TOP;
+    uint32_t bottom = top - (VDSO_SHELF_TOP - VDSO_SHELF_BOTTOM);
+    uint32_t cand = (top - map_len) & ~(gran - 1U);
     for (;;) {
         if (!vdso_range_overlaps(ctx, cand, cand + map_len)) {
             base = cand;
             break;
         }
-        if (cand < VDSO_SHELF_BOTTOM + gran) {
+        if (cand < bottom + gran) {
             break;
         }
         cand -= gran;
     }
     if (base == 0U) {
         fprintf(stderr, "i686rt: [vdso]: no free slot in [0x%x, 0x%x)\n",
-                VDSO_SHELF_BOTTOM, VDSO_SHELF_TOP);
+                bottom, top);
         return 0U;
     }
 
@@ -412,7 +415,7 @@ uint32_t i686_vdso_map(i686_ctx_t *ctx)
         (void)mprotect(host, map_len, PROT_NONE);
         return 0U;
     }
-    if (rt32_vm_record_region(ctx, base, base + span,
+    if (rt32_image_record(ctx, base, base + span,
                               (uint32_t)(PROT_READ | PROT_EXEC), 0x22U,
                               "[vdso]") != 0) {
         fprintf(stderr, "i686rt: [vdso]: failed to record region\n");

@@ -44,7 +44,7 @@ int      rt32_vm_record_region(i686_ctx_t *ctx, uint32_t start, uint32_t end,
                               uint32_t prot, uint32_t flags, const char *name);
 void     rt32_vm_forget_image(i686_ctx_t *ctx); /* forget [guest] VMAs, keep host mappings */
 uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk);
-void rt32_vm_reset_for_exec(i686_ctx_t *ctx);
+int rt32_vm_reset_for_exec(i686_ctx_t *ctx);
 uint32_t rt32_vm_mmap2(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot,
                        uint32_t flags, int fd, uint32_t pgoffset);
 int      rt32_vm_mprotect(i686_ctx_t *ctx, uint32_t addr, uint32_t len, uint32_t prot);
@@ -68,6 +68,11 @@ typedef struct rt32_elf_info {
 } rt32_elf_info_t;
 
 int rt32_open_guest_ro(const i686_ctx_t *ctx, const char *guest_path);
+int rt32_image_record(i686_ctx_t *ctx, uint32_t start, uint32_t end,
+                      uint32_t prot, uint32_t flags, const char *name);
+int rt32_exec_replace(i686_ctx_t *ctx, int fd, const char *path, int argc,
+                      char **argv, char **envp, uint32_t *sp);
+/* Nonnegative exec_fd is borrowed, including on error. */
 int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path,
                   rt32_elf_info_t *out_info);
 /* a32rt's a32_kuser_setup() was dropped: the ARM kuser helper page is

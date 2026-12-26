@@ -308,7 +308,17 @@ typedef struct i686_ctx {
     struct i686_bridge *bridge;
     uint32_t personality;
     uint64_t aot_personality_hash;
+    uint32_t linux_personality; /* personality(2), independent of the host ABI */
+    bool staging_image;         /* private ELF + stack, no published VMAs */
+    bool owns_exec_args;
 } i686_ctx_t;
+
+#define I686_PERSONA_3GB 0x08000000U
+static inline uint32_t i686_task_top(const i686_ctx_t *ctx)
+{
+    return (ctx->linux_personality & I686_PERSONA_3GB) ?
+        I686_ADDR_LIMIT_3GB : I686_TASK_SIZE_TOP;
+}
 
 /* ABI-locked offsets (src/trampoline.S, Phase 3, must agree). */
 #define I686_CTX_X87_OFFSET  0x088U

@@ -113,7 +113,8 @@ static int pread_full(int fd, void *buf, size_t count, off_t offset)
 static int protect_and_record_seg(i686_ctx_t *ctx, uint32_t start, uint32_t end,
                                   uint32_t guest_prot, const char *label)
 {
-    rt32_vm_record_region(ctx, start, end, guest_prot, 0x12U, label);
+    if (rt32_image_record(ctx, start, end, guest_prot, 0x12U, label) != 0) return -1;
+    if (ctx->staging_image) return 0;
     if (ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > I686_PAGE_SIZE) {
         if (i686_vm32_widen_prot(ctx, start, end) != 0) {
             fprintf(stderr, "i686rt: %s: mprotect failed on [0x%x, 0x%x): %s\n",
@@ -192,7 +193,7 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
     uint64_t entry64 = 0ULL;
     if (ehdr.e_entry != 0U) {
         entry64 = (uint64_t)ehdr.e_entry + (uint64_t)load_bias;
-        if (entry64 < 0x10000ULL || entry64 >= (uint64_t)I686_TASK_SIZE_TOP) {
+        if (entry64 < 0x10000ULL || entry64 >= (uint64_t)i686_task_top(ctx)) {
             fprintf(stderr, "i686rt: %s: entry point 0x%llx out of guest bounds\n",
                     label, (unsigned long long)entry64);
             return -1;
@@ -210,18 +211,18 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
         const elf32_phdr_t *ph = &phdrs[i];
         if (ph->p_type == PT_PHDR) {
             uint64_t phdr_va64 = (uint64_t)load_bias + (uint64_t)ph->p_vaddr;
-            if (phdr_va64 + phdr_bytes <= (uint64_t)I686_TASK_SIZE_TOP) {
+            if (phdr_va64 + phdr_bytes <= (uint64_t)i686_task_top(ctx)) {
                 out->phdr_vaddr = (uint32_t)phdr_va64;
             }
         } else if (ph->p_type == PT_INTERP) {
-            if (ph->p_filesz == 0U || ph->p_filesz >= sizeof(out->interp_path)) {
+            if (out->interp_path[0] || ph->p_filesz < 2U || ph->p_filesz >= sizeof(out->interp_path)) {
                 fprintf(stderr, "i686rt: %s: invalid PT_INTERP filesz %u\n", label, ph->p_filesz);
                 return -1;
             }
             if (pread_full(fd, out->interp_path, ph->p_filesz, (off_t)ph->p_offset) != 0) {
                 return -1;
             }
-            out->interp_path[ph->p_filesz] = '\0';
+            if (out->interp_path[ph->p_filesz - 1U] != '\0') return -1;
             if (out->interp_path[0] == '\0') {
                 return -1;
             }
@@ -247,8 +248,8 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
 
         uint64_t seg_vaddr64 = (uint64_t)load_bias + (uint64_t)ph->p_vaddr;
         uint64_t memsz       = (uint64_t)ph->p_memsz;
-        if (seg_vaddr64 >= (uint64_t)I686_TASK_SIZE_TOP ||
-            seg_vaddr64 + memsz > (uint64_t)I686_TASK_SIZE_TOP) {
+        if (seg_vaddr64 >= (uint64_t)i686_task_top(ctx) ||
+            seg_vaddr64 + memsz > (uint64_t)i686_task_top(ctx)) {
             fprintf(stderr, "i686rt: %s: segment [0x%llx, 0x%llx) out of guest bounds\n",
                     label, (unsigned long long)seg_vaddr64,
                     (unsigned long long)(seg_vaddr64 + memsz));
@@ -276,7 +277,7 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
         }
         uint32_t page_start = i686_page_down(seg_vaddr);
         uint64_t map_end64  = (seg_end64 + 0xFFFULL) & ~0xFFFULL;
-        if (page_start < 0x10000U || map_end64 > (uint64_t)I686_TASK_SIZE_TOP) {
+        if (page_start < 0x10000U || map_end64 > (uint64_t)i686_task_top(ctx)) {
             fprintf(stderr, "i686rt: %s: segment [0x%x, 0x%llx) out of guest bounds\n",
                     label, page_start, (unsigned long long)map_end64);
             return -1;
@@ -433,7 +434,7 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
     }
 
     int rc = load_elf32_image(ctx, fd, 0x00400000U, path ? path : "[guest]", out_info);
-    close(fd);
+    if (exec_fd < 0) close(fd);
     if (rc != 0) {
         return -1;
     }
@@ -456,7 +457,7 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
         uint32_t interp_base = (ctx->brk_base > 0x3F000000U) ? ctx->brk_base : 0x3F000000U;
         int irc = load_elf32_image(ctx, ifd, interp_base, out_info->interp_path, &interp_info);
         close(ifd);
-        if (irc != 0) {
+        if (irc != 0 || interp_info.interp_path[0]) {
             return -1;
         }
         out_info->interp_base = interp_info.load_bias;

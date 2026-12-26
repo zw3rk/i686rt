@@ -270,7 +270,8 @@ extern int i686_dbt_smc_page_marked(uint32_t guest_page);
 /* Most-restrictive cover: the host page denies whatever any sub-page
  * denies.  Untracked (never-mapped) sub-pages read prot 0 and therefore
  * restrict, which keeps munmap-created holes trapping (C2-2). */
-int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
+int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint32_t end,
+                    int proposed)
 {
     uint64_t host_page;
     uint64_t hva_start;
@@ -288,7 +289,8 @@ int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
         uint32_t a;
         for (a = 0u; (uint64_t)a < host_page; a += 0x1000u) {
             uint32_t gva = (uint32_t)((page + (uint64_t)a) - ctx->guest_base);
-            prot &= (int)(i686_vm_file_prot(gva) & 0x03u);
+            prot &= (proposed >= 0 && gva >= start && gva < end) ?
+                    proposed & 3 : (int)(i686_vm_file_prot(gva) & 3u);
 #ifndef I686RT_NO_DBT
             if (i686_dbt_smc_page_marked(gva)) {
                 smc_code = 1;
@@ -299,11 +301,22 @@ int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
             prot &= ~0x02;
         }
         /* Strict AND of sub-page protections; EXEC is never mapped (W^X). */
-        if (rt_host_protect((void *)(uintptr_t)page, (size_t)host_page, prot) != 0) {
-            return -1;
+        int rc = rt_host_protect((void *)(uintptr_t)page, (size_t)host_page, prot);
+        if (rc != 0) {
+            /* The mirror still describes the old protections. Restore the
+             * prefix if a later host page refused the proposed cover. */
+            if (proposed >= 0 && page > hva_start &&
+                i686_vm32_cover(ctx, start, (uint32_t)(page - ctx->guest_base), -1))
+                return -EIO;
+            return rc;
         }
     }
     return 0;
+}
+
+int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
+{
+    return i686_vm32_cover(ctx, start, end, -1);
 }
 
 static int vm32_futex_load_u32(i686_ctx_t *ctx, uint32_t gva, uint32_t *out)

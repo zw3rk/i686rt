@@ -6,6 +6,7 @@
  */
 
 #include "sys_pass_internal.h"
+#include "syscalls_i386_nr.h"
 
 #include <pthread.h>
 
@@ -330,11 +331,14 @@ static long sys_set_tid_address(i686_ctx_t *ctx, uint32_t tidptr_va)
 
 static long sys_personality(i686_ctx_t *ctx, uint32_t persona)
 {
-    (void)ctx;
-    return (persona == 0U) ? 0 : -EINVAL;
+    uint32_t old = ctx->linux_personality;
+    if (persona == UINT32_MAX) return old;
+    if (persona & ~I686_PERSONA_3GB) return -EINVAL;
+    ctx->linux_personality = persona;
+    return old;
 }
 
-static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val)
+static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val, bool time64)
 {
     extern int i686_subpage_range_ok(const i686_ctx_t *, uint32_t, uint64_t, uint8_t);
     extern long i686_vm32_futex(i686_ctx_t *, uint32_t, uint32_t, uint32_t,
@@ -368,12 +372,18 @@ static long sys_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op, uint32_t val
     }
     arg4 = NULL;
     if (cmd < 32u && ((timeout_cmds >> cmd) & 1u) != 0u && utime_va != 0U) {
-        struct { int32_t sec; uint32_t nsec; } gts;
-        if (i686_copy_from_guest(ctx, &gts, utime_va, sizeof gts) != 0) {
-            return -EFAULT;
+        if (time64) {
+            /* Linux __kernel_timespec: two 64-bit fields on i386. */
+            int64_t gts[2];
+            if (i686_copy_from_guest(ctx, gts, utime_va, sizeof gts)) return -EFAULT;
+            ts.tv_sec = (time_t)gts[0];
+            ts.tv_nsec = (long)(uint32_t)gts[1]; /* compat ignores upper pad */
+        } else {
+            int32_t gts[2];
+            if (i686_copy_from_guest(ctx, gts, utime_va, sizeof gts)) return -EFAULT;
+            ts.tv_sec = (time_t)gts[0];
+            ts.tv_nsec = (long)gts[1];
         }
-        ts.tv_sec = (time_t)gts.sec;
-        ts.tv_nsec = (long)gts.nsec;
         arg4 = &ts;
     } else if (cmd < 32u && ((val2_cmds >> cmd) & 1u) != 0u) {
         arg4 = (void *)(uintptr_t)ctx->gpr[I686_REG_ESI];
@@ -459,7 +469,13 @@ static int64_t r_personality(i686_ctx_t *ctx)
 static int64_t r_futex(i686_ctx_t *ctx)
 {
     return sys_futex(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
-                     ctx->gpr[I686_REG_EDX]);
+                     ctx->gpr[I686_REG_EDX], false);
+}
+
+static int64_t r_futex_time64(i686_ctx_t *ctx)
+{
+    return sys_futex(ctx, ctx->gpr[I686_REG_EBX], ctx->gpr[I686_REG_ECX],
+                     ctx->gpr[I686_REG_EDX], true);
 }
 
 void i686_syscalls_pass_init(void)
@@ -532,6 +548,7 @@ void i686_syscalls_pass_init(void)
     i686_sys_register(NR_set_tid_address, r_set_tid_address);
     i686_sys_register(NR_personality, r_personality);
     i686_sys_register(NR_futex, r_futex);
+    i686_sys_register(I686__NR_futex_time64, r_futex_time64);
     /* Registered last so the *at()/extra tables win on any overlap;
      * verified disjoint from the handlers above (no shared NR). */
     i686_syscalls_at_init();

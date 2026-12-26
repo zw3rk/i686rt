@@ -338,3 +338,9 @@ h3-coremark: ## Assemble tests/hardening/h3-coremark.md from the committed CoreM
 	tools/run-coremark.sh report
 
 .PHONY: h3-coremark
+
+$(BUILD_DIR)/test_exec_vm: tests/unit/test_exec_vm.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-exec-vm: $(BUILD_DIR)/test_exec_vm
+	timeout --kill-after=5s 30s ./$<

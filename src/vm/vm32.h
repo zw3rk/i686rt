@@ -94,6 +94,9 @@ int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end);
  * stay guest-accessible fault spuriously; the fault paths verify every
  * accessed 4 KiB sub-page, emulate one instruction under the subpage
  * lock, and immediately re-widen.  Never PROT_EXEC. */
+/* Apply a proposed protection without publishing the page mirror.
+ * proposed = -1 reuses the current mirror throughout. */
+int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint32_t end, int proposed);
 int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end);
 
 struct timespec;
