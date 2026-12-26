@@ -351,9 +351,10 @@ int rt_host_spawn_worker(void *(*fn)(void *), void *arg, uint64_t *out_host_tid)
     }
     s->fn = fn;
     s->arg = arg;
-    if (pthread_create(&th, NULL, worker_trampoline, s) != 0) {
+    int rc = pthread_create(&th, NULL, worker_trampoline, s);
+    if (rc != 0) {
         free(s);
-        return i686_host_error(errno);
+        return i686_host_error(rc);
     }
     pthread_detach(th);
     if (out_host_tid != NULL) {
@@ -541,8 +542,9 @@ int rt_host_sigprocmask(int linux_how, const uint64_t *new_set, uint64_t *old_se
     if (old_set != NULL) {
         op = &o;
     }
-    if (pthread_sigmask(linux_how, np, op) != 0) {
-        return i686_host_error(errno);
+    int rc = pthread_sigmask(linux_how, np, op);
+    if (rc != 0) {
+        return i686_host_error(rc);
     }
     if (old_set != NULL) {
         uint64_t w = 0u;
@@ -558,7 +560,7 @@ int rt_host_sigprocmask(int linux_how, const uint64_t *new_set, uint64_t *old_se
 
 void rt_host_exit_thread(int status)
 {
-    _exit(status);
+    pthread_exit((void *)(intptr_t)status);
 }
 
 void rt_host_exit_group(int status)
