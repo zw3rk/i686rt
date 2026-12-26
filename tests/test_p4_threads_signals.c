@@ -15,15 +15,15 @@
  *        is *(volatile int *)0 = 1 via a 6-byte `movl $1,(%eax)` with
  *        eax=0.  The handler verifies sigcontext eip/cr2/trapno and
  *        siginfo si_code/si_addr through its SA_SIGINFO args (rt frame
- *        built with uc at +0x90, sigcontext at uc+20), fixes nothing
+ *        built with uc at +0x90, sigcontext at uc+20), sets EAX
  *        and recovers siglongjmp-style by advancing uc_mcontext.eip
  *        past the faulting store, then returns through
- *        rt_sigreturn(173); the code after the fault checks flags.
+ *        rt_sigreturn(173); the caller checks the restored EAX.
  *   (1b) non-RT minimal variant: handler(int sig) installed without
  *        SA_SIGINFO/SA_RESTORER so delivery uses the non-RT sigframe
  *        whose embedded retcode is `pop %eax; mov $119,%eax; int $0x80`
  *        (sigreturn(119) parses the frame from esp-8, past the pop).
- *        The handler walks the frame (sigcontext at &sig+4 == esp+8),
+ *        An assembly shim passes the sigcontext at esp+8 to C, which
  *        checks cr2 and skips the faulting insn the same way.
  *   (2)  rt_sigaction(SIGFPE) with SA_SIGINFO + SA_RESTORER; an
  *        `idiv %ecx` with ecx=0 raises #DE; the handler checks
@@ -37,7 +37,7 @@
  *        CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|
  *        CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID) — the standard
  *        pthread flag word — with a user_desc
- *        { entry_number = -1 (auto-alloc), base = static .data TLS
+ *        { entry_number = parent slot, base = distinct child TLS
  *        block, limit 4 GB, 32-bit, page-granular, useable }.  The
  *        child writes/reads gs:0 and gs:8 through its TLS block,
  *        publishes the read-back plus a linear view through shared
@@ -51,11 +51,8 @@
  * frozen src/os/sigframe_i386.h (sigcontext 88 B, ucontext 116 B with
  * uc_mcontext at +20, rt frame uc at +0x90).  Oracle check (must print
  * PASS):
- *   docker run --rm -v "$PWD":/w --platform linux/386 alpine:3.20 \
- *       sh -c 'apk add -q gcc && cc -nostdlib -static -march=i686 \
- *       -mno-mmx -mno-sse -mno-sse2 -fno-pie \
- *       -o /w/_build/test_p4 /w/tests/test_p4_threads_signals.c \
- *       && /w/_build/test_p4'
+ *   tools/build_fixture.sh tests/test_p4_threads_signals.c _build/test_p4
+ *   tools/run_i386.sh alpine:3.20 _build/test_p4
  *
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
@@ -162,7 +159,7 @@ static void puts_(const char *s)
 
 static void phex(u32 v)
 {
-    static const char hx[16] = "0123456789abcdef";
+    static const char hx[] = "0123456789abcdef";
     char b[8];
     int i;
     for (i = 7; i >= 0; i--) {
@@ -290,7 +287,7 @@ __asm__(
     ".byte 0x31, 0xc9\n"                         /* xor %ecx,%ecx */
     ".byte 0x31, 0xd2\n"                         /* xor %edx,%edx */
     ".byte 0x31, 0xc0\n"                         /* xor %eax,%eax */
-    ".byte 0xf7, 0xf1\n"                         /* idiv %ecx     */
+    ".byte 0xf7, 0xf9\n"                         /* idiv %ecx     */
     ".byte 0xc3\n"                               /* ret           */
 );
 
@@ -351,23 +348,20 @@ __asm__(
 extern long l4a_clone(u32 flags, void *newsp, void *parent_tidptr,
                       void *tls, void *child_tidptr, void (*fn)(void));
 
-static void trigger_null_store(void)
+static u32 trigger_null_store(void)
 {
-    __asm__ volatile (
-        "xorl %%eax, %%eax\n\t"
-        "call *%0\n\t"
-        :
-        : "r"((u32)l4a_fault6)
-        : "eax", "cc", "memory");
+    u32 result;
+    __asm__ volatile ("xorl %%eax, %%eax\n\tcall l4a_fault6"
+                      : "=a"(result) : : "cc", "memory");
+    return result;
 }
 
-static void trigger_div0(void)
+static u32 trigger_div0(void)
 {
-    __asm__ volatile (
-        "call *%0\n\t"
-        :
-        : "r"((u32)l4a_div0)
-        : "eax", "ecx", "edx", "cc", "memory");
+    u32 result;
+    __asm__ volatile ("call l4a_div0"
+                      : "=a"(result) : : "ecx", "edx", "cc", "memory");
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -379,6 +373,7 @@ static u32 g_segv_eip, g_segv_cr2, g_segv_trapno;
 static u32 g_segv2_sig, g_segv2_eip, g_segv2_cr2;
 static u32 g_fpe_sig, g_fpe_code, g_fpe_eip, g_fpe_trapno;
 
+static u32 g_parent_tls[16];
 static u32 g_tls[16];            /* the child's TLS block (GS base)  */
 static u32 g_child_gs0, g_child_gs8, g_child_ran;
 static u32 g_parent_tid;
@@ -395,7 +390,7 @@ static u8 g_child_stack[0x4000] __attribute__((aligned(16)));
 /* ------------------------------------------------------------------ */
 
 /* (1a) SA_SIGINFO SIGSEGV: verify sigcontext/siginfo through the args,
- * fix nothing, recover by advancing uc_mcontext.eip past the 6-byte
+ * set EAX, recover by advancing uc_mcontext.eip past the 6-byte
  * store, return through the SA_RESTORER stub -> rt_sigreturn(173). */
 static void segv_rt_handler(int sig, struct siginfo_x *info,
                             struct ucontext_x *uc)
@@ -406,20 +401,36 @@ static void segv_rt_handler(int sig, struct siginfo_x *info,
     g_segv_eip = uc->uc_mcontext.eip;
     g_segv_cr2 = uc->uc_mcontext.cr2;
     g_segv_trapno = uc->uc_mcontext.trapno;
+    uc->uc_mcontext.eax = 0x1111u;
     uc->uc_mcontext.eip += 6u;
 }
 
-/* (1b) non-RT minimal handler(int sig): the non-RT sigframe doubles as
- * the handler's arg area — [esp]=pretcode (-> the frame's own
- * `pop %eax; mov $119,%eax; int $0x80' retcode), [esp+4]=sig,
- * [esp+8]=sigcontext — so the context sits at &sig + 4. */
-static void segv_plain_handler(int sig)
-{
-    struct sc_x *sc = (struct sc_x *)((u8 *)&sig + 4u);
+/* Non-RT frame at entry: pretcode, sig, sigcontext. Pass the actual
+ * context address to C and leave the original return frame intact. */
+__asm__(
+    ".text\n"
+    ".globl segv_plain_handler\n"
+    ".type segv_plain_handler,@function\n"
+    "segv_plain_handler:\n"
+    "    pushl %ebp\n"
+    "    movl %esp, %ebp\n"
+    "    andl $-16, %esp\n"
+    "    subl $8, %esp\n"
+    "    leal 12(%ebp), %eax\n"
+    "    pushl %eax\n"
+    "    pushl 8(%ebp)\n"
+    "    call l4a_segv_plain\n"
+    "    leave\n"
+    "    ret\n"
+);
+extern void segv_plain_handler(int sig);
 
+void l4a_segv_plain(int sig, struct sc_x *sc)
+{
     g_segv2_sig = (u32)sig;
     g_segv2_eip = sc->eip;
     g_segv2_cr2 = sc->cr2;
+    sc->eax = 0x2222u;
     sc->eip += 6u;
 }
 
@@ -432,7 +443,7 @@ static void fpe_handler(int sig, struct siginfo_x *info,
     g_fpe_code = (u32)info->si_code;
     g_fpe_eip = uc->uc_mcontext.eip;
     g_fpe_trapno = uc->uc_mcontext.trapno;
-    uc->uc_mcontext.eax = 0u;
+    uc->uc_mcontext.eax = 0x3333u;
     uc->uc_mcontext.edx = 0u;
     uc->uc_mcontext.eip += 2u;
 }
@@ -472,7 +483,7 @@ static void run_tests(void)
         sa.mask[1] = 0u;
         TEST("sigact_segv_rt", sys_rt_sigaction(11, &sa, 0), 0u);
 
-        trigger_null_store(); /* faults into segv_rt_handler */
+        u32 resumed = trigger_null_store(); /* faults into segv_rt_handler */
 
         TEST("segv_rt_sig", g_segv_sig, 11u);
         TEST("segv_rt_code", g_segv_code, 1u);   /* SEGV_MAPERR */
@@ -486,9 +497,7 @@ static void run_tests(void)
          * vendor check). */
         TEST("segv_rt_trapno",
              (g_segv_trapno == 14u || g_segv_trapno == 0xffffffffu), 1u);
-        /* reaching here at all means the eip-advance + rt_sigreturn
-         * recovery resumed after the faulting insn; flag it explicitly */
-        TEST("segv_rt_cont", 1u, 1u);
+        TEST("segv_rt_cont", resumed, 0x1111u);
     }
 
     /* ---------------- (1b) SIGSEGV, non-RT frame retcode ----------- */
@@ -504,12 +513,12 @@ static void run_tests(void)
         sa.mask[1] = 0u;
         TEST("sigact_segv_plain", sys_rt_sigaction(11, &sa, 0), 0u);
 
-        trigger_null_store();
+        u32 resumed = trigger_null_store();
 
         TEST("segv_plain_sig", g_segv2_sig, 11u);
         TEST("segv_plain_eip", g_segv2_eip, (u32)l4a_fault6);
         TEST("segv_plain_cr2", g_segv2_cr2, 0u);
-        TEST("segv_plain_cont", 1u, 1u);
+        TEST("segv_plain_cont", resumed, 0x2222u);
     }
 
     /* ---------------- (2) SIGFPE via idiv 0 ------------------------ */
@@ -523,7 +532,7 @@ static void run_tests(void)
         sa.mask[1] = 0u;
         TEST("sigact_fpe", sys_rt_sigaction(8, &sa, 0), 0u);
 
-        trigger_div0();
+        u32 resumed = trigger_div0();
 
         TEST("fpe_sig", g_fpe_sig, 8u);
         TEST("fpe_code", g_fpe_code, 1u);       /* FPE_INTDIV */
@@ -532,7 +541,7 @@ static void run_tests(void)
          * reports -1 (see the SIGSEGV trapno note above). */
         TEST("fpe_trapno",
              (g_fpe_trapno == 0u || g_fpe_trapno == 0xffffffffu), 1u);
-        TEST("fpe_cont", 1u, 1u);
+        TEST("fpe_cont", resumed, 0x3333u);
     }
 
     /* ---------------- (3) clone CLONE_THREAD|CLONE_SETTLS ---------- */
@@ -570,7 +579,7 @@ static void run_tests(void)
          * index (the child inherits the GS selector; the descriptor
          * content is per-thread). */
         ud.entry_number = 0xFFFFFFFFu; /* -1: kernel auto-allocates */
-        ud.base_addr = (u32)g_tls;
+        ud.base_addr = (u32)g_parent_tls;
         ud.limit = 0xFFFFFu;
         ud.flags = (1u << 0) /* seg_32bit */ |
                    (1u << 4) /* limit_in_pages */ |
@@ -582,7 +591,8 @@ static void run_tests(void)
         __asm__ volatile ("movw %w0, %%gs" : : "r"(sel) : "memory");
         /* parent-side sanity: a GS write lands in the static block */
         __asm__ volatile ("movl %0, %%gs:0" : : "r"(0x70707070u) : "memory");
-        TEST("sta_gs0_lin", g_tls[0], 0x70707070u);
+        TEST("sta_gs0_lin", g_parent_tls[0], 0x70707070u);
+        ud.base_addr = (u32)g_tls;
 
         newsp = (u32)(g_child_stack + sizeof g_child_stack);
 
@@ -618,6 +628,11 @@ static void run_tests(void)
         TEST("clone_tls0", g_tls[0], TLS_MAGIC0); /* linear view of the
                                                    * same TLS block */
         TEST("clone_tls8", g_tls[2], TLS_MAGIC8);
+        u32 parent_gs;
+        __asm__ volatile ("movl %%gs:0, %k0" : "=r"(parent_gs) : : "memory");
+        TEST("parent_gs0", parent_gs, 0x70707070u);
+        TEST("parent_tls0", g_parent_tls[0], 0x70707070u);
+        TEST("parent_tls8", g_parent_tls[2], 0u);
     }
 
     /* ---------------- (4) fork + wait4 ----------------------------- */

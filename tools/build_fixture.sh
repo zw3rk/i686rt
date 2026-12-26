@@ -71,7 +71,7 @@ timeout --kill-after=30s 120s docker run --rm \
     alpine:3.20 \
     timeout -k 5 100 sh -c "apk add --no-cache gcc musl-dev >/dev/null &&
            cd /w &&
-           cc -std=c11 -Wall -Wextra -ffreestanding -static -nostdlib -O2 \
+           cc -pipe -std=c11 -Wall -Wextra -Werror=vla -pedantic -ffreestanding -static -nostdlib -O2 \
               -march=i686 -mno-mmx -mno-sse -mno-sse2 \
               -fno-pie -fno-stack-protector \
               -o '$out' '$src' $extra_src"

@@ -7,6 +7,79 @@
 
 #include "test_p1_isa_internal.h"
 
+/* ------------------------------------------------------------------ */
+/* scratch memory                                                     */
+/* ------------------------------------------------------------------ */
+
+static uint8_t  g_src[16];
+static uint8_t  g_dst[16];
+static uint8_t  g_dst2[16];
+static uint8_t  g_fill[16];
+static uint8_t  g_b2[2]  = { 0x80, 0x7f };
+static uint16_t g_w2[2]  = { 0x8001, 0x7fff };
+static uint16_t g_w[2]   = { 0x1234, 0x5678 };
+static uint32_t g_mw[2];
+static uint32_t g_sp[3];
+static uint32_t g_en[6];
+static const uint8_t g_scan[5] = { 'h', 'e', 'l', 'l', 'o' };
+
+#define ST_LT "movl $1, %%eax\n\tmovl $2, %%edx\n\tcmp %%edx, %%eax\n\t"
+#define ST_GT "movl $2, %%eax\n\tmovl $1, %%edx\n\tcmp %%edx, %%eax\n\t"
+#define ST_EQ "movl $3, %%eax\n\tmovl $3, %%edx\n\tcmp %%edx, %%eax\n\t"
+#define ST_OV "movl $0x7fffffff, %%eax\n\taddl $1, %%eax\n\t"
+
+#define JCC_PRIM                                                           \
+    "jo 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jb 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "je 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jbe 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "js 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jp 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jl 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jle 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"
+
+#define JCC_INV                                                            \
+    "jno 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "jae 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "jne 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "ja 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                        \
+    "jns 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "jnp 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "jge 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"                       \
+    "jg 1f\n\tjmp 2f\n1:\n\tleal 1(%0), %0\n2:\n\t"
+
+#define CHECK_JCC(lbl, st, want_t, want_i)                                 \
+    do {                                                                   \
+        uint32_t acc_ = 0u;                                                \
+        __asm__ volatile ("xorl %0, %0\n\t" st JCC_PRIM                    \
+                          : "+r"(acc_) : : "eax", "edx", "cc");            \
+        TEST(lbl "_t", acc_, (want_t));                                    \
+        __asm__ volatile ("xorl %0, %0\n\t" st JCC_INV                     \
+                          : "+r"(acc_) : : "eax", "edx", "cc");            \
+        TEST(lbl "_i", acc_, (want_i));                                    \
+    } while (0)
+
+#define SETCC16(st)                                                        \
+    "xorl %0, %0\n\txorl %%ecx, %%ecx\n\t"                                 \
+    st                                                                     \
+    "pushfl\n\tpopl %%eax\n\t"                                             \
+    "pushl %%eax\n\tpopfl\n\tseto %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $0, %%ecx\n\torl %%ecx, %0\n\t"   \
+    "pushl %%eax\n\tpopfl\n\tsetno %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $1, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsetb %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $2, %%ecx\n\torl %%ecx, %0\n\t"   \
+    "pushl %%eax\n\tpopfl\n\tsetae %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $3, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsete %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $4, %%ecx\n\torl %%ecx, %0\n\t"   \
+    "pushl %%eax\n\tpopfl\n\tsetne %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $5, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsetbe %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $6, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tseta %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $7, %%ecx\n\torl %%ecx, %0\n\t"   \
+    "pushl %%eax\n\tpopfl\n\tsets %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $8, %%ecx\n\torl %%ecx, %0\n\t"   \
+    "pushl %%eax\n\tpopfl\n\tsetns %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $9, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsetp %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $10, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsetnp %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $11, %%ecx\n\torl %%ecx, %0\n\t" \
+    "pushl %%eax\n\tpopfl\n\tsetl %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $12, %%ecx\n\torl %%ecx, %0\n\t"  \
+    "pushl %%eax\n\tpopfl\n\tsetge %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $13, %%ecx\n\torl %%ecx, %0\n\t" \
+    "pushl %%eax\n\tpopfl\n\tsetle %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $14, %%ecx\n\torl %%ecx, %0\n\t" \
+    "pushl %%eax\n\tpopfl\n\tsetg %%cl\n\tmovzbl %%cl, %%ecx\n\tshll $15, %%ecx\n\torl %%ecx, %0\n\t"
+
 static void run_tests(void)
 {
     uint32_t r, f, hi, lo, v;
