@@ -475,3 +475,11 @@ $(BUILD_DIR)/test_r5_signal: tests/unit/test_r5_signal.c $(G02_RUNTIME) $(HDRS)
 
 test-r5-signal: $(BUILD_DIR)/test_r5_signal ## Check signal frames, queues, process dispositions and wait status
 	timeout -k 5s 90s ./$<
+
+.PHONY: test-r5-vm
+check-full: test-r5-vm
+$(BUILD_DIR)/test_r5_vm: tests/unit/test_r5_vm.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-r5-vm: $(BUILD_DIR)/test_r5_vm ## Exercise file and anonymous remap, sharing, discard and rollback
+	timeout --kill-after=5s 30s ./$<
