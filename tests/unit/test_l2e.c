@@ -22,6 +22,7 @@
 #include "i686rt.h"
 #include "os/marshal.h"
 #include "os/structs_i386.h"
+#include "os/sys_misc_epoll.h"
 
 /* ------------------------------------------------------------------ */
 /* Harness                                                             */
@@ -40,12 +41,57 @@ static int g_fail;
         }                                                                    \
     } while (0)
 
+extern void i686_epoll_pack_guest(uint8_t *dst, const uint8_t *src, int n);
+extern void i686_epoll_unpack_guest(uint8_t *dst, const uint8_t *src, int n);
+
+/* Use native field assignment as an independent oracle for both the
+ * packed x86_64 and aligned arm64 event layouts. */
+static void t_epoll(void)
+{
+    i686_host_epoll_event_t host[3], back[3], clean[3];
+    uint8_t guest[36], expect[36];
+    const uint32_t ev[3] = {0x00000035u, 0x80000001u, 0x00000004u};
+    const uint64_t dat[3] = {
+        UINT64_C(0x1122334455667788), UINT64_C(0xfedcba9876543210),
+        UINT64_C(0x89abcdef13579bdf)
+    };
+
+    memset(host, 0xab, sizeof(host));
+    memset(clean, 0, sizeof(clean));
+    for (int i = 0; i < 3; ++i) {
+        host[i].events = clean[i].events = ev[i];
+        host[i].data.u64 = clean[i].data.u64 = dat[i];
+        memcpy(expect + 12 * i, &ev[i], 4);
+        memcpy(expect + 12 * i + 4, &dat[i], 8);
+    }
+    i686_epoll_pack_guest(guest, (const uint8_t *)host, 3);
+    CHECK(memcmp(guest, expect, sizeof(guest)) == 0);
+    CHECK(guest[0] == 0x35 && guest[4] == 0x88 && guest[5] == 0x77);
+
+    memset(back, 0xff, sizeof(back));
+    i686_epoll_unpack_guest((uint8_t *)back, expect, 3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(back[i].events == ev[i]);
+        CHECK(back[i].data.u64 == dat[i]);
+    }
+    CHECK(memcmp(back, clean, sizeof(back)) == 0); /* no padding leaks */
+}
+
+/* Standalone converter test without the mmap stub or syscall registry. */
+#ifdef I686_TEST_EPOLL_ONLY
+int main(void)
+{
+    t_epoll();
+    if (g_fail) return 1;
+    puts("L2E-EPOLL OK");
+    return 0;
+}
+#else
+
 /* Exports of src/os/sys_misc.c (no shared internal header exists — the
  * declarations mirror the definitions byte-for-byte). */
 extern void i686_fdset_g2h(uint8_t *host128, const uint8_t *guest, uint32_t n);
 extern void i686_fdset_h2g(uint8_t *guest, const uint8_t *host128, uint32_t n);
-extern void i686_epoll_pack_guest(uint8_t *dst, const uint8_t *src, int n);
-extern void i686_epoll_unpack_guest(uint8_t *dst, const uint8_t *src, int n);
 extern void i686_flock32_to_host(uint8_t *host32, const uint8_t *guest16);
 extern void i686_flock32_from_host(uint8_t *guest16, const uint8_t *host32);
 extern void i686_flock64_to_host(uint8_t *host32, const i686_flock64_t *g);
@@ -149,45 +195,6 @@ static void t_fdset(void)
     memset(back, 0xAA, sizeof back);
     i686_fdset_h2g(back, host, 0);
     CHECK(back[0] == 0xAA && back[1] == 0xAA && back[2] == 0xAA && back[3] == 0xAA);
-}
-
-/* ------------------------------------------------------------------ */
-/* epoll packing                                                       */
-/* ------------------------------------------------------------------ */
-
-static void t_epoll(void)
-{
-    uint8_t host[48], guest[36], back[48];
-    const uint32_t ev[3] = {0x00000035u, 0x80000001u, 0x00000004u};
-    const uint64_t dat[3] = {0x1122334455667788ull, 0ull, 0x00000000FFFFFFFFull};
-    uint8_t expect[36];
-
-    memset(host, 0, sizeof host);
-    for (int i = 0; i < 3; i++) {
-        memcpy(host + i * 16, &ev[i], 4);
-        memcpy(host + i * 16 + 8, &dat[i], 8);
-        /* inter-member padding must not leak into the guest copy */
-        memset(host + i * 16 + 4, 0xAB, 4);
-    }
-    memset(expect, 0, sizeof expect);
-    for (int i = 0; i < 3; i++) {
-        memcpy(expect + i * 12, &ev[i], 4);
-        memcpy(expect + i * 12 + 4, &dat[i], 8);
-    }
-
-    i686_epoll_pack_guest(guest, host, 3);
-    CHECK(memcmp(guest, expect, 36) == 0);
-    CHECK(guest[0] == (uint8_t)0x35 && guest[4] == (uint8_t)0x88 &&
-          guest[5] == (uint8_t)0x77);
-
-    memset(back, 0xFF, sizeof back);
-    i686_epoll_unpack_guest(back, guest, 3);
-    for (int i = 0; i < 3; i++) {
-        CHECK(memcmp(back + i * 16, host + i * 16, 4) == 0);  /* events */
-        CHECK(memcmp(back + i * 16 + 8, host + i * 16 + 8, 8) == 0); /* data */
-        CHECK(back[i * 16 + 4] == 0 && back[i * 16 + 5] == 0 &&
-              back[i * 16 + 6] == 0 && back[i * 16 + 7] == 0); /* pad */
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -614,3 +621,5 @@ int main(void)
     printf("L2E OK\n");
     return 0;
 }
+
+#endif /* I686_TEST_EPOLL_ONLY */

@@ -37,19 +37,20 @@ void i686_fdset_h2g(uint8_t *guest, const uint8_t *host128, uint32_t n)
     }
 }
 
-/* epoll events: 16-byte host stride -> 12-byte guest stride. */
+/* Linux packs epoll_event on x86_64 and aligns data on arm64.
+ * Use the native cookie offset and stride together in both directions. */
+#define EPOLL_DATA_OFFSET offsetof(i686_host_epoll_event_t, data)
 void i686_epoll_pack_guest(uint8_t *dst, const uint8_t *src, int n)
 {
     for (int i = 0; i < n; i++) {
         const uint8_t *h = src + (size_t)i * I686_HOST_EPOLL_SZ;
         uint8_t *g = dst + (size_t)i * 12u;
         wr_le32(g, rd_le32(h));
-        wr_le64(g + 4, rd_le64(h + 8));
+        wr_le64(g + 4, rd_le64(h + EPOLL_DATA_OFFSET));
     }
 }
 
-/* epoll events: 12-byte guest stride -> 16-byte host stride (tail and
- * inter-member padding zeroed). */
+/* Do not leak padding when constructing the host record. */
 void i686_epoll_unpack_guest(uint8_t *dst, const uint8_t *src, int n)
 {
     for (int i = 0; i < n; i++) {
@@ -57,7 +58,7 @@ void i686_epoll_unpack_guest(uint8_t *dst, const uint8_t *src, int n)
         uint8_t *h = dst + (size_t)i * I686_HOST_EPOLL_SZ;
         memset(h, 0, I686_HOST_EPOLL_SZ);
         wr_le32(h, rd_le32(g));
-        wr_le64(h + 8, rd_le64(g + 4));
+        wr_le64(h + EPOLL_DATA_OFFSET, rd_le64(g + 4));
     }
 }
 

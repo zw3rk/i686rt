@@ -26,6 +26,7 @@
 
 #include "dbt/aot/aot.h"
 #include "os/backend.h"
+#include "os/sys_misc_epoll.h"
 #include "vm/vm32.h"
 #include "vm/vm_file.h"
 
@@ -295,65 +296,91 @@ static void t_backend_sync(void)
     rt_host_worker_sync_destroy(&ws);
 }
 
-static void t_backend_futex(void)
+static int64_t elapsed_ns(struct timespec a, struct timespec b)
 {
-    _Atomic uint32_t cell = 0u;
-    rt_futex_key_t key;
-    struct timespec short_ts = { 0, 50000000L }; /* 50 ms */
-    int64_t rc;
-    memset(&key, 0, sizeof(key));
-    key.kind = RT_FUTEX_KEY_PRIVATE;
-    atomic_store(&cell, 7u);
-    rc = rt_host_futex_wait_bitset(&cell, &key, 8u, NULL, 0, 0, 0xFFFFFFFFu,
-                                   NULL, 0u);
-    CHECK(rc == (int64_t)-EAGAIN, "futex mismatch is EAGAIN");
-    rc = rt_host_futex_wait_bitset(&cell, &key, 7u, &short_ts, 0, 0,
-                                   0xFFFFFFFFu, NULL, 0u);
-    CHECK(rc == (int64_t)-ETIMEDOUT, "futex expiry is ETIMEDOUT");
-    rc = rt_host_futex_wake_bitset(&cell, &key, 1, 0xFFFFFFFFu);
-    CHECK(rc == 0, "futex wake ok");
+    return (b.tv_sec - a.tv_sec) * INT64_C(1000000000) + b.tv_nsec - a.tv_nsec;
 }
 
-#ifdef __APPLE__
-static _Atomic uint32_t s_wcell;
-static volatile int s_wwoke;
-
-static void *futex_waiter(void *arg)
+static void t_backend_futex(void)
 {
-    rt_futex_key_t *key = arg;
-    struct timespec long_ts = { 5, 0 };
-    int64_t rc = rt_host_futex_wait_bitset(&s_wcell, key, 100u, &long_ts, 0, 0,
-                                           0xFFFFFFFFu, NULL, 0u);
-    s_wwoke = (rc == 0 && atomic_load(&s_wcell) == 200u) ? 1 : -1;
+    _Atomic uint32_t cell = 7u;
+    rt_futex_key_t key = {.kind = RT_FUTEX_KEY_PRIVATE};
+    int64_t rc = rt_host_futex_wait_bitset(&cell, &key, 8u, NULL, 0, 0,
+                                            UINT32_MAX, NULL, 0u);
+    CHECK(rc == -11, "futex mismatch is Linux EAGAIN");
+    for (int mode = 0; mode < 3; ++mode) {
+        /* Relative duration, absolute monotonic, absolute realtime. */
+        struct timespec ts = {0, 0}, start, end;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start timer");
+        if (mode != 0)
+            CHECK(clock_gettime(mode == 2 ? CLOCK_REALTIME : CLOCK_MONOTONIC,
+                                &ts) == 0, "read absolute clock");
+        ts.tv_nsec += 50000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ++ts.tv_sec;
+            ts.tv_nsec -= 1000000000L;
+        }
+        rc = rt_host_futex_wait_bitset(&cell, &key, 7u, &ts, mode != 0,
+                                        mode == 2, UINT32_MAX, NULL, 0u);
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0, "end timer");
+        CHECK(rc == -110, "futex expiry is Linux ETIMEDOUT");
+        CHECK(elapsed_ns(start, end) >= 45000000, "50 ms wait must sleep");
+    }
+    for (long ns = 0; ns <= 1; ++ns) {
+        struct timespec ts = {0, ns};
+        rc = rt_host_futex_wait_bitset(&cell, &key, 7u, &ts, 0, 0,
+                                        UINT32_MAX, NULL, 0u);
+        CHECK(rc == -110, "zero and 1 ns durations are finite");
+    }
+    rc = rt_host_futex_wake_bitset(&cell, &key, 1, UINT32_MAX);
+    CHECK(rc == 0, "futex wake with no waiters");
+}
+
+struct wake_case {
+    _Atomic uint32_t cell;
+    rt_futex_key_t key;
+    int64_t result;
+};
+
+static void *futex_waker(void *arg)
+{
+    struct wake_case *w = arg;
+    struct timespec nap = {0, 50000000L};
+    while (nanosleep(&nap, &nap) < 0 && errno == EINTR) {}
+    atomic_store(&w->cell, 200u);
+    w->result = rt_host_futex_wake_bitset(&w->cell, &w->key, 1, UINT32_MAX);
     return NULL;
 }
 
 static void t_backend_futex_threaded(void)
 {
-    rt_futex_key_t key;
+    struct wake_case w = {.cell = 100u, .key.kind = RT_FUTEX_KEY_PRIVATE};
+    struct timespec ts = {5, 0}, start, end;
     pthread_t th;
-    struct timespec nap = { 0, 50000000L };
-    memset(&key, 0, sizeof(key));
-    key.kind = RT_FUTEX_KEY_PRIVATE;
-    atomic_store(&s_wcell, 100u);
-    s_wwoke = 0;
-    CHECK(pthread_create(&th, NULL, futex_waiter, &key) == 0,
-          "waiter spawns");
-    (void)nanosleep(&nap, NULL); /* let the waiter sleep */
-    atomic_store(&s_wcell, 200u);
-    CHECK(rt_host_futex_wake_bitset(&s_wcell, &key, 1, 0xFFFFFFFFu) == 0,
-          "threaded wake ok");
-    (void)pthread_join(th, NULL);
-    CHECK(s_wwoke == 1, "waiter woke with new value");
-}
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "wake timer");
+    int err = pthread_create(&th, NULL, futex_waker, &w);
+    CHECK(!err, "waker spawns");
+    if (err) return;
+    int64_t rc = rt_host_futex_wait_bitset(&w.cell, &w.key, 100u, &ts,
+                                           0, 0, UINT32_MAX, NULL, 0u);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0, "wake timer end");
+    CHECK(rc == 0 && atomic_load(&w.cell) == 200u, "waiter woke with new value");
+    CHECK(elapsed_ns(start, end) < INT64_C(5000000000), "wake before deadline");
+    CHECK(pthread_join(th, NULL) == 0, "waker joins");
+#ifdef __linux__
+    CHECK(w.result == 1, "Linux woke one waiter");
+#else
+    CHECK(w.result == 0, "Darwin wake succeeded");
 #endif
+}
 
 static void t_backend_epoll(void)
 {
     int64_t epfd = rt_host_epoll_create1(0);
     int fds[2] = { -1, -1 };
-    uint8_t evbuf[16];
-    uint8_t outbuf[16];
+    const uint64_t cookie = UINT64_C(0xfedcba9876543210);
+    i686_host_epoll_event_t event = {.events = 1, .data.u64 = cookie};
+    i686_host_epoll_event_t events[4] = {0};
     int64_t n;
     if (epfd < 0) {
         s_gap++;
@@ -361,19 +388,20 @@ static void t_backend_epoll(void)
         return;
     }
     CHECK(rt_host_pipe2(fds, 0) == 0, "pipe for epoll");
-    memset(evbuf, 0, sizeof(evbuf));
-    evbuf[0] = 0x01u; /* EPOLLIN on both backends */
-    memcpy(evbuf + 8, "DATA1234", 8u);
-    CHECK(rt_host_epoll_ctl(epfd, 1, fds[0], evbuf) == 0, "epoll add");
+    CHECK(rt_host_epoll_ctl(epfd, 1, fds[0], &event) == 0, "epoll add");
     CHECK(write(fds[1], "x", 1) == 1, "epoll stimulus");
-    n = rt_host_epoll_pwait(epfd, outbuf, 4, 2000, NULL, NULL, 0u);
+    n = rt_host_epoll_pwait(epfd, events, 4, 2000, NULL, NULL, 0u);
     CHECK(n >= 1, "epoll fires");
     if (n >= 1) {
-        CHECK(memcmp(outbuf + 8, "DATA1234", 8u) == 0, "epoll data round-trips");
+        CHECK((events[0].events & 1U) && events[0].data.u64 == cookie,
+              "epoll readable with exact 64-bit cookie");
     }
     CHECK(rt_host_epoll_ctl(epfd, 2, fds[0], NULL) == 0, "epoll del");
     (void)close(fds[0]);
     (void)close(fds[1]);
+#ifdef __linux__
+    (void)close((int)epfd);
+#endif
 }
 
 int main(void)
@@ -387,9 +415,7 @@ int main(void)
     t_backend_jit();
     t_backend_sync();
     t_backend_futex();
-#ifdef __APPLE__
     t_backend_futex_threaded();
-#endif
     t_backend_epoll();
     if (s_fail == 0 && s_gap == 0) {
         printf("U3-I686 OK (0 FAIL, 0 GAP)\n");

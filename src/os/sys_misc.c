@@ -34,22 +34,22 @@ static int64_t host_epoll_create(int size)
     return fixup((int64_t)epoll_create(size));
 }
 
-static int64_t host_epoll_ctl(int epfd, int op, int fd, uint8_t *host_ev16)
+static int64_t host_epoll_ctl(int epfd, int op, int fd, i686_host_epoll_event_t *events)
 {
-    return fixup((int64_t)epoll_ctl(epfd, op, fd, (struct epoll_event *)(void *)host_ev16));
+    return fixup((int64_t)epoll_ctl(epfd, op, fd, events));
 }
 
-static int64_t host_epoll_wait(int epfd, uint8_t *host_ev16, int maxevents,
+static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int maxevents,
                                int timeout_ms)
 {
-    return fixup((int64_t)epoll_wait(epfd, (struct epoll_event *)(void *)host_ev16,
+    return fixup((int64_t)epoll_wait(epfd, events,
                                      maxevents, timeout_ms));
 }
 
-static int64_t host_epoll_pwait(int epfd, uint8_t *host_ev16, int maxevents,
+static int64_t host_epoll_pwait(int epfd, i686_host_epoll_event_t *events, int maxevents,
                                 int timeout_ms, const uint8_t *mask8)
 {
-    return fixup((int64_t)epoll_pwait(epfd, (struct epoll_event *)(void *)host_ev16,
+    return fixup((int64_t)epoll_pwait(epfd, events,
                                       maxevents, timeout_ms,
                                       (const sigset_t *)(const void *)mask8));
 }
@@ -80,30 +80,30 @@ static int64_t host_epoll_create(int size)
     return i686_host_error(ENOSYS);
 }
 
-static int64_t host_epoll_ctl(int epfd, int op, int fd, uint8_t *host_ev16)
+static int64_t host_epoll_ctl(int epfd, int op, int fd, i686_host_epoll_event_t *events)
 {
     (void)epfd;
     (void)op;
     (void)fd;
-    (void)host_ev16;
+    (void)events;
     return i686_host_error(ENOSYS);
 }
 
-static int64_t host_epoll_wait(int epfd, uint8_t *host_ev16, int maxevents,
+static int64_t host_epoll_wait(int epfd, i686_host_epoll_event_t *events, int maxevents,
                                int timeout_ms)
 {
     (void)epfd;
-    (void)host_ev16;
+    (void)events;
     (void)maxevents;
     (void)timeout_ms;
     return i686_host_error(ENOSYS);
 }
 
-static int64_t host_epoll_pwait(int epfd, uint8_t *host_ev16, int maxevents,
+static int64_t host_epoll_pwait(int epfd, i686_host_epoll_event_t *events, int maxevents,
                                 int timeout_ms, const uint8_t *mask8)
 {
     (void)epfd;
-    (void)host_ev16;
+    (void)events;
     (void)maxevents;
     (void)timeout_ms;
     (void)mask8;
@@ -430,7 +430,7 @@ static int64_t r_epoll_ctl(i686_ctx_t *ctx)
 {
     uint32_t op = ctx->gpr[I686_REG_ECX];
     uint32_t ev_va = ctx->gpr[I686_REG_ESI];
-    uint8_t host_ev[I686_HOST_EPOLL_SZ] = {0};
+    i686_host_epoll_event_t host_ev = {0};
     uint8_t guest_ev[12];
     int opv;
 
@@ -452,22 +452,22 @@ static int64_t r_epoll_ctl(i686_ctx_t *ctx)
     if (opv != I686_EPOLL_CTL_DEL) {
         int e = i686_copy_from_guest(ctx, guest_ev, ev_va, sizeof(guest_ev));
         if (e != 0) return e;
-        i686_epoll_unpack_guest(host_ev, guest_ev, 1);
+        i686_epoll_unpack_guest((uint8_t *)&host_ev, guest_ev, 1);
     }
     return host_epoll_ctl((int)ctx->gpr[I686_REG_EBX], opv,
-                          (int)ctx->gpr[I686_REG_EDX], host_ev);
+                          (int)ctx->gpr[I686_REG_EDX], &host_ev);
 }
 
 static int64_t do_epoll_wait(i686_ctx_t *ctx, uint32_t epfd, uint32_t ev_va,
                              uint32_t maxevents, int32_t timeout_ms,
                              uint32_t mask_va, uint32_t sigsetsize)
 {
-    uint8_t *host_arr = NULL;
+    i686_host_epoll_event_t *host_arr = NULL;
     uint8_t *guest_arr = NULL;
     uint8_t mask8[8];
     int64_t r;
 
-    if ((int32_t)maxevents <= 0 || maxevents > (0x7FFFFFFFu / 16u)) {
+    if ((int32_t)maxevents <= 0 || maxevents > (INT32_MAX / I686_HOST_EPOLL_SZ)) {
         return -EINVAL;
     }
     if (mask_va != 0u) {
@@ -480,7 +480,7 @@ static int64_t do_epoll_wait(i686_ctx_t *ctx, uint32_t epfd, uint32_t ev_va,
         }
     }
 
-    host_arr = (uint8_t *)malloc((size_t)maxevents * I686_HOST_EPOLL_SZ);
+    host_arr = malloc((size_t)maxevents * I686_HOST_EPOLL_SZ);
     if (host_arr == NULL) {
         return -ENOMEM;
     }
@@ -496,7 +496,7 @@ static int64_t do_epoll_wait(i686_ctx_t *ctx, uint32_t epfd, uint32_t ev_va,
             free(host_arr);
             return -ENOMEM;
         }
-        i686_epoll_pack_guest(guest_arr, host_arr, (int)r);
+        i686_epoll_pack_guest(guest_arr, (const uint8_t *)host_arr, (int)r);
         {
             int e = i686_copy_to_guest(ctx, ev_va, guest_arr, (size_t)r * 12u);
             if (e != 0) {

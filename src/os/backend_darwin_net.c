@@ -16,6 +16,8 @@
 
 #include "os/host_errno.h"
 #include "os/backend.h"
+#include "os/backend_futex_time.h"
+#include "os/sys_misc_epoll.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -53,14 +55,6 @@ extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #define I686_EPOLL_CTL_DEL 2
 #define I686_EPOLL_CTL_MOD 3
 #define I686_EPOLL_MAX 64
-
-typedef struct {
-    uint32_t events;
-    uint32_t pad;
-    uint64_t data;
-} i686_epoll_event_t;
-
-_Static_assert(sizeof(i686_epoll_event_t) == 16, "epoll_event is 16 bytes");
 
 typedef struct {
     int used;
@@ -358,7 +352,7 @@ int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
                           const void *linux_epoll_event)
 {
     i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
-    const i686_epoll_event_t *ev = linux_epoll_event;
+    const i686_host_epoll_event_t *ev = linux_epoll_event;
     i686_epoll_slot_t *slot;
     struct kevent kev[2];
     int n = 0;
@@ -383,7 +377,7 @@ int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
         slot->used = 1;
         slot->fd = fd;
         slot->events = ev->events;
-        slot->data = ev->data;
+        slot->data = ev->data.u64;
     } else if (op == I686_EPOLL_CTL_MOD) {
         if (ev == NULL) {
             return -EINVAL;
@@ -393,7 +387,7 @@ int64_t rt_host_epoll_ctl(int64_t epfd, int op, int fd,
             return -ENOENT;
         }
         slot->events = ev->events;
-        slot->data = ev->data;
+        slot->data = ev->data.u64;
     } else if (op == I686_EPOLL_CTL_DEL) {
         slot = epoll_find(set, fd);
         if (slot == NULL) {
@@ -427,7 +421,7 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
                             rt_worker_sync_t *ws, uint32_t expected_seq)
 {
     i686_epoll_set_t *set = (i686_epoll_set_t *)(intptr_t)epfd;
-    i686_epoll_event_t *out = linux_epoll_events_out;
+    i686_host_epoll_event_t *out = linux_epoll_events_out;
     struct kevent evts[I686_EPOLL_MAX];
     struct timespec ts;
     struct timespec *tsp = NULL;
@@ -473,13 +467,38 @@ int64_t rt_host_epoll_pwait(int64_t epfd, void *linux_epoll_events_out,
             out[got].events |= re & (I686_EPOLLERR | I686_EPOLLHUP);
         }
         out[got].pad = 0u;
-        out[got].data = slot->data;
+        out[got].data.u64 = slot->data;
         got++;
     }
     if (!lease_valid(ws, expected_seq)) {
         return -EINTR;
     }
     return (int64_t)got;
+}
+
+/* A zero ulock duration means forever. Distinguish expiry before the
+ * syscall and round every positive fraction up to a full microsecond. */
+static int futex_remaining_us(clockid_t clk, const struct timespec *deadline,
+                              uint32_t *us)
+{
+    struct timespec now;
+    if (clock_gettime(clk, &now) != 0) return i686_host_error(errno);
+    if (deadline->tv_sec < now.tv_sec ||
+        (deadline->tv_sec == now.tv_sec && deadline->tv_nsec <= now.tv_nsec))
+        return i686_host_error(ETIMEDOUT);
+    uint64_t sec = (uint64_t)deadline->tv_sec - (uint64_t)now.tv_sec;
+    long ns = deadline->tv_nsec - now.tv_nsec;
+    if (ns < 0) {
+        --sec;
+        ns += 1000000000L;
+    }
+    if (sec > UINT32_MAX / 1000000U) {
+        *us = UINT32_MAX;
+    } else {
+        uint64_t duration = sec * 1000000U + (uint64_t)(ns + 999L) / 1000U;
+        *us = duration > UINT32_MAX ? UINT32_MAX : (uint32_t)duration;
+    }
+    return 0;
 }
 
 int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
@@ -490,62 +509,40 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
                                   uint32_t bitset, rt_worker_sync_t *ws,
                                   uint32_t expected_seq)
 {
-    uint32_t timeout_us = 0u;
-    int have_timeout = 0;
-    int rc;
+    struct timespec deadline;
+    clockid_t clk = clock_realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     (void)key;
-    (void)bitset;
-    if (ws != NULL && atomic_load(&ws->sig_seq) != expected_seq) {
-        return -EINTR;
-    }
-    if (atomic_load(pinned_host_uaddr) != host_endian_val) {
+    if (!bitset) return -EINVAL;
+    if (!lease_valid(ws, expected_seq)) return -EINTR;
+    if (atomic_load(pinned_host_uaddr) != host_endian_val)
         return i686_host_error(EAGAIN);
+    if (timeout) {
+        int err = futex_deadline(timeout, is_abs_timeout, clk, &deadline);
+        if (err) return err;
     }
-    if (timeout != NULL) {
-        if (is_abs_timeout != 0) {
-            struct timespec now;
-            clockid_t clk =
-                (clock_realtime != 0) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-            uint64_t target;
-            uint64_t cur;
-            clock_gettime(clk, &now);
-            target = (uint64_t)timeout->tv_sec * 1000000u +
-                     (uint64_t)timeout->tv_nsec / 1000u;
-            cur = (uint64_t)now.tv_sec * 1000000u +
-                  (uint64_t)now.tv_nsec / 1000u;
-            if (target <= cur) {
-                return i686_host_error(ETIMEDOUT);
+    for (;;) {
+        uint32_t timeout_us = 0;
+        if (timeout) {
+            int err = futex_remaining_us(clk, &deadline, &timeout_us);
+            if (err) return err;
+        }
+        if (ws) {
+            atomic_store(&ws->ulock_wait_addr, (uintptr_t)pinned_host_uaddr);
+            if (!lease_valid(ws, expected_seq)) {
+                atomic_store(&ws->ulock_wait_addr, 0u);
+                return -EINTR;
             }
-            target -= cur;
-            timeout_us = (target > 0xFFFFFFEu) ? 0xFFFFFFEu : (uint32_t)target;
-        } else {
-            uint64_t us = (uint64_t)timeout->tv_sec * 1000000u +
-                          (uint64_t)timeout->tv_nsec / 1000u;
-            timeout_us = (us > 0xFFFFFFEu) ? 0xFFFFFFEu : (uint32_t)us;
         }
-        have_timeout = 1;
+        int rc = __ulock_wait(I686_UL_COMPARE_AND_WAIT, (void *)pinned_host_uaddr,
+                              host_endian_val, timeout_us);
+        int error = errno;
+        if (ws) atomic_store(&ws->ulock_wait_addr, 0u);
+        if (!lease_valid(ws, expected_seq)) return -EINTR;
+        if (rc >= 0) return 0;
+        /* Long waits may need several bounded ulock intervals. */
+        if (timeout && error == ETIMEDOUT) continue;
+        return i686_host_error(error);
     }
-    if (ws != NULL) {
-        atomic_store(&ws->ulock_wait_addr, (uintptr_t)pinned_host_uaddr);
-    }
-    rc = __ulock_wait(I686_UL_COMPARE_AND_WAIT, (void *)pinned_host_uaddr,
-                      host_endian_val, have_timeout ? timeout_us : 0u);
-    if (ws != NULL) {
-        atomic_store(&ws->ulock_wait_addr, 0u);
-    }
-    if (rc >= 0) {
-        if (ws != NULL && atomic_load(&ws->sig_seq) != expected_seq) {
-            return -EINTR;
-        }
-        return 0;
-    }
-    if (errno == ETIMEDOUT) {
-        return i686_host_error(ETIMEDOUT);
-    }
-    if (errno == EINTR) {
-        return -EINTR;
-    }
-    return (int64_t)i686_host_error(errno);
 }
 
 int64_t rt_host_futex_wake_bitset(_Atomic uint32_t *pinned_host_uaddr,

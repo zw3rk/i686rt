@@ -20,6 +20,7 @@
 #include "marshal.h"
 #include "structs_i386.h"
 #include "syscalls_i386.h"
+#include "sys_misc_epoll.h"
 
 /* Canonical guest<->host O_ flag map (I686_O_* / HOST_O_*).  Included
  * for the sys_misc converters so both sys_pass_fs.c and sys_misc_conv.c
@@ -37,7 +38,6 @@
 #include <poll.h>
 
 #ifdef __linux__
-#include <sys/epoll.h>
 #include <sys/sysinfo.h>
 #endif
 
@@ -203,23 +203,11 @@ _Static_assert(I686_GO_DIRECTORY == I686_HO_DIRECT, "DIRECTORY/DIRECT swap");
 #define I686_FD_SETSIZE 1024u
 #define I686_FD_BYTES   128u
 
-#define I686_HOST_EPOLL_SZ  16u
+#define I686_HOST_EPOLL_SZ  sizeof(i686_host_epoll_event_t)
 #define I686_HOST_FLOCK_SZ  32u
 #define I686_HOST_SYSINFO_SZ 112u
 
 #ifdef __linux__
-#if defined(__aarch64__)
-_Static_assert(sizeof(struct epoll_event) == I686_HOST_EPOLL_SZ,
-               "host epoll_event layout");
-_Static_assert(offsetof(struct epoll_event, data) == 8, "host epoll data @8");
-#else
-_Static_assert(sizeof(struct epoll_event) == 12u,
-               "host epoll_event layout (x86 packed)");
-_Static_assert(offsetof(struct epoll_event, data) == 4,
-               "host epoll data @4 (x86 packed)");
-#undef I686_HOST_EPOLL_SZ
-#define I686_HOST_EPOLL_SZ 12u
-#endif
 _Static_assert(sizeof(struct flock) == I686_HOST_FLOCK_SZ, "host flock layout");
 _Static_assert(offsetof(struct flock, l_start) == 8, "host flock l_start @8");
 _Static_assert(offsetof(struct flock, l_len) == 16, "host flock l_len @16");

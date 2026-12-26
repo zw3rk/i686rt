@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "os/backend.h"
+#include "os/backend_futex_time.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -451,8 +452,7 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
                                   uint32_t expected_seq)
 {
     int op = I686_FUTEX_WAIT_BITSET | I686_FUTEX_PRIVATE_FLAG;
-    struct timespec rel;
-    struct timespec now;
+    struct timespec deadline;
     long rc;
     (void)key;
     if (!lease_valid(ws, expected_seq)) {
@@ -462,23 +462,12 @@ int64_t rt_host_futex_wait_bitset(_Atomic uint32_t *pinned_host_uaddr,
         return -EAGAIN;
     }
     if (timeout != NULL) {
-        if (is_abs_timeout != 0) {
-            clockid_t clk = (clock_realtime != 0) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-            clock_gettime(clk, &now);
-            rel.tv_sec = timeout->tv_sec - now.tv_sec;
-            rel.tv_nsec = timeout->tv_nsec - now.tv_nsec;
-            if (rel.tv_nsec < 0) {
-                rel.tv_sec--;
-                rel.tv_nsec += 1000000000L;
-            }
-            if (rel.tv_sec < 0) {
-                return -ETIMEDOUT;
-            }
-            timeout = &rel;
-        }
-        if (clock_realtime != 0) {
-            op |= I686_FUTEX_CLOCK_REALTIME;
-        }
+        /* FUTEX_WAIT_BITSET always takes an absolute timeout. */
+        clockid_t clk = clock_realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+        int err = futex_deadline(timeout, is_abs_timeout, clk, &deadline);
+        if (err) return err;
+        timeout = &deadline;
+        if (clock_realtime) op |= I686_FUTEX_CLOCK_REALTIME;
     }
     rc = syscall(SYS_futex, pinned_host_uaddr, op, host_endian_val, timeout,
                  NULL, bitset);
