@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "x86/decode.h"
+#include "os/host_bridge.h"
 
 #define SEG_NONE 0xffU
 #define REG_NONE I686_REG_NONE
@@ -53,9 +54,8 @@ static uint8_t eff_default16(const i686_ctx_t *ctx)
 
 static uint8_t fetch8(i686_ctx_t *ctx, uint32_t va)
 {
-    const volatile uint8_t *p =
-        (const volatile uint8_t *)i686_guest_ptr(ctx, va);
-    return *p;
+    if (ctx->bridge) i686_bridge_access(ctx, va, 1, A32H_DFAULT_EXEC);
+    return *(const volatile uint8_t *)i686_guest_ptr(ctx, va);
 }
 
 /* 8-bit register file mapping: 0..3 = AL,CL,DL,BL (low bytes of
@@ -182,6 +182,12 @@ static uint32_t mem_load(i686_ctx_t *ctx, uint32_t va, unsigned width)
            ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
 }
 
+static uint32_t fetch_n(i686_ctx_t *ctx, uint32_t va, unsigned n)
+{
+    if (ctx->bridge) i686_bridge_access(ctx, va, n, A32H_DFAULT_EXEC);
+    return mem_load(ctx, va, n);
+}
+
 static void mem_store(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val)
 {
     volatile uint8_t *p = (volatile uint8_t *)i686_guest_ptr(ctx, va);
@@ -282,7 +288,7 @@ static int decode_modrm(i686_ctx_t *ctx, uint32_t *pc, x86_insn_t *out,
                 if (!code_ok(*pc, eip, 4u)) {
                     return -1;
                 }
-                out->ea_disp = mem_load(ctx, cs_base + *pc, 4);
+                out->ea_disp = fetch_n(ctx, cs_base + *pc, 4);
                 *pc += 4;
             } else {
                 out->ea_base = base_map[base]; /* SIB base 4 = ESP */
@@ -292,7 +298,7 @@ static int decode_modrm(i686_ctx_t *ctx, uint32_t *pc, x86_insn_t *out,
             if (!code_ok(*pc, eip, 4u)) {
                 return -1;
             }
-            out->ea_disp = mem_load(ctx, cs_base + *pc, 4);
+            out->ea_disp = fetch_n(ctx, cs_base + *pc, 4);
             *pc += 4;
         } else {
             out->ea_base = base_map[out->modrm_rm]; /* rm 4 never reaches here */
@@ -307,7 +313,7 @@ static int decode_modrm(i686_ctx_t *ctx, uint32_t *pc, x86_insn_t *out,
             if (!code_ok(*pc, eip, 4u)) {
                 return -1;
             }
-            out->ea_disp = mem_load(ctx, cs_base + *pc, 4);
+            out->ea_disp = fetch_n(ctx, cs_base + *pc, 4);
             *pc += 4;
         }
     } else {
@@ -325,7 +331,7 @@ static int decode_modrm(i686_ctx_t *ctx, uint32_t *pc, x86_insn_t *out,
             if (!code_ok(*pc, eip, 2u)) {
                 return -1;
             }
-            out->ea_disp = mem_load(ctx, cs_base + *pc, 2);
+            out->ea_disp = fetch_n(ctx, cs_base + *pc, 2);
             *pc += 2;
         } else {
             out->ea_base = base16[out->modrm_rm];
@@ -342,7 +348,7 @@ static int decode_modrm(i686_ctx_t *ctx, uint32_t *pc, x86_insn_t *out,
             if (!code_ok(*pc, eip, 2u)) {
                 return -1;
             }
-            out->ea_disp = mem_load(ctx, cs_base + *pc, 2);
+            out->ea_disp = fetch_n(ctx, cs_base + *pc, 2);
             *pc += 2;
         }
     }
@@ -421,6 +427,18 @@ static int far_op_decode(i686_ctx_t *ctx, uint8_t b1, uint8_t b2,
     unsigned o = (out->pfx_opsize != 0U) ? 2u : 4u; /* effective bytes */
 
     switch (key) {
+    case 0x0F00u: case 0x0F02u: case 0x0F03u:
+        if (decode_modrm(ctx, pc, out, cs_base, eip) != 0) return -1;
+        if (b2 == 0 && out->modrm_reg != 4 && out->modrm_reg != 5) return -1;
+        out->op = b2 == 2 ? I686_OP7_LAR : b2 == 3 ? I686_OP7_LSL :
+                  out->modrm_reg == 4 ? I686_OP7_VERR : I686_OP7_VERW;
+        break;
+    case 0xCAu:
+        if (!code_ok(*pc, eip, 2u)) return -1;
+        out->imm = fetch_n(ctx, cs_base + *pc, 2);
+        *pc += 2;
+        out->op = I686_OP7_RETF;
+        break;
     case 0x17u: /* POP SS */
         out->op = I686_OP7_POP_SS;
         break;
@@ -436,9 +454,9 @@ static int far_op_decode(i686_ctx_t *ctx, uint8_t b1, uint8_t b2,
         if (!code_ok(*pc, eip, o) || !code_ok(*pc + o, eip, 2u)) {
             return -1;
         }
-        out->far_off = mem_load(ctx, cs_base + *pc, o);
+        out->far_off = fetch_n(ctx, cs_base + *pc, o);
         *pc += o;
-        out->far_sel = (uint16_t)mem_load(ctx, cs_base + *pc, 2);
+        out->far_sel = (uint16_t)fetch_n(ctx, cs_base + *pc, 2);
         *pc += 2;
         out->imm = out->far_off;
         out->imm_size = (uint8_t)(o + 2u);
@@ -737,6 +755,12 @@ prefixes_done:;
         if (decode_modrm(ctx, &pc, out, cs_base, eip) != 0) {
             return -1;
         }
+        if (b1 == 0xff && (out->modrm_reg == 3 || out->modrm_reg == 5)) {
+            if (out->modrm_mod == 3) return -1;
+            out->op = out->modrm_reg == 3 ? I686_OP7_CALLF : I686_OP7_JMPF;
+            out->len = (uint8_t)(pc - eip);
+            return 0;
+        }
         g = group_lookup(b1 == 0x0fU, b1 == 0x0fU ? b2 : b1);
         if (g == NULL || g->reg[out->modrm_reg] == I686_OP_INVALID) {
             return -1;
@@ -789,7 +813,7 @@ prefixes_done:;
         out->ea_has = 1;
         out->ea_base = REG_NONE;
         out->ea_index = REG_NONE;
-        out->ea_disp = mem_load(ctx, cs_base + pc, w);
+        out->ea_disp = fetch_n(ctx, cs_base + pc, w);
         pc += w;
     }
 
@@ -834,7 +858,7 @@ prefixes_done:;
             if (!code_ok(pc, eip, 2u)) {
                 return -1;
             }
-            v = mem_load(ctx, cs_base + pc, 2);
+            v = fetch_n(ctx, cs_base + pc, 2);
             vsz = 2;
             break;
         case I686_OPND_I32:
@@ -843,7 +867,7 @@ prefixes_done:;
             if (!code_ok(pc, eip, w)) {
                 return -1;
             }
-            v = mem_load(ctx, cs_base + pc, w);
+            v = fetch_n(ctx, cs_base + pc, w);
             vsz = w;
             break;
         case I686_OPND_REL8:

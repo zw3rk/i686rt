@@ -59,8 +59,8 @@ typedef struct {
 
 _Static_assert(sizeof(dbt_mem_site_t) == 24, "dbt_mem_site_t must be 24 bytes");
 
-/* AOT cache format version (v1 for the Class-A rollout). */
-#define I686_AOT_VERSION 1u
+/* AOT cache format version (v2 adds a personality and ABI key). */
+#define I686_AOT_VERSION 2u
 #define I686_AOT_MAGIC 0x49363836414f5401ULL /* "I686AOT\x01" */
 
 /* Serialized block header (all offsets relative, position-independent). */
@@ -72,6 +72,9 @@ typedef struct {
     uint32_t site_count;   /* dbt_mem_site_t records after the code */
     uint32_t insn_len;     /* faulting guest insn length for NPC_SEQUENTIAL */
     uint32_t crc32;        /* integrity over code + sites (IEEE) */
+    uint32_t personality; /* I686_LINUX, I686_OS2 or I686_HAIKU_X86GCC2 */
+    uint32_t reserved;
+    uint64_t abi_hash;
 } i686_aot_block_hdr_t;
 
 /* In-memory site ring for the running translator (v1: fixed ring; the
@@ -118,11 +121,21 @@ size_t i686_aot_write_block(uint8_t *buf, size_t cap, uint32_t guest_base,
                             const uint8_t *code, size_t code_len,
                             const dbt_mem_site_t *sites, size_t site_count,
                             uint32_t insn_len);
+size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
+                            uint8_t *buf, size_t cap, uint32_t guest_base,
+                            const uint8_t *code, size_t code_len,
+                            const dbt_mem_site_t *sites, size_t site_count,
+                            uint32_t insn_len);
 
 /* Parse + verify one block. Returns bytes consumed, 0 on any error
  * (bad magic/version/crc/truncation: the entry is rejected, never
  * partially applied — mutation rejection per Wave U6). */
 size_t i686_aot_read_block(const uint8_t *buf, size_t len,
+                           i686_aot_block_hdr_t *out_hdr,
+                           const uint8_t **out_code,
+                           const dbt_mem_site_t **out_sites);
+size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
+                            const uint8_t *buf, size_t len,
                            i686_aot_block_hdr_t *out_hdr,
                            const uint8_t **out_code,
                            const dbt_mem_site_t **out_sites);

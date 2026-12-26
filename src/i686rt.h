@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "a32host.h" /* vendored, byte-identical to a32rt's (D14) */
+#include "a32host.h" /* vendored from rt-series */
 
 /* x86 GPR indices in hardware encoding order (ModRM reg/rm numbering). */
 #define I686_REG_EAX 0U
@@ -66,6 +66,8 @@
 #define I686_VM_REGIME_A1 1U /* H == 4096: direct 4 GiB window [x20, wAddr, uxtw] */
 #define I686_VM_REGIME_A2 2U /* H > 4096: direct window (x20 = G) + 4K sub-page mirrors */
 
+enum { I686_LINUX, I686_OS2, I686_HAIKU_X86GCC2 };
+
 /* Block exit reasons (engines return to the dispatcher via ctx->exit_reason). */
 #define I686_EXIT_NONE    0U
 #define I686_EXIT_BRANCH  1U /* jcc/jmp/call/ret/loop taken to ctx->exit_dest */
@@ -73,6 +75,7 @@
 #define I686_EXIT_UNDEF   3U /* undecodable insn: interpreter single-step (D2) */
 #define I686_EXIT_FAULT   4U /* guest memory fault; ctx->fault_addr set */
 #define I686_EXIT_TRAP    5U /* int3/int1 debug trap */
+#define I686_EXIT_SVC     7U /* external service, EIP at instruction */
 #define I686_EXIT_HLT     6U /* guest executed hlt (diagnostic stop) */
 
 /* Architectural limits, cache capacities, page/window constants (D4, E04). */
@@ -300,6 +303,11 @@ typedef struct i686_ctx {
      * C-only tail: extend at end only. */
     uint64_t sig_pselect_oldmask;
     uint32_t sig_pselect_oldmask_valid;
+
+    /* External execution is opt-in. No host callbacks in Linux clones. */
+    struct i686_bridge *bridge;
+    uint32_t personality;
+    uint64_t aot_personality_hash;
 } i686_ctx_t;
 
 /* ABI-locked offsets (src/trampoline.S, Phase 3, must agree). */

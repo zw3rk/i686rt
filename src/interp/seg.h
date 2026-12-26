@@ -65,6 +65,7 @@ typedef struct i686_desc {
 #define I686_DESC_PRESENT 0x1u
 #define I686_DESC_G       0x2u
 #define I686_DESC_SYSTEM  0x4u
+#define I686_DESC_HOST_GATE 0x10u
 #define I686_DESC_USEABLE 0x8u
 
 /* Fault codes (header comment; F_-prefixed, see above). */
@@ -86,10 +87,14 @@ typedef struct i686_segstate {
     /* Bump generation: changed whenever any descriptor that affects
      * decoding (CS class) changes; engines re-check eligibility. */
     uint32_t gen;
+    uint32_t features; /* BOOT policy shared by threads using this LDT */
+    uint32_t host_generation;
+    uint16_t gate_id[I686_LDT_ENTRIES];
 } i686_segstate_t;
 
 /* --- seg.c (L7a) ------------------------------------------------------- */
 
+void i686_seg_exec_reset_tls(i686_ctx_t *ctx);
 void i686_seg_init(i686_ctx_t *ctx); /* allocates + flat defaults */
 
 /* Decode a selector: TI/dpl/RPL; table=0 GDT (TLS slots + flat 4/5),
@@ -105,6 +110,9 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel);
 
 /* Flat-cs predicate for engines (D8): true iff CS selector is a flat
  * 32-bit code descriptor (the ELF process initial state). */
+bool i686_seg_dbt_eligible(const i686_ctx_t *ctx);
+bool i686_seg_tile(uint32_t flat, uint16_t *sel, uint16_t *offset);
+void i686_seg_check_data(i686_ctx_t *, uint8_t, uint32_t, unsigned, unsigned);
 bool i686_seg_flat_cs(const i686_ctx_t *ctx);
 
 /* R7-43: instruction-specific alignment check (#GP(0) via the seg
@@ -115,14 +123,14 @@ void i686_seg_check_align(i686_ctx_t *ctx, uint32_t linear,
 
 /* --- h_seg.c far transfers (L7a) ---------------------------------------
 
-   All return I686_SEG_* or I686_SEG_OK; on OK the handlers advance
+   Return an interpreter exit reason or I686_INTERP_CONTINUE; on OK the handlers advance
    EIP/ESP themselves per instruction width.  offset/next_eip semantics
    follow the SDM; iret in v86 mode is NOT routed here (v86 owns it). */
 
 int i686_far_call(i686_ctx_t *ctx, uint16_t sel, uint32_t off,
                   uint32_t next_eip);
 int i686_far_jmp(i686_ctx_t *ctx, uint16_t sel, uint32_t off);
-int i686_far_ret(i686_ctx_t *ctx, unsigned insn_bytes, bool operand32);
+int i686_far_ret(i686_ctx_t *ctx, unsigned discard, bool operand32);
 /* int N in non-flat/16-bit code: resolvable fault delivery (guest
  * SIGSEGV trapno 13, IP at the int) unless v86 (v86 owns int). */
 int i686_far_int_fault(i686_ctx_t *ctx, uint8_t vec);

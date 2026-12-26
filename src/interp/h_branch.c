@@ -214,7 +214,7 @@ static int h_ret_iw(i686_ctx_t *ctx, const x86_insn_t *insn)
     uint32_t target = stack_pop(ctx, width);
 
     /* imm (I16, zero-extended) adjusts ESP only after the pop. */
-    ctx->gpr[I686_REG_ESP] += insn->imm;
+    stack_set_sp(ctx, stack_get_sp(ctx) + insn->imm);
     set_eip(ctx, target, width);
     return I686_INTERP_CONTINUE;
 }

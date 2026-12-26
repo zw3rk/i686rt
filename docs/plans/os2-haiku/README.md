@@ -21,12 +21,11 @@ concluding. `i686rt` never routes `EM_386` through `hl`'s Rosetta path
 
 ## What `i686rt` Already Implements (grounded)
 
-All claims below are verified against the current tree; anything else is
-goal work listed in the cards that follow.
+The Linux baseline and the external CPU bridge share the same segment model.
 
 | Capability | Location | Status |
 |---|---|---|
-| 8192-entry LDT shadow + free bitmap, entries `0..31` pre-reserved (Wine policy) | [`seg.c`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.c), [`seg.h`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.h) | Done |
+| 8192-entry LDT shadow + free bitmap, entries `0..31` pre-reserved under Linux (Wine policy) | [`seg.c`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.c), [`seg.h`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.h) | Done |
 | `i686_segstate_t` (`ldt[8192]`, 3 GDT TLS slots 6/7/8, `gen`) | [`seg.h`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.h) | Done |
 | Selector decode + `i686_seg_load` validation (null, CS/SS/data classes, DPL/RPL); system descriptors fault | [`seg.c`](/Users/angerman/Projects/zw3rk/i686rt/src/interp/seg.c) | Done |
 | `CS.D=0` 16-bit decode (`cs_d` defaults, `66`/`67` XOR normalize), CS-relative fetch, 16-bit EA wraps mod 64K before `seg_base` is added | [`decode.c`](/Users/angerman/Projects/zw3rk/i686rt/src/x86/decode.c) | Done |
@@ -37,14 +36,26 @@ goal work listed in the cards that follow.
 | Inline AArch64 DBT `FS`/`GS` flat bases: runtime-loaded from `ctx->seg_base[]`, never folded at emit time (late `set_thread_area` stays correct) | `src/dbt/emit_exit.c`, `src/dbt/emit_mov_ext.c` | Done |
 | Unknown opcodes decode INVALID → `UNDEF`, never assert (D2) | [`decode.c`](/Users/angerman/Projects/zw3rk/i686rt/src/x86/decode.c) | Done |
 
-**Explicitly not yet implemented** (owned by the cards below):
-`LAR`/`LSL`/`VERR`/`VERW` (`0F 02`/`0F 03` and the `0F 00`/`0F 01`
-groups are table-excluded in `src/x86/insn_tab.h`); 80286/386 call gates
-(`i686_seg_load` rejects system descriptors, and the `seg.h`
-`i686_far_call`/`i686_far_jmp`/`i686_far_ret`/`i686_far_int_fault`
-entry points are declared but have no definitions — far transfers run
-through the static `h_seg_*` handlers); unreserving LDT `0..31`;
-tiled-selector synthesis; `INT 0x63`; per-personality AOT keys.
+## Running the CPU bridge
+
+On AArch64 Linux with a musl toolchain, `make i686rt-slim CC=gcc` builds
+`_build/i686rt-slim` as an entry point to the static PIE. It takes no
+guest pathname. The equivalent explicit invocation is `_build/i686rt --g02-x86`.
+Both use the negotiated `/dev/a32host` BOOT image. Set `I686RT_ENGINE`
+to `interp` or `dbt`. A missing provider, a missing G02 capability or
+`I686RT_HOST=none` makes the external entry point fail closed.
+
+`make test-g02` needs no device. It links the runtime against the synchronous
+mock in `tests/unit/test_g02.c`. On AArch64 the harness uses `--difftest`
+to compare the two engines at service exits. Guest calls through 386 and
+286 gates stay at CPL 3. The host receives checked copies of up to 31
+words or dwords for host-marked gates. Other vectors cover `FS` and `GS`,
+`INT 0x81`, `INT 0x63`, `SYSENTER`, descriptor queries, stack wrap, faults,
+SMC invalidation and AOT block isolation. The x86_64 host target is
+interpreter-only.
+
+Use `sh tests/parity_suite.sh` on Darwin with the existing Linux fixtures.
+It runs `make check build-darwin` in one invocation so the U3 checks run once.
 
 ## Goal Cards Touching `i686rt`
 

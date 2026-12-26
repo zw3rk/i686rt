@@ -26,6 +26,7 @@
 #include "dbt/emit.h"
 #include "dbt/engine_internal.h"
 #include "interp/interp.h"
+#include "interp/seg.h"
 
 extern uint64_t i686_fault_host_pc(void);
 
@@ -72,10 +73,7 @@ static __thread size_t s_graveyard_n;
 
 static __thread uint64_t s_last_remap_ga = UINT64_C(0xFFFFFFFFFFFFFFFF);
 static __thread volatile sig_atomic_t s_in_dbt_step;
-static __thread uint32_t s_step_esp;
-static __thread uint32_t s_step_ebp;
-static __thread uint32_t s_step_eip;
-static __thread uint32_t s_step_eflags;
+static __thread uint32_t s_step_esp, s_step_ebp, s_step_eip, s_step_eflags;
 static __thread uint32_t s_step_lazy[6];
 
 void dbt_graveyard_push(uint8_t *code, size_t cap)
@@ -290,6 +288,7 @@ void i686_dbt_flush_all(void)
             g_dbt_run_ctx->ibtc[i].entry = NULL;
         }
     }
+    if (g_dbt_run_ctx && g_dbt_run_ctx->bridge) g_dbt_run_ctx = NULL;
     dbt_graveyard_drain();
 }
 
@@ -395,6 +394,8 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
         }
         return;
     }
+    if (ctx->bridge && (fault_site.flags & I686_SITE_STORE))
+        ctx->exit_arg = A32H_DFAULT_WRITE;
     if (fault_site.guest_pc_delta != I686_SITE_PC_UNKNOWN) {
         ctx->eip = base + (uint32_t)fault_site.guest_pc_delta;
     }
@@ -652,13 +653,9 @@ int i686_dbt_run(i686_ctx_t *ctx)
     extern void i686_fault_arm(sigjmp_buf *jb);
     extern void i686_fault_disarm(void);
     extern uint64_t i686_fault_addr(void);
-    static int s_dbt_faults_installed;
     sigjmp_buf fj;
 
-    if (!s_dbt_faults_installed) {
-        s_dbt_faults_installed = 1;
-        i686_host_faults_install();
-    }
+    i686_host_faults_install();
     g_dbt_run_ctx = ctx;
     atomic_store_explicit(&g_dbt_smc_window_base, ctx->guest_base,
                           memory_order_relaxed);
@@ -704,6 +701,10 @@ int i686_dbt_run(i686_ctx_t *ctx)
         } else {
             i686_dbt_recover_fault(ctx, i686_fault_host_pc());
         }
+        if (ctx->bridge) {
+            i686_fault_disarm();
+            return I686_EXIT_FAULT;
+        }
         if (fa >= ctx->guest_base &&
             fa < ctx->guest_base + 0x100000000ULL) {
             extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t, uint32_t);
@@ -748,18 +749,11 @@ dispatch:
         extern void i686_vm32_exec_leave(void);
         dbt_sync_thread_cache(ctx);
         dbt_graveyard_drain();
-        {
-            /* R7-9: every segment assumption baked into emitted code is
-             * gated here (CS flatness, GDT-only data, live stack/data
-             * selectors, 32-bit stack); the interpreter enforces the
-             * rest until emitted checks exist. */
-            extern bool i686_seg_dbt_eligible(const i686_ctx_t *ctx);
-            if (!i686_seg_dbt_eligible(ctx) || ctx->v86 != 0U) {
-                i686_fault_disarm();
-                return i686_interp_run(ctx);
-            }
+        if (!i686_seg_dbt_eligible(ctx) || ctx->v86 != 0U) {
+            i686_fault_disarm();
+            return ctx->bridge ? (int)I686_EXIT_UNDEF : i686_interp_run(ctx);
         }
-        if (ctx->pending_signals != 0U) {
+        if (!ctx->bridge && ctx->pending_signals != 0U) {
             extern int i686_deliver_pending(i686_ctx_t *);
             if (i686_deliver_pending(ctx) == 0) {
                 continue;
@@ -773,9 +767,7 @@ dispatch:
         int r;
 
         if (e == NULL) {
-            /* Untranslatable block: interpret one insn, then resume (D2).
-             * Publish the same exit fields the translated path sets so
-             * handle_exit never reads a stale reason/arg. */
+            /* D2: publish a fresh exit before the interpreter fallback. */
             DBT_STAT(DBT_STAT_INTERP_FALLBACK);
             i686_vm32_exec_leave();
             ctx->exit_reason = I686_EXIT_UNDEF;
@@ -804,6 +796,11 @@ dispatch:
             }
         }
 handle_exit:
+        if (ctx->bridge) {
+            i686_fault_disarm();
+            ctx->eip = ctx->exit_dest;
+            return r;
+        }
         switch (r) {
         case I686_EXIT_BRANCH:
             ctx->eip = ctx->exit_dest;
@@ -823,7 +820,6 @@ handle_exit:
             continue;
         }
         case I686_EXIT_UNDEF: {
-            extern int i686_interp_step(i686_ctx_t *ctx);
             int ir;
             ctx->eip = ctx->exit_dest;
             s_step_esp = ctx->gpr[I686_REG_ESP];

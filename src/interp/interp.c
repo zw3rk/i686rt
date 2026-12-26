@@ -482,6 +482,7 @@ int i686_interp_step(i686_ctx_t *ctx)
         i686_vm32_exec_leave();
         ctx->exit_reason = I686_EXIT_UNDEF;
         ctx->exit_arg = 0;
+        if (ctx->bridge) return I686_EXIT_UNDEF;
         diag("undecodable instruction", ctx, 0);
         (void)fprintf(stderr, "BYTES %08x:", ctx->eip);
         for (b = 0U; b < 16U; b++) {
@@ -509,11 +510,16 @@ int i686_interp_step(i686_ctx_t *ctx)
         i686_vm32_exec_leave();
         ctx->exit_reason = I686_EXIT_UNDEF;
         ctx->exit_arg = insn.op;
-        diag("unimplemented opcode", ctx, insn.op);
+        if (!ctx->bridge) diag("unimplemented opcode", ctx, insn.op);
         return I686_EXIT_UNDEF;
     }
-    r = fn(ctx, &insn);
+    if (ctx->bridge && insn.op == I686_OP_SYSENTER) {
+        ctx->exit_dest = ctx->eip + insn.len;
+        ctx->exit_arg = A32H_X86_INT_HAIKU;
+        r = ctx->personality == I686_HAIKU_X86GCC2 ? I686_EXIT_SVC : I686_EXIT_UNDEF;
+    } else r = fn(ctx, &insn);
     i686_vm32_exec_leave();
+    if (ctx->bridge) return r;
     ctx->blocks_executed++;
     if (r == I686_INTERP_CONTINUE) {
         return 0;

@@ -1,0 +1,378 @@
+/*
+ * Standalone G02-x86 caller. Hand-encoded i386 fixtures exercise the
+ * production decode/dispatch path, with a shared guest window and LDT.
+ * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "dbt/aot/aot.h"
+#ifndef I686RT_NO_DBT
+#include "dbt/engine_internal.h"
+#endif
+#include "interp/seg.h"
+#include "os/host_bridge.h"
+#include "vm/vm32.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while (0)
+#define SEL(i) (((i) << 3) | 7u)
+#define CODE 0x20000u
+#define CODE16 0x30000u
+#define STACK 0x50000u
+#define SP 0x58000u
+#define FS 0x60000u
+#define GS 0x70000u
+
+typedef struct {
+    uint32_t features, redirect, new_gs, action, flush;
+    a32h_x86_trap_t trap;
+    a32h_x86_cpu_state_t cpu;
+    bool invalid, clear;
+} mock_t;
+
+static int handler(void *opaque, uint32_t arch, unsigned long op, void *arg)
+{
+    mock_t *m = opaque;
+    CHECK(arch == A32H_ARCH_I686);
+    if (op == A32H_X86_BOOT) {
+        a32h_x86_boot_t *b = arg;
+        CHECK(b->arch == arch && b->abi_minor == 3 && b->vmap_cap >= 3);
+        a32h_darwin_vmap_t *v = (void *)(uintptr_t)b->vmap_ptr;
+        v[0] = (a32h_darwin_vmap_t){CODE, 0x20000, 5, 0};
+        v[1] = (a32h_darwin_vmap_t){0x40000, 0x40000, 3, 0};
+        v[2] = (a32h_darwin_vmap_t){0x80000, 0x10000, 1, 0};
+        b->vmap_count = 3;
+        b->x86_features = m->features;
+        b->entry_eip = CODE;
+        b->entry_esp = SP;
+        b->entry_eflags = 0x23203;
+        b->initial_tid = 42;
+        b->initial_fs_base = FS;
+        b->initial_gs_base = GS;
+        b->aot_personality_hash = 0x12345678;
+        return 0;
+    }
+    if (op == A32H_X86_SYNC_LDT) {
+        a32h_x86_ldt_sync_t *s = arg;
+        a32h_x86_ldt_entry_t *e = (void *)(uintptr_t)s->entries_ptr;
+        CHECK(s->capacity == 8192);
+        if (m->features & A32H_X86_FEAT_HAIKU_INT63) return 0;
+        if (m->clear) {
+            s->flags = A32H_X86_LDT_REPLACE;
+            s->generation = 2;
+            return 0;
+        }
+        if (m->invalid) {
+            CHECK(s->generation == 1);
+            e[0] = (a32h_x86_ldt_entry_t){0, 0, 2, 3, 0, 1, 1, 0};
+            e[1] = (a32h_x86_ldt_entry_t){0, 0, 4, 3, 32, 5, 2, 0};
+            s->count = 2;
+            s->flags = A32H_X86_LDT_REPLACE;
+            return 0;
+        }
+        const a32h_x86_ldt_entry_t table[] = {
+            {CODE16, 0xff, 10, 3, 0, 1, 1, 0},
+            {STACK, 0xffff, 2, 3, 0, 1, 2, 0},
+            {SEL(1), 0, 12, 3, 0, 5, 3, 0},
+            {SEL(1), 0x20, 4, 3, 0, 5, 4, 0},
+            {0, 0, 4, 3, 3, 13, 5, 123},
+            {0, 0, 12, 3, 31, 13, 6, 456},
+            {0, 0, 4, 3, 0, 4, 7, 0},
+            {STACK, 7, 2, 3, 0, 1, 8, 0},
+            {STACK, 0xabc, 0, 3, 0, 1, 9, 0},
+            {STACK, 0xffff, 2, 0, 0, 1, 10, 0},
+            {0, 0, 12, 0, 0, 5, 11, 0}
+        };
+        memcpy(e, table, sizeof(table));
+        s->count = sizeof(table) / sizeof(table[0]);
+        s->generation = 1;
+        s->flags = A32H_X86_LDT_REPLACE;
+        return 0;
+    }
+    CHECK(op == A32H_X86_TRAP);
+    a32h_x86_trap_t *t = arg;
+    a32h_x86_cpu_state_t *s = (void *)(uintptr_t)t->cpu_state_ptr;
+    CHECK(t->arch == arch && s && !((uintptr_t)s & 15));
+    CHECK(!(s->eflags & (I686_EF_IOPL | I686_EF_VM)));
+    m->trap = *t;
+    m->cpu = *s;
+    if (m->redirect) s->eip = m->redirect;
+    if (m->new_gs) s->tls_gs_base = m->new_gs;
+    s->eflags |= I686_EF_IOPL | I686_EF_VM;
+    t->reply_action = m->action;
+    t->flush_va = m->flush;
+    t->flush_len = 16;
+    t->exit_status = 37;
+    return 0;
+}
+
+static void run(i686_ctx_t *c, mock_t *m, uint32_t ip, uint32_t reason)
+{
+    int32_t status = -1;
+    c->eip = ip;
+    CHECK(i686_bridge_run(c, &status) == 0);
+    if (m->trap.exit_reason != reason) {
+        fprintf(stderr, "at %x wanted %u got %u vector %u EIP %x VA %x\n", ip,
+                reason, m->trap.exit_reason, m->trap.x86_trapno, m->cpu.eip, m->trap.fault_va);
+        exit(1);
+    }
+    CHECK(!(c->eflags & (I686_EF_IOPL | I686_EF_VM)));
+}
+
+#define PUT(c, addr, ...) do { const uint8_t data[] = {__VA_ARGS__}; \
+    memcpy(i686_guest_ptr(c, addr), data, sizeof(data)); } while (0)
+
+static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t sel,
+                  bool ok, uint32_t result)
+{
+    PUT(c, CODE, 0x0f, op, modrm, 0xcc);
+    c->gpr[0] = 0xfeed1234;
+    c->gpr[1] = sel;
+    c->eflags |= I686_EF_CF;
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(!!(c->eflags & I686_EF_ZF) == ok && (c->eflags & I686_EF_CF));
+    CHECK(c->gpr[0] == (ok && op ? result : 0xfeed1234));
+}
+
+static void descriptors(i686_ctx_t *c, mock_t *m)
+{
+    i686_segstate_t *st = c->ldt;
+    CHECK(st->ldt_bm[0] == 0xffeu && st->host_generation == 1);
+    m->invalid = true;
+    CHECK(i686_bridge_sync_ldt(c) < 0 && st->ldt[1].base == CODE16 && st->ldt[2].base == STACK);
+    m->invalid = false;
+    query(c, m, 2, 0xc1, SEL(2), true, 0xf200);
+    query(c, m, 2, 0xc1, SEL(5), true, 0xe400);
+    query(c, m, 3, 0xc1, SEL(9), true, 0xabc);
+    query(c, m, 3, 0xc1, SEL(3), false, 0);
+    query(c, m, 2, 0xc1, SEL(10), false, 0);
+    query(c, m, 3, 0xc1, 0, false, 0);
+    query(c, m, 0, 0xe1, SEL(1), true, 0);
+    query(c, m, 0, 0xe9, SEL(1), false, 0);
+    query(c, m, 0, 0xe9, SEL(2), true, 0);
+    query(c, m, 0, 0xe9, SEL(9), false, 0);
+    query(c, m, 0, 0xe1, SEL(5), false, 0);
+    PUT(c, CODE, 0x66,0x0f,3,0x0d,0,0,5,0,0xcc);
+    PUT(c, STACK, SEL(2), 0);
+    c->gpr[1] = 0xfedc0000;
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(c->gpr[1] == 0xfedcffff);
+    uint16_t sel, off;
+    for (uint32_t i = 0; i < 8192; i++) {
+        uint32_t flat = (i << 16) | 0xffff;
+        CHECK(i686_seg_tile(flat, &sel, &off) && sel == SEL(i));
+        CHECK((((uint32_t)sel & ~7u) << 13) + off == flat);
+    }
+    CHECK(!i686_seg_tile(1u << 29, &sel, &off));
+    m->clear = true;
+    CHECK(!i686_bridge_sync_ldt(c) && st->ldt_bm[0] == 0);
+    CHECK(i686_seg_tile(0x40012, &sel, &off));
+    CHECK(!i686_seg_load(c, I686_SEG_DS, sel));
+    PUT(c, 0x40012, 0xde,0xad,0xbe,0xef);
+    PUT(c, CODE, 0x67,0xa1,0x12,0,0x67,0xa3,0x16,0,0xcc);
+    run(c, m, CODE, A32H_DEXIT_BKPT);
+    CHECK(c->gpr[0] == 0xefbeadde && !memcmp(i686_guest_ptr(c, 0x40012),
+                                               i686_guest_ptr(c, 0x40016), 4));
+    CHECK(!i686_seg_load(c, I686_SEG_DS, 0x2b));
+    m->clear = false;
+    CHECK(!i686_bridge_sync_ldt(c));
+}
+
+static void fault(i686_ctx_t *c, mock_t *m, unsigned vector, unsigned err)
+{
+    uint32_t sp = c->gpr[4];
+    run(c, m, CODE, A32H_DEXIT_FAULT);
+    CHECK(m->trap.x86_trapno == vector && m->trap.x86_errcode == err);
+    CHECK(c->eip == CODE && c->gpr[4] == sp);
+}
+
+static void gates(i686_ctx_t *c, mock_t *m)
+{
+    uint8_t *args = i686_guest_ptr(c, SP);
+    for (unsigned i = 0; i < 124; i++) args[i] = (uint8_t)(i + 1);
+    for (unsigned i = 5; i <= 6; i++) {
+        PUT(c, CODE, 0x9a,0,0,0,0,SEL(i),0);
+        run(c, m, CODE, A32H_DEXIT_SVC_TRAP);
+        CHECK(m->trap.trap_vector == 0xff && m->trap.trap_cookie == (i == 5 ? 123u : 456u));
+        CHECK(m->cpu.gate_arg_bytes == (i == 5 ? 6u : 124u));
+        CHECK(!memcmp(m->cpu.gate_args, args, m->cpu.gate_arg_bytes));
+        CHECK(c->eip == CODE + 7 && c->gpr[4] == SP);
+    }
+    CHECK(!i686_seg_load(c, I686_SEG_SS, SEL(8)));
+    fault(c, m, 12, 0);
+    CHECK(!i686_seg_load(c, I686_SEG_SS, 0x2b));
+    PUT(c, CODE, 0x9a,0,0,0,0,SEL(7),0);
+    fault(c, m, 11, SEL(7) & ~3u);
+    CHECK(m->trap.fault_selector == SEL(7));
+    PUT(c, CODE, 0x9a,0,0,0,0,SEL(11),0);
+    fault(c, m, 13, SEL(11) & ~3u);
+    PUT(c, CODE, 0xea,0,1,0,0,SEL(1),0);
+    fault(c, m, 13, 0);
+    PUT(c, CODE, 0xa1,0,0,9,0);
+    fault(c, m, 14, 4);
+    CHECK(m->trap.fault_va == 0x90000 && !m->trap.fault_is_prot &&
+          m->trap.fault_kind == A32H_DFAULT_READ);
+    PUT(c, CODE, 0xa3,0,0,8,0);
+    fault(c, m, 14, 7);
+    CHECK(m->trap.fault_va == 0x80000 && m->trap.fault_is_prot &&
+          m->trap.fault_kind == A32H_DFAULT_WRITE);
+    run(c, m, STACK, A32H_DEXIT_FAULT);
+    CHECK(m->trap.fault_kind == A32H_DFAULT_EXEC && m->trap.x86_errcode == 21);
+    PUT(c, CODE, 0xcd,0x80);
+    fault(c, m, 13, 0);
+    PUT(c, CODE, 0x0f,0x0b);
+    run(c, m, CODE, A32H_DEXIT_ILLEGAL);
+    CHECK(m->trap.x86_trapno == 6);
+}
+
+static void wrap(i686_ctx_t *c, mock_t *m)
+{
+    CHECK(!i686_seg_load(c, I686_SEG_SS, SEL(2)));
+    CHECK(!i686_seg_load(c, I686_SEG_CS, SEL(1)));
+    CHECK(!c->cs_d && !c->ss_b && !i686_seg_dbt_eligible(c));
+    c->gpr[4] = 0xa55a0000;
+    c->gpr[5] = 0xfede0001;
+    /* PUSH AX, POP BX, ENTER 4,0, LEAVE, CALL near, INT3, RET. */
+    PUT(c, CODE16, 0x50,0x5b,0xc8,4,0,0,0xc9,0xe8,1,0,0xcc,0xc3);
+    run(c, m, 0, A32H_DEXIT_BKPT);
+    CHECK(c->gpr[4] == 0xa55a0000 && c->gpr[5] == 0xfede0001 && c->eip == 11);
+    PUT(c, CODE16, 0xc2,4,0,0xcc);
+    PUT(c, STACK + 0xfffe, 3,0);
+    c->gpr[4] = 0xa55afffe;
+    run(c, m, 0, A32H_DEXIT_BKPT);
+    CHECK(c->gpr[4] == 0xa55a0004);
+    CHECK(!i686_seg_load(c, I686_SEG_SS, 0x2b));
+    CHECK(!i686_seg_load(c, I686_SEG_CS, 0x23));
+    c->gpr[4] = SP;
+}
+
+static void thunk(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m)
+{
+    /* INC EAX, CALL 386 gate, INT 81. In the 16-bit target CALL a
+     * 286 gate, then use operand override for the outer 32-bit RETF. */
+    PUT(c, CODE, 0x40,0x9a,0,0,0,0,SEL(3),0,0xcd,0x81);
+    PUT(c, CODE16, 0x9a,0,0,SEL(4),0,0x66,0xcb);
+    PUT(c, CODE16 + 0x20, 0x41,0xcb);
+    memcpy(peer->gpr, c->gpr, sizeof(c->gpr));
+    peer->eflags = c->eflags;
+    c->gpr[0] = peer->gpr[0] = 0;
+    c->gpr[1] = peer->gpr[1] = 0;
+#ifndef I686RT_NO_DBT
+    peer->engine = I686_ENGINE_DBT;
+    CHECK(i686_seg_dbt_eligible(peer));
+#endif
+    for (unsigned i = 1; i <= 100000; i++) {
+        run(c, m, CODE, A32H_DEXIT_SVC_TRAP);
+        CHECK(c->gpr[4] == SP && c->eip == CODE + 10 && c->cs_d);
+        CHECK(c->gpr[0] == i && c->gpr[1] == (i & 0xffffu));
+        run(peer, m, CODE, A32H_DEXIT_SVC_TRAP);
+        CHECK(peer->eip == c->eip && peer->eflags == c->eflags && peer->cs_d);
+        CHECK(!memcmp(peer->gpr, c->gpr, sizeof(c->gpr)));
+    }
+#ifndef I686RT_NO_DBT
+    /* The DBT executes the flat INC prefix and exits through D2 for CALL. */
+    CHECK(g_dbt_nactive > 0);
+    puts("100000 thunk round-trips, ESP drift 0, DIFFTEST: EQUAL");
+#else
+    puts("100000 interpreter thunk round-trips, ESP drift 0");
+#endif
+}
+
+static void tls(i686_ctx_t *c, i686_ctx_t *peer, mock_t *m, uint8_t vector)
+{
+    uint32_t pc = CODE + (vector == 0x63 ? 0xc000 : 0x8000);
+    /* MOV EAX, FS:[0]; MOV GS:[4], EAX; MOV ECX, GS:[4]; INT vector */
+    PUT(c, pc, 0x64,0x8b,5,0,0,0,0,0x65,0x89,5,4,0,0,0,
+        0x65,0x8b,0x0d,4,0,0,0,0xcd,vector,0x0f,0x34);
+    PUT(c, FS, 1,2,3,4);
+    PUT(c, FS + 16, 5,6,7,8);
+    run(c, m, pc, A32H_DEXIT_SVC_TRAP);
+    CHECK(m->trap.trap_vector == vector && m->trap.tid == 42);
+    CHECK(m->cpu.eip == pc + 21 && c->eip == pc + 23);
+    CHECK(m->cpu.tls_fs_base == FS && m->cpu.tls_gs_base == GS);
+    CHECK(c->gpr[1] == 0x04030201);
+#ifndef I686RT_NO_DBT
+    peer->engine = I686_ENGINE_DBT;
+#endif
+    m->redirect = pc + 100;
+    m->new_gs = GS + 32;
+    m->action = A32H_DACT_FLUSH_ICACHE;
+    m->flush = pc;
+    run(peer, m, pc, A32H_DEXIT_SVC_TRAP);
+    CHECK(m->trap.tid == 43 && m->trap.trap_vector == vector);
+    CHECK(m->cpu.tls_fs_base == FS + 16 && m->cpu.tls_gs_base == GS + 16);
+    CHECK(peer->gpr[1] == 0x08070605 && peer->eip == pc + 100);
+    CHECK(c->seg_base[I686_SEG_GS] == GS && peer->seg_base[I686_SEG_GS] == GS + 32);
+    m->redirect = m->new_gs = m->action = 0;
+    /* A host patch followed by the requested invalidation must execute
+     * fresh bytes even at the same PC. Write through the host data view. */
+    CHECK(!mprotect(i686_guest_ptr(c, pc), 0x4000, PROT_READ | PROT_WRITE));
+    PUT(c, pc, 0xb8,0x78,0x56,0x34,0x12,0xcd,vector);
+    CHECK(!mprotect(i686_guest_ptr(c, pc), 0x4000, PROT_READ));
+    run(peer, m, pc, A32H_DEXIT_SVC_TRAP);
+    CHECK(peer->gpr[0] == 0x12345678 && peer->eip == pc + 7);
+    if (vector == 0x63) {
+        run(peer, m, pc + 23, A32H_DEXIT_SVC_TRAP);
+        CHECK(m->trap.trap_vector == 0x63 && peer->eip == pc + 25);
+    }
+}
+
+static void aot(i686_ctx_t *c, uint8_t *saved)
+{
+    uint8_t buf[128], code[] = {1, 2, 3, 4};
+    size_t n = i686_aot_write_block_for(c, buf, sizeof(buf), CODE, code, sizeof(code),
+                                        NULL, 0, 4);
+    CHECK(n && i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL) == n);
+    CHECK(!i686_aot_read_block(buf, n, NULL, NULL, NULL));
+    if (c->personality == I686_OS2) memcpy(saved, buf, n);
+    else CHECK(!i686_aot_read_block_for(c, saved, n, NULL, NULL, NULL));
+    c->aot_personality_hash++;
+    CHECK(!i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL));
+    c->aot_personality_hash--;
+}
+
+int main(int argc, char **argv)
+{
+    static i686_ctx_t cpu, peer;
+    uint8_t saved[128] = {0};
+    CHECK(argc == 2 && !strcmp(argv[1], "--difftest"));
+    CHECK(!i686_vm32_init(&cpu, UINT64_MAX));
+    CHECK(!mprotect(i686_guest_ptr(&cpu, CODE), 0x70000, PROT_READ | PROT_WRITE));
+    i686_seg_init(&peer);
+    CHECK(peer.ldt && ((i686_segstate_t *)peer.ldt)->ldt_bm[0] == UINT32_MAX);
+    free(peer.ldt);
+    memset(&peer, 0, sizeof(peer));
+    for (unsigned i = 0; i < 2; i++) {
+        mock_t m = {.features = i ? A32H_X86_FEAT_HAIKU_INT63 :
+                    A32H_X86_FEAT_OS2_TRAP_GATE | A32H_X86_FEAT_OS2_TILED_512M};
+        CHECK(!i686_bridge_boot(&cpu, handler, &m));
+        CHECK(!i686_bridge_thread(&peer, &cpu, 43, FS + 16, GS + 16));
+        CHECK(cpu.ldt == peer.ldt);
+        aot(&cpu, saved);
+        if (!i) {
+            descriptors(&cpu, &m);
+            gates(&cpu, &m);
+            wrap(&cpu, &m);
+            thunk(&cpu, &peer, &m);
+        }
+        tls(&cpu, &peer, &m, i ? 0x63 : 0x81);
+        int32_t status = 0;
+        cpu.pending_signals = 1;
+        m.action = A32H_DACT_EXIT_THREAD;
+        CHECK(i686_bridge_run(&cpu, &status) == 1 && status == 37);
+        CHECK(m.trap.exit_reason == A32H_DEXIT_INTERRUPT);
+        cpu.pending_signals = 0;
+        CHECK(!i686_bridge_thread_exit(&peer, 37));
+        CHECK(m.trap.exit_reason == A32H_DEXIT_THREAD_EXIT && m.trap.tid == 43);
+        i686_bridge_close(&peer);
+        i686_bridge_close(&cpu);
+        CHECK(!cpu.seg_base[I686_SEG_GS] && !peer.seg_base[I686_SEG_FS]);
+    }
+    i686_vm32_fini(&cpu);
+    CHECK(!munmap(i686_guest_ptr(&cpu, 0), 1ULL << 32));
+    puts("G02-I686 OK");
+    return 0;
+}

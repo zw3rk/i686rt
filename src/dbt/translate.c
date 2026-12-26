@@ -376,6 +376,10 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
     for (i = 0U; i < I686_DBT_MAX_INSNS; i++) {
         uint32_t fetch_va = ctx->seg_base[I686_SEG_CS] + pc;
         int drc;
+        if (ctx->bridge && (fetch_va & 0xfffu) > 0xff0u) {
+            stopped_early = 1;
+            break;
+        }
         if (i > 0U && (fetch_va & 0xFFFu) > 0xFF0u &&
             tr_page_readable(ctx, (fetch_va & ~0xFFFu) + 0x1000u) == 0) {
             stopped_early = 1;
@@ -553,6 +557,11 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
 
         e.insn_pc = pc;
         e.skip_lazy = skip[n];
+        /* The external dispatcher owns syscall policy and resume EIP. */
+        if (ctx->bridge && (insn->op == I686_OP_SYSENTER || insn->op == I686_OP_INT_Ib)) {
+            i686_emit_exit(&e, I686_EXIT_UNDEF, insn->len, pc);
+            break;
+        }
         /* Category dispatch (lane modules). Order matters only for
          * testing; ids are disjoint. */
         if (insn->pfx_lock != 0U) {

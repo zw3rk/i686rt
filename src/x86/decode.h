@@ -112,6 +112,7 @@ enum {
     I686_OP7_UNPCKHPS = 471, /* 0F 15 Vps,Wps / 66 Vpd,Wpd              */
     I686_OP7_PACKUSWB = 472, /* 0F 67 Pq,Qd / 66 Vdq,Wdq                */
     I686_OP7_SHUFPS   = 473, /* 0F C6 Vps,Wps,Ib / 66 Vpd,Wpd,Ib        */
+    I686_OP7_LAR = 475, I686_OP7_LSL, I686_OP7_VERR, I686_OP7_VERW,
     I686_OP7_SSEX     = 474  /* misc SSE/MMX 0F xx, byte in far_sel      */
 };
 

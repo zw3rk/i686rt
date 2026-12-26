@@ -203,16 +203,33 @@ size_t i686_aot_write_block(uint8_t *buf, size_t cap, uint32_t guest_base,
                             const dbt_mem_site_t *sites, size_t site_count,
                             uint32_t insn_len)
 {
+    return i686_aot_write_block_for(NULL, buf, cap, guest_base, code, code_len, sites, site_count, insn_len);
+}
+
+size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
+                            uint8_t *buf, size_t cap, uint32_t guest_base,
+                            const uint8_t *code, size_t code_len,
+                            const dbt_mem_site_t *sites, size_t site_count,
+                            uint32_t insn_len)
+{
     i686_aot_block_hdr_t hdr;
     size_t need;
     size_t off = sizeof(hdr);
     if (buf == NULL || code == NULL || (site_count != 0u && sites == NULL)) {
         return 0u;
     }
+    if (code_len > UINT32_MAX || site_count > UINT32_MAX ||
+        code_len > SIZE_MAX - sizeof(hdr) ||
+        site_count > (SIZE_MAX - sizeof(hdr) - code_len) / sizeof(*sites)) {
+        return 0u;
+    }
     need = sizeof(hdr) + code_len + site_count * sizeof(*sites);
     if (cap < need) {
         return 0u;
     }
+    hdr.personality = ctx ? ctx->personality : I686_LINUX;
+    hdr.abi_hash = ctx ? ctx->aot_personality_hash : 0u;
+    hdr.reserved = 0;
     hdr.magic = I686_AOT_MAGIC;
     hdr.version = I686_AOT_VERSION;
     hdr.guest_base = guest_base;
@@ -237,6 +254,15 @@ size_t i686_aot_read_block(const uint8_t *buf, size_t len,
                            const uint8_t **out_code,
                            const dbt_mem_site_t **out_sites)
 {
+    return i686_aot_read_block_for(NULL, buf, len, out_hdr, out_code, out_sites);
+}
+
+size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
+                            const uint8_t *buf, size_t len,
+                           i686_aot_block_hdr_t *out_hdr,
+                           const uint8_t **out_code,
+                           const dbt_mem_site_t **out_sites)
+{
     i686_aot_block_hdr_t hdr;
     size_t need;
     uint32_t crc;
@@ -244,7 +270,9 @@ size_t i686_aot_read_block(const uint8_t *buf, size_t len,
         return 0u;
     }
     memcpy(&hdr, buf, sizeof(hdr));
-    if (hdr.magic != I686_AOT_MAGIC || hdr.version != I686_AOT_VERSION) {
+    if (hdr.magic != I686_AOT_MAGIC || hdr.version != I686_AOT_VERSION ||
+        hdr.personality != (ctx ? ctx->personality : I686_LINUX) ||
+        hdr.abi_hash != (ctx ? ctx->aot_personality_hash : 0u)) {
         return 0u;
     }
     need = sizeof(hdr) + (size_t)hdr.code_len +

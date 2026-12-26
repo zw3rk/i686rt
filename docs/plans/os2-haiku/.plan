@@ -1,6 +1,22 @@
-# `i686rt` OS/2 & Haiku CPU Slice — Phase-1 .plan
+# `i686rt` OS/2 & Haiku CPU Slice — Phase 1 and 2
 
-Status: proposed / not executed. The 6 `.goal` cards are executable work items.
+The CPU foundation has landed on `master`. See [running the CPU bridge](README.md#running-the-cpu-bridge)
+for commands. The original lane plan below records the starting point and
+ownership split. Live guest personality integration belongs to the host.
+
+## Verification on Apple Silicon
+
+- `make test-g02` printed `G02-I686 OK` and `DIFFTEST: EQUAL` for
+  100,000 synthetic nested gate round-trips with zero ESP drift.
+- `HL_PARITY=0 PARITY_TIER=smoke sh tests/parity_suite.sh` ran
+  `make check build-darwin`. The line limit, U3 and DBT active-slot
+  checks passed. The suite had 40 passes and one 60-second timeout in
+  `tcg_smoke` under DBT. The failed `run_engine` row alone passed in
+  30.707 seconds with the same alarm, fixture, arguments and goldens.
+  All 41 rows passed across the two runs. No gaps or skips.
+- AArch64 Alpine 3.22 built `make i686rt-slim CC=gcc` as a static PIE.
+  The host opt-out refused external boot and both Linux engines ran
+  `_build/hello`. No live host provider was used.
 
 ## Scope
 
@@ -8,7 +24,7 @@ Only the CPU/LDT/16-bit/call-gate/TLS/`G02-x86` slice owned by `i686rt`
 (see `README.md`). `LX`/`NE`/`.RES`/`.hpkg`/`DOSCALLS`/`PMWIN`/`_kern_*`/
 UI/audio stay in `hl`, gated on `hl` Android & iOS work concluding.
 
-## Established inputs (verified in-tree; not user-reported)
+## Starting point at `5e15452`
 
 - `src/interp/seg.[ch]`: `i686_segstate_t` (`ldt[8192]`, entries
   `0..31` reserved), `i686_seg_lookup`/`i686_seg_load`,
@@ -21,7 +37,7 @@ UI/audio stay in `hl`, gated on `hl` Android & iOS work concluding.
 - `src/dbt/`: dispatch gated on segment eligibility; `FS`/`GS` bases
   runtime-loaded, never emit-folded.
 - `include/a32host.h`: `A32H_ABI 1.0` (`/dev/a32host` handshake).
-- Not implemented: `LAR`/`LSL`/`VERR`/`VERW`, call gates, LDT `0..31`
+- Missing at that revision were `LAR`/`LSL`/`VERR`/`VERW`, call gates, LDT `0..31`
   unreserve, tiled selectors, `INT 0x63`, AOT personality keys.
 
 ## Three lanes

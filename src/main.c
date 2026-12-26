@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "i686rt.h"
+#include "os/host_bridge.h"
 #include "interp/interp.h"
 #include "rt32/rt32.h"
 #include "vm/vm32.h"
@@ -36,6 +37,7 @@ static void usage(FILE *out)
         "Usage:\n"
         "  i686rt [--window HEX] [--sysroot DIR] [--cache DIR]\n"
         "         [--engine interp|dbt] [--x87-64|--x87-80] -- PATH [ARGV0...]\n"
+        "  i686rt --g02-x86  (or i686rt-slim)\n"
         "  i686rt --help\n"
         "  i686rt --version\n"
         "\n"
@@ -360,6 +362,13 @@ int main(int argc, char **argv)
     memset(&ctx, 0, sizeof(ctx));
     ctx.engine = -1; /* unset: --engine or I686RT_ENGINE; INTERP default */
 
+    const char *base = strrchr(argv[0], '/');
+    bool slim = !strcmp(base ? base + 1 : argv[0], "i686rt-slim");
+    if (slim || (argc == 2 && !strcmp(argv[1], "--g02-x86"))) {
+        if (slim && argc != 1) return 2;
+        apply_env(&ctx);
+        return i686_bridge_slim(&ctx, env_window());
+    }
     path_idx = parse_args(&ctx, argc, argv);
     if (path_idx < 0) {
         usage(stderr);

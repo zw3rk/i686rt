@@ -273,6 +273,25 @@ $(I686RT_DARWIN): $(DARWIN_OBJS)
 
 build-darwin: $(I686RT_DARWIN) test-u3 ## Build native macOS arm64 i686rt translator + run the host check
 
+.PHONY: i686rt-slim test-g02
+i686rt-slim: $(I686RT_BIN) ## Build the AArch64 Linux G02-x86 entry point
+	ln -sf i686rt $(BUILD_DIR)/i686rt-slim
+
+ifeq ($(shell uname),Darwin)
+G02_RUNTIME := $(filter-out $(OBJ_DIR)-darwin/main.o,$(DARWIN_OBJS))
+else ifeq ($(shell uname -m),aarch64)
+G02_RUNTIME := $(filter-out $(OBJ_DIR)/main.o,$(OBJS))
+else
+G02_RUNTIME := $(filter-out $(OBJ_DIR)-x64/main.o,$(OBJS_X64))
+G02_DEFS := -DI686RT_NO_DBT
+endif
+
+$(BUILD_DIR)/test_g02: tests/unit/test_g02.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(CFLAGS) $(HOST_DEFS) $(G02_DEFS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-g02: $(BUILD_DIR)/test_g02 ## Run the standalone G02-x86 mock and thunk differential
+	timeout --kill-after=10s 90s ./$< --difftest
+
 # Portable host check: layout pins, AOT round-trip, Provider A promotion,
 # regime selection, and the dual-backend smoke set. Uses the host
 # toolchain (never the cross CC).

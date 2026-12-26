@@ -43,6 +43,7 @@ CONTRACT="$(cd "$(dirname -- "$0")/../../rt-series/tools" && pwd)/parity_contrac
 # shellcheck disable=SC1090
 . "$CONTRACT"
 parity_init "i686rt"
+mkdir -p "$ROOT/_build" || exit 1
 
 RT_DARWIN="$ROOT/_build/i686rt-darwin"
 RT_LINUX="$ROOT/_build/i686rt"
@@ -250,43 +251,34 @@ run_diffout() {
     rm -f "$_o1" "$_o2"
 }
 
-# --- U3 lane checks as parity rows ---
+# Run the shared prerequisites once. Both check and build-darwin depend
+# on test-u3, whose exit status and summary must agree.
 _t0=$(parity_now_ms)
-if make -C "$ROOT" --no-print-directory check-line-limits >/tmp/i686_check.log 2>&1; then
-    _st="PASS"; _det=""
-else
-    _st="FAIL"; _det="check-line-limits failed"
+_log=$(mktemp "$ROOT/_build/parity-check.XXXXXX") || exit 1
+_st=PASS
+_det=""
+if ! make -C "$ROOT" --no-print-directory check build-darwin >"$_log" 2>&1; then
+    _st=FAIL
+    _det="make check build-darwin failed"
+    tail -20 "$_log" >&2
 fi
 _t1=$(parity_now_ms); _ms=0
 if [ "$_t0" != "0" ] && [ "$_t1" != "0" ]; then _ms=$((_t1 - _t0)); fi
-parity_row "host" "darwin" "check-line-limits" "check" "$_st" "$_ms" "$_det"
-
-_t0=$(parity_now_ms)
-if make -C "$ROOT" --no-print-directory build-darwin >/tmp/i686_darwin.log 2>&1; then
-    _st="PASS"; _det=""
+if grep -q "^check-line-limits: all" "$_log"; then
+    parity_row "host" "darwin" "check-line-limits" "check" "PASS" "0" ""
 else
-    _st="FAIL"; _det="build-darwin failed"
+    parity_row "host" "darwin" "check-line-limits" "check" "FAIL" "0" "line check failed"
 fi
-_t1=$(parity_now_ms); _ms=0
-if [ "$_t0" != "0" ] && [ "$_t1" != "0" ]; then _ms=$((_t1 - _t0)); fi
 parity_row "host" "darwin" "build-darwin" "check" "$_st" "$_ms" "$_det"
-
-_t0=$(parity_now_ms)
-if [ -x "$ROOT/_build/test_u3_sites" ] && "$ROOT/_build/test_u3_sites" >/tmp/i686_sites.log 2>&1; then
-    if grep -q "0 FAIL, 0 GAP" /tmp/i686_sites.log; then
-        _st="PASS"; _det=""
-    else
-        _st="FAIL"; _det="test_u3_sites missing 0 FAIL, 0 GAP"
-    fi
-else
-    _st="FAIL"; _det="test_u3_sites failed"
-fi
 if [ ! -x "$ROOT/_build/test_u3_sites" ]; then
-    _st="GAP"; _det="missing _build/test_u3_sites"
+    parity_row "host" "darwin" "test_u3_sites" "check" "GAP" "0" "missing _build/test_u3_sites"
+elif grep -q "U3-I686 OK (0 FAIL, 0 GAP)" "$_log"; then
+    parity_row "host" "darwin" "test_u3_sites" "check" "PASS" "0" ""
+else
+    parity_row "host" "darwin" "test_u3_sites" "check" "FAIL" "0" "test_u3_sites failed"
 fi
-_t1=$(parity_now_ms); _ms=0
-if [ "$_t0" != "0" ] && [ "$_t1" != "0" ]; then _ms=$((_t1 - _t0)); fi
-parity_row "host" "darwin" "test_u3_sites" "check" "$_st" "$_ms" "$_det"
+grep -E '^(check-line-limits:|DBT-ACTIVE OK|U3-I686 OK)' "$_log" >&2
+rm -f "$_log"
 
 _t0=$(parity_now_ms)
 _lane_missing=""

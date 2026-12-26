@@ -139,33 +139,37 @@ static int h_mov_gvev(i686_ctx_t *ctx, const x86_insn_t *insn)
  * DS-default / pfx_seg-override rule applied here.  67 narrows moffs to
  * 16 bits at decode time, so ea_disp is already the right offset.
  */
-static uint32_t moffs_va(const i686_ctx_t *ctx, const x86_insn_t *insn)
+static uint32_t moffs_va(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned n, unsigned store)
 {
-    return insn->ea_disp + ctx->seg_base[seg_used(insn, I686_SEG_DS)];
+    extern void i686_seg_check_data(i686_ctx_t *, uint8_t, uint32_t, unsigned, unsigned);
+    uint8_t seg = seg_used(insn, I686_SEG_DS);
+    uint32_t va = insn->ea_disp + ctx->seg_base[seg];
+    i686_seg_check_data(ctx, seg, va, n, store);
+    return va;
 }
 
 static int h_mov_alob(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    x86_reg_write(ctx, I686_REG_EAX, 8U, mem_read(ctx, moffs_va(ctx, insn), 1U));
+    x86_reg_write(ctx, I686_REG_EAX, 8U, mem_read(ctx, moffs_va(ctx, insn, 1, 0), 1U));
     return interp_done(ctx, insn);
 }
 
 static int h_mov_eaxov(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     x86_reg_write(ctx, I686_REG_EAX, opsz(insn),
-                   mem_read(ctx, moffs_va(ctx, insn), opsz(insn) / 8U));
+                   mem_read(ctx, moffs_va(ctx, insn, opsz(insn) / 8U, 0), opsz(insn) / 8U));
     return interp_done(ctx, insn);
 }
 
 static int h_mov_obal(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    mem_write(ctx, moffs_va(ctx, insn), 1U, x86_reg_read(ctx, I686_REG_EAX, 8U));
+    mem_write(ctx, moffs_va(ctx, insn, 1, 1), 1U, x86_reg_read(ctx, I686_REG_EAX, 8U));
     return interp_done(ctx, insn);
 }
 
 static int h_mov_oveax(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    mem_write(ctx, moffs_va(ctx, insn), opsz(insn) / 8U,
+    mem_write(ctx, moffs_va(ctx, insn, opsz(insn) / 8U, 1), opsz(insn) / 8U,
               x86_reg_read(ctx, I686_REG_EAX, opsz(insn)));
     return interp_done(ctx, insn);
 }
@@ -575,7 +579,7 @@ static int h_enter(i686_ctx_t *ctx, const x86_insn_t *insn)
     }
     /* R7-12: 66 ENTER writes BP (upper EBP preserved), not full EBP. */
     x86_reg_write(ctx, I686_REG_EBP, w, frame);
-    stack_set_sp(ctx, (frame - size) & mask);
+    stack_set_sp(ctx, (esp - size) & mask);
     return interp_done(ctx, insn);
 }
 

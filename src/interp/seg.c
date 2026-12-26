@@ -36,6 +36,7 @@
 #include <string.h>
 
 #include "i686rt.h"
+#include "os/host_bridge.h"
 
 /* seg.h (frozen) re-spells its FAULT codes over i686rt.h's segment-
  * register index macros: I686_SEG_SS is 3 (fault #SS) there vs 2U (the
@@ -122,6 +123,14 @@ static unsigned is_null_sel(uint16_t sel)
     return (sel & 0xFFFCu) == 0u;
 }
 
+bool i686_seg_tile(uint32_t flat, uint16_t *sel, uint16_t *offset)
+{
+    if (!sel || !offset || flat >= (1u << 29)) return false;
+    *sel = (uint16_t)((flat >> 13) | 7u);
+    *offset = (uint16_t)flat;
+    return true;
+}
+
 int i686_seg_lookup(const i686_ctx_t *ctx, uint16_t sel, i686_desc_t *out)
 {
     uint32_t idx;
@@ -144,6 +153,15 @@ int i686_seg_lookup(const i686_ctx_t *ctx, uint16_t sel, i686_desc_t *out)
             return SEG_F_GP; /* beyond table limit: #GP(sel) */
         }
         *out = st->ldt[idx];
+        /* One implicit 64 KiB data descriptor per tile. Explicit entries,
+         * including non-present descriptors, always shadow the alias. */
+        if ((st->features & A32H_X86_FEAT_OS2_TILED_512M) &&
+            !(st->ldt_bm[idx >> 5] & (1u << (idx & 31u)))) {
+            desc_flat_data(out);
+            out->base = idx << 16;
+            out->limit = 0xffffu;
+            out->d_bit = 0;
+        }
         if ((out->flags & I686_DESC_PRESENT) == 0u) {
             return SEG_F_NP; /* freed / never written: #NP(sel), E09 */
         }
@@ -209,6 +227,7 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel)
         return SEG_F_GP;
     }
     f = i686_seg_lookup(ctx, sel, &d);
+    if (reg == I686_SEG_SS && f == SEG_F_NP) return SEG_F_SS;
     if (f != SEG_F_OK) {
         return f;
     }
@@ -223,7 +242,7 @@ int i686_seg_load(i686_ctx_t *ctx, unsigned reg, uint16_t sel)
         bool system = ((d.type & 0x10u) == 0u);
 
         if (system) {
-            return SEG_F_GP; /* gates/TSS: no call gates in scope */
+            return SEG_F_GP; /* gates cannot load into segment registers */
         }
         if (reg == I686_SEG_CS) {
             bool conforming = ((d.type & 0x04u) != 0u);
@@ -312,7 +331,9 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
     };
     unsigned i;
 
-    if (!i686_seg_flat_cs(ctx)) {
+    if (!i686_seg_flat_cs(ctx) || (ctx->ldt && ctx->cs_d == 0u) ||
+        ctx->seg_base[I686_SEG_CS] || ctx->seg_base[I686_SEG_SS] ||
+        ctx->seg_base[I686_SEG_DS] || ctx->seg_base[I686_SEG_ES]) {
         return false;
     }
     if (ctx->ss_b == 0u) {
@@ -336,7 +357,8 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
             }
             return false;
         }
-        if (i686_seg_lookup(ctx, sel, &d) != SEG_F_OK) {
+        if (i686_seg_lookup(ctx, sel, &d) != SEG_F_OK ||
+            (ctx->bridge && (d.limit != UINT32_MAX || (d.type & 0x1Eu) != 0x12u))) {
             return false;
         }
     }
@@ -363,6 +385,7 @@ bool i686_seg_dbt_eligible(const i686_ctx_t *ctx)
  */
 static void raise_seg_fault(i686_ctx_t *ctx, uint32_t linear, uint32_t trapno)
 {
+    if (ctx->bridge) i686_bridge_fault(ctx, trapno, 0, linear);
     ctx->exit_arg = trapno; /* nonzero -> deliver_sync: SIGSEGV */
     ctx->fault_addr = linear;
     ctx->exit_dest = 0u; /* error code 0 (SDM: limit violation = #GP(0)) */
@@ -370,12 +393,7 @@ static void raise_seg_fault(i686_ctx_t *ctx, uint32_t linear, uint32_t trapno)
     (void)*(volatile uint8_t *)i686_guest_ptr(ctx, 0u);
 }
 
-static void raise_limit_fault(i686_ctx_t *ctx, uint32_t linear)
-{
-    raise_seg_fault(ctx, linear, 13u); /* #GP trapno */
-}
-
-void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
+static void check_segment(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
                          unsigned bytes, unsigned write)
 {
     uint16_t sel;
@@ -387,7 +405,7 @@ void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
     }
     sel = ctx->seg_sel[seg];
     if (is_null_sel(sel)) {
-        raise_limit_fault(ctx, linear); /* R7-8: null use is #GP(0) */
+        raise_seg_fault(ctx, linear, seg == I686_SEG_SS ? 12u : 13u); /* R7-8: null use is #GP(0) */
         return;
     }
     if ((sel & 0x4u) == 0u) {
@@ -428,7 +446,7 @@ checked:
      * readable ones loaded into data regs) never accept writes. */
     if (write != 0u) {
         if (((d.type & 0x08u) != 0u) || ((d.type & 0x02u) == 0u)) {
-            raise_limit_fault(ctx, linear);
+            raise_seg_fault(ctx, linear, seg == I686_SEG_SS ? 12u : 13u);
             return;
         }
     }
@@ -441,14 +459,22 @@ checked:
         uint32_t upper = (d.d_bit != 0u) ? 0xFFFFFFFFu : 0xFFFFu;
         uint64_t last = (uint64_t)off + (uint64_t)bytes - 1u;
         if (off <= d.limit || last > (uint64_t)upper) {
-            raise_limit_fault(ctx, linear);
+            raise_seg_fault(ctx, linear, seg == I686_SEG_SS ? 12u : 13u);
         }
         return;
     }
     if (d.limit < (uint32_t)(bytes - 1u) ||
         off > d.limit - (uint32_t)(bytes - 1u)) {
-        raise_limit_fault(ctx, linear);
+        raise_seg_fault(ctx, linear, seg == I686_SEG_SS ? 12u : 13u);
     }
+}
+
+void i686_seg_check_data(i686_ctx_t *ctx, uint8_t seg, uint32_t linear,
+                         unsigned bytes, unsigned write)
+{
+    check_segment(ctx, seg, linear, bytes, write);
+    if (ctx->bridge && bytes)
+        i686_bridge_access(ctx, linear, bytes, write ? A32H_DFAULT_WRITE : A32H_DFAULT_READ);
 }
 
 /* R7-43: instruction-specific alignment (#GP(0) before any memory or
