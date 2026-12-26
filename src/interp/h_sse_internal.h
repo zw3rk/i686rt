@@ -253,24 +253,17 @@ static inline void set_lane64(uint8_t *v, unsigned i, uint64_t b)
     memcpy(v + 8U * i, &b, 8);
 }
 
-/* R7-41: MMX registers alias the x87 stack — MM(i) is the
- * physical slot (TOP+i)&7, like every x87 access — not physical i,
- * which is only correct while TOP is zero. */
-static inline unsigned mm_phys(const i686_ctx_t *ctx, unsigned r)
-{
-    return ((unsigned)x87_top(ctx) + r) & 7U;
-}
-
+/* MMX uses physical x87 slots independently of TOP. Commit tags with
+ * the destination, after memory and exception checks have succeeded. */
 static inline uint64_t mm_rd(const i686_ctx_t *ctx, unsigned r)
 {
-    uint64_t v;
-    memcpy(&v, ctx->x87_st[mm_phys(ctx, r)], 8);
-    return v;
+    return mmx_get(ctx, r);
 }
 
 static inline void mm_wr(i686_ctx_t *ctx, unsigned r, uint64_t v)
 {
-    memcpy(ctx->x87_st[mm_phys(ctx, r)], &v, 8);
+    mmx_set(ctx, r, v);
+    ctx->ftag = 0;
 }
 
 static inline void int_vec_dst_fetch(i686_ctx_t *ctx, const x86_insn_t *insn,

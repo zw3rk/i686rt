@@ -73,7 +73,7 @@ static int h_fld_m32(i686_ctx_t *ctx, const x86_insn_t *insn)
         return done(ctx, insn);
     }
     /* R7-31: overflow faults with TOP unchanged. */
-    if (push_f32(ctx, ld_f32(ctx, x87_ea_checked(ctx, insn, 4u, 0u))) !=
+    if (push_real(ctx, x87_ea_checked(ctx, insn, 4u, 0u), 4u) !=
         I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
@@ -97,6 +97,7 @@ static int h_fxch(i686_ctx_t *ctx, const x86_insn_t *insn)
     if (x87_src(ctx, 0) || x87_src(ctx, insn->modrm_rm)) {
         return I686_EXIT_FAULT;
     }
+    if (p0 == p1) return done(ctx, insn);
     memcpy(tmp, &ctx->x87_st[p0][0], 16);
     memcpy(&ctx->x87_st[p0][0], &ctx->x87_st[p1][0], 16);
     memcpy(&ctx->x87_st[p1][0], tmp, 16);
@@ -308,7 +309,7 @@ static int h_fld_m64(i686_ctx_t *ctx, const x86_insn_t *insn)
         return done(ctx, insn);
     }
     /* R7-31: overflow faults with TOP unchanged. */
-    if (push_f64(ctx, ld_f64(ctx, x87_ea_checked(ctx, insn, 8u, 0u))) !=
+    if (push_real(ctx, x87_ea_checked(ctx, insn, 8u, 0u), 8u) !=
         I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }

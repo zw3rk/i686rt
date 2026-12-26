@@ -198,22 +198,34 @@ static inline void mem_wr(i686_ctx_t *ctx, uint32_t va, unsigned bytes, uint64_t
     }
 }
 
-static inline float ld_f32(i686_ctx_t *ctx, uint32_t va)
+/* Detect denormals in the source format, before widening erases that
+ * classification. The caller commits its stack change only on success. */
+static inline int load_real(i686_ctx_t *ctx, uint32_t va, unsigned bytes,
+                            double *d, uint8_t ext[10])
 {
-    uint32_t b = (uint32_t)mem_rd(ctx, va, 4);
-    float f;
-
-    memcpy(&f, &b, 4);
-    return f;
-}
-
-static inline double ld_f64(i686_ctx_t *ctx, uint32_t va)
-{
-    uint64_t b = mem_rd(ctx, va, 8);
-    double d;
-
-    memcpy(&d, &b, 8);
-    return d;
+    unsigned exc;
+    if (bytes == 4) {
+        uint32_t bits = (uint32_t)mem_rd(ctx, va, 4);
+        float f;
+        memcpy(&f, &bits, sizeof f);
+        if (ext) {
+            exc = x87_80_from_f32(ext, f);
+        } else {
+            exc = fpclassify(f) == FP_SUBNORMAL ? SW_DE : 0;
+            *d = f;
+        }
+    } else {
+        uint64_t bits = mem_rd(ctx, va, 8);
+        double v;
+        memcpy(&v, &bits, sizeof v);
+        if (ext) {
+            exc = x87_80_from_f64(ext, v);
+        } else {
+            exc = fpclassify(v) == FP_SUBNORMAL ? SW_DE : 0;
+            *d = v;
+        }
+    }
+    return x87_exc_raise(ctx, exc);
 }
 
 /* R7-9: x87 memory operands honor segment limits like every other
@@ -300,54 +312,18 @@ static inline int exc_ie_cmp(i686_ctx_t *ctx, double a, double b, int unordered,
 /* Default-mode double arithmetic with CW RC (exact-residual tricks)   */
 /* ------------------------------------------------------------------ */
 
-/* R7-39: all four rounding directions with exactness at zero.
- * err is the exact residual (true value = s + err, |err| < 1 ulp):
- * a nonzero err on the rounding side steps one ulp, otherwise s is
- * already correctly rounded.  Zero is signed: +tiny rounds to +0.0
- * or -0.0 according to direction, never across the zero. */
+/* Only the sign of the residual is needed. A tiny result rounded to
+ * signed zero steps away from zero only in the matching direction. */
 static inline double d_round_rc(i686_ctx_t *ctx, double s, double err)
 {
     unsigned rc = x87_round_mode(ctx);
 
-    if (err == 0.0 || isnan(s) || isinf(s)) {
-        return s;
-    }
-    if (rc == 1U) {
-        /* Toward -inf: a low true value steps down (this also
-         * carries +0.0 to -0.0); a high true value landing on
-         * -0.0 steps up to +0.0. */
-        if (err < 0.0) {
-            return nextafter(s, -INFINITY);
-        }
-        if (err > 0.0 && s == 0.0 && signbit(s) != 0) {
-            return nextafter(s, INFINITY);
-        }
-        return s;
-    }
-    if (rc == 2U) {
-        /* Toward +inf: mirror image (+0.0 with a low true value
-         * steps down to -0.0). */
-        if (err > 0.0) {
-            return nextafter(s, INFINITY);
-        }
-        if (err < 0.0 && s == 0.0 && signbit(s) == 0) {
-            return nextafter(s, -INFINITY);
-        }
-        return s;
-    }
-    if (rc == 3U) {
-        /* Toward zero, signed by signbit so +tiny truncates to
-         * +0.0 and -tiny to -0.0. */
-        if (signbit(s) == 0) {
-            if (err < 0.0) {
-                return nextafter(s, -INFINITY);
-            }
-        } else if (err > 0.0) {
-            return nextafter(s, INFINITY);
-        }
-        return s;
-    }
-    return s; /* rc == 0: the host already rounds to nearest-even */
+    if (err == 0.0 || !isfinite(s)) return s;
+    if (rc == 1U && err < 0.0) return nextafter(s, -INFINITY);
+    if (rc == 2U && err > 0.0) return nextafter(s, INFINITY);
+    if (rc == 3U && ((s > 0 && err < 0) || (s < 0 && err > 0)))
+        return nextafter(s, 0.);
+    return s;
 }
 
 /* Quiet-bit test for a double SNaN (mirrors the UCOM branch of
@@ -378,7 +354,7 @@ static inline void d_exc(i686_ctx_t *ctx, double a, double b, double s, double e
     if (isinf(s) && !isinf(a) && !isinf(b)) {
         x87_set_exc(ctx, SW_OE | SW_PE);
     }
-    if (s != 0.0 && !isinf(s) && fabs(s) < (double)FLT_MIN && err != 0.0) {
+    if (fabs(s) < DBL_MIN && err != 0.0) {
         x87_set_exc(ctx, SW_UE);
     }
 }
@@ -408,10 +384,17 @@ static inline double d_sub(i686_ctx_t *ctx, double a, double b)
 static inline double d_mul(i686_ctx_t *ctx, double a, double b)
 {
     double s = a * b;
-    double err = (isfinite(a) && isfinite(b)) ? fma(a, b, -s) : 0.0;
+    double err = 0.0;
+    if (isfinite(s) && a != 0.0 && b != 0.0) {
+        /* Compare in significand units so a nonzero residual cannot
+         * itself round to zero, even for an underflow to zero. */
+        int ea, eb;
+        double ma = frexp(a, &ea), mb = frexp(b, &eb);
+        err = fma(ma, mb, -scalbn(s, -ea - eb));
+    }
     double r = d_round_rc(ctx, s, err);
 
-    d_exc(ctx, a, b, s, err);
+    d_exc(ctx, a, b, r, err);
     return r;
 }
 
@@ -432,13 +415,18 @@ static inline double d_div(i686_ctx_t *ctx, double a, double b)
         x87_set_exc(ctx, SW_ZE);
         return copysign(HUGE_VAL, copysign(1.0, a) * copysign(1.0, b));
     }
-    err = (isfinite(a) && isfinite(b) && !isinf(s)) ? fma(-s, b, a) : 0.0;
-    {
-        double r = d_round_rc(ctx, s, err);
-
-        d_exc(ctx, a, b, s, err);
-        return r;
+    err = 0.0;
+    if (isfinite(s) && isfinite(b) && a != 0.0) {
+        /* (a - s*b)/b has the sign of the scaled remainder only for
+         * positive divisors. Scaling also preserves tiny remainders. */
+        int ea, eb;
+        double ma = frexp(a, &ea), mb = frexp(b, &eb);
+        err = fma(-scalbn(s, eb - ea), mb, ma);
+        if (b < 0.0) err = -err;
     }
+    double r = d_round_rc(ctx, s, err);
+    d_exc(ctx, a, b, r, err);
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -500,35 +488,24 @@ static inline unsigned x80calc(i686_ctx_t *ctx, unsigned kind, uint8_t out[10],
 
 /* R7-31: checked pushes (overflow validated before TOP moves;
  * the caller returns the fault with EIP at the instruction). */
-static inline int push_f32(i686_ctx_t *ctx, float f)
+static inline int push_f64(i686_ctx_t *ctx, double d)
 {
-    if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
-        return I686_EXIT_FAULT;
-    }
-    if (ctx->x87_80) {
-        uint8_t b[10];
-
-        x87_80_from_f32(b, f);
-        x87_set_ext80(ctx, 0, b);
-    } else {
-        x87_set_f64(ctx, 0, (double)f);
-    }
+    if (x87_push_checked(ctx)) return I686_EXIT_FAULT;
+    x87_set_f64(ctx, 0, d);
     return I686_INTERP_CONTINUE;
 }
 
-static inline int push_f64(i686_ctx_t *ctx, double d)
+static inline int push_real(i686_ctx_t *ctx, uint32_t va, unsigned bytes)
 {
-    if (x87_push_checked(ctx) != I686_INTERP_CONTINUE) {
+    if (!ctx->x87_80) {
+        double d;
+        if (load_real(ctx, va, bytes, &d, NULL)) return I686_EXIT_FAULT;
+        return push_f64(ctx, d);
+    }
+    uint8_t b[10];
+    if (load_real(ctx, va, bytes, NULL, b) || x87_push_checked(ctx))
         return I686_EXIT_FAULT;
-    }
-    if (ctx->x87_80) {
-        uint8_t b[10];
-
-        x87_80_from_f64(b, d);
-        x87_set_ext80(ctx, 0, b);
-    } else {
-        x87_set_f64(ctx, 0, d);
-    }
+    x87_set_ext80(ctx, 0, b);
     return I686_INTERP_CONTINUE;
 }
 

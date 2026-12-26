@@ -115,7 +115,12 @@ static unsigned addsub(uint8_t out[10], const uint8_t av[10], const uint8_t bv[1
                     c++;
                 }
             } else {
-                bool neg = u2_cmp(A, B) < 0;
+                int cmp = u2_cmp(A, B);
+                if (!cmp && !stick) {
+                    xf_out_zero(out, g_rc == 1u);
+                    return flags;
+                }
+                bool neg = cmp < 0;
                 if (neg) { S = u2_sub(B, A, &borrow); sgn = bsign; }
                 else { S = u2_sub(A, B, &borrow); sgn = a.sign; }
                 (void)borrow;
@@ -513,17 +518,14 @@ unsigned x87_80_fscale(uint8_t out[10], const uint8_t av[10], const uint8_t bv[1
     {
         uint64_t ma, mb;
         int32_t ea, eb;
-        int64_t n;
         xf_norm_num(&a, &ma, &ea);
         xf_norm_num(&b, &mb, &eb);
-        if (eb >= 64) n = 40000;
-        else if (eb <= -1) n = 0;
-        else n = (int64_t)(mb >> (63 - eb));
+        /* 40000 spans the extended exponent range including subnormals.
+         * Clamp the magnitude before converting to a signed scale. */
+        uint64_t mag = eb < 0 ? 0 : eb >= 16 ? 40000 : mb >> (63 - eb);
+        int32_t n = mag > 40000 ? 40000 : (int32_t)mag;
         if (b.sign) n = -n;
-        if (n > 40000) n = 40000;
-        if (n < -40000) n = -40000;
-        flags |= round_pack80(&r, a.sign, u2_fr(0, ma),
-                              (int32_t)((int64_t)ea + n - 63), false, g_pc);
+        flags |= round_pack80(&r, a.sign, u2_fr(0, ma), ea + n - 63, false, g_pc);
         xf_encode(&r, out);
     }
     return flags;

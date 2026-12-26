@@ -419,22 +419,24 @@ int xalu_shxd(i686_emit_ctx_t *e, const x86_insn_t *insn, int is_shrd,
     size_t to_done = 0;
     int have_done = 0;
 
-    if (count_is_reg == 0 && (count & 31U) == 0U) {
-        e->insn_count++; /* full no-op: no write, no flags */
-        return 0;
-    }
     if (is_mem != 0 && insn->pfx_lock != 0U) {
         return -1; /* LOCKed memory: the interpreter's atomic path */
     }
+    /* Like dshift_common, read the destination even when the masked
+     * count is zero. Only the write and flag update are conditional. */
+    if (count_is_reg == 0 && (count & 31U) == 0U) {
+        if (is_mem) xalu_load_rm(e, insn, XALU_A, width);
+        e->insn_count++;
+        return 0;
+    }
     xalu_sync_eflags(e);
+    xalu_load_rm(e, insn, XALU_A, width);
     if (count_is_reg != 0) {
-        /* wT2 = CL & 31; a zero masked count skips everything. */
         a64_emit_ubfm_w(b, XALU_T2, 1U, 0U, 7U);  /* CL */
         a64_emit_ubfm_w(b, XALU_T2, XALU_T2, 0U, 4U); /* & 31 */
         to_done = xalu_cbz_x_placeholder(b, 0, XALU_T2);
         have_done = 1;
     }
-    xalu_load_rm(e, insn, XALU_A, width);        /* A = dest */
     xalu_load_reg(b, XALU_B, insn->modrm_reg, width); /* B = src */
     if (width == 32U) {
         /* v = dest:src (SHLD) or src:dest (SHRD) in x11.  x13 is NOT

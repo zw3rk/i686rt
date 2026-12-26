@@ -296,7 +296,7 @@ static unsigned tr_classify(const x86_insn_t *insn)
     case I686_OP_ROR_EbIb: case I686_OP_ROR_EvIb:
     case I686_OP_SHLD_EvIb: case I686_OP_SHRD_EvIb:
         if (((insn->imm & 0xFFU) & 31U) == 0U) {
-            return TRC_TRANSPARENT;
+            return regonly ? TRC_TRANSPARENT : TRC_BARRIER;
         }
         return TRC_PARTIAL;
     case I686_OP_ROL_Eb1: case I686_OP_ROL_Ev1:
@@ -463,9 +463,11 @@ size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
                 continue;
             }
             if (cls[i] == (unsigned char)TRC_NZCV_READER) {
+                /* A skipped INC/DEC does not consume CF. Only a full
+                 * writer or an actual NZCV consumer proves that the
+                 * preceding lazy descriptor can be omitted. */
                 seen_nzcv_only =
-                    (seen_reg_j != 0U || seen_reg_incdec != 0U ||
-                     seen_nzcv_only != 0U)
+                    (seen_reg_j != 0U || seen_nzcv_only != 0U)
                         ? 1U
                         : 0U;
                 seen_reg_j = 0U;

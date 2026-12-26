@@ -98,7 +98,8 @@ static uint32_t sse_round_f64_to_f32(i686_ctx_t *ctx, double d)
 
     if (f64_nan(db)) {
         if (f64_snan(db)) ctx->sse_raised |= MXCSR_IE;
-        return F32_QNAN_INDEF;
+        return ((uint32_t)(db >> 32) & 0x80000000u) | 0x7fc00000u |
+               ((uint32_t)(db >> 29) & 0x003fffffu);
     }
     begin_f32(ctx, &saved);
     volatile double src = d;
@@ -748,8 +749,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
         /* D2 replay must publish the same physical MMX register and
          * all-valid tag word as the native conversion, only on success. */
-        mmx_set(ctx, insn->modrm_reg, out);
-        ctx->ftag = 0;
+        mm_wr(ctx, insn->modrm_reg, out);
     }
     return sse_done_nocheck(ctx, insn);
 }

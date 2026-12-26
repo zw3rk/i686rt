@@ -60,7 +60,7 @@ unsigned x87_80_f2xm1(uint8_t out[10], const uint8_t av[10])
             f_int = ma;
         } else {
             n = (int64_t)(ma >> (63 - ea));
-            f_int = ma - (uint64_t)(n << (63 - ea));
+            f_int = ma - ((uint64_t)n << (63 - ea));
         }
         if (a.sign) n = -n;
         if (n >= 16384) {
@@ -569,7 +569,7 @@ static unsigned to_ieee_bits(const xf_t *f, unsigned p, int emax, int emin,
             return flags | X_UE | X_PE;
         }
         sig = rnd_sig(m128, false, eff, f->sign, &inexact);
-        if (eff >= 1 && sig == (((uint64_t)1) << eff)) {
+        if (!tiny && sig == (UINT64_C(1) << p)) {
             sig >>= 1;
             exp++;
         }
@@ -587,9 +587,9 @@ static unsigned to_ieee_bits(const xf_t *f, unsigned p, int emax, int emin,
             uint64_t expf = (uint64_t)(exp + bias) << fracbits;
             *bits = expf | (sig - (((uint64_t)1) << (int)(p - 1)));
         } else {
-            int64_t sh = (int64_t)exp - eff + 1 + (int64_t)(fracbits - emin);
-            uint64_t frac = sh >= 64 ? 0 : (sig << sh);
-            *bits = frac;
+            /* Subnormals round in units of the least fraction bit.
+             * A carry into bit p-1 encodes the minimum normal directly. */
+            *bits = sig;
         }
         if (f->sign) *bits |= signbit;
     }

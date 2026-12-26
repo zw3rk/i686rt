@@ -667,15 +667,10 @@ void i686_x87_op_fscale(i686_ctx_t *ctx)
             return;
         }
         {
-            int n;
-
-            if (b >= 2147483648.0) {
-                n = 1075; /* saturates to signed infinity */
-            } else if (b <= -2147483648.0) {
-                n = -1075; /* saturates to signed zero */
-            } else {
-                n = (int)trunc(b);
-            }
+            /* Span every finite binary64 value down to half the
+             * smallest subnormal. The bounded cast truncates toward zero. */
+            const int span = DBL_MAX_EXP - DBL_MIN_EXP + DBL_MANT_DIG + 1;
+            int n = b >= span ? span : b <= -span ? -span : (int)b;
             x87_set_f64(ctx, 0, scalbn(a, n));
         }
     }

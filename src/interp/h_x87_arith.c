@@ -53,7 +53,7 @@ static int arith_d8dc(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind,
         } else {
             uint32_t va = x87_ea_checked(ctx, insn, mbytes, 0u);
             a = x87_get_f64(ctx, 0);
-            b = (mbytes == 4) ? (double)ld_f32(ctx, va) : ld_f64(ctx, va);
+            if (load_real(ctx, va, mbytes, &b, NULL)) return I686_EXIT_FAULT;
         }
         r = dcalc(ctx, k, a, b);
         /* R7-30: an unmasked raise inhibits the store below. */
@@ -78,11 +78,7 @@ static int arith_d8dc(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned kind,
         } else {
             uint32_t va = x87_ea_checked(ctx, insn, mbytes, 0u);
             x87_get_ext80(ctx, 0, sa);
-            if (mbytes == 4) {
-                x87_80_from_f32(sb, ld_f32(ctx, va));
-            } else {
-                x87_80_from_f64(sb, ld_f64(ctx, va));
-            }
+            if (load_real(ctx, va, mbytes, NULL, sb)) return I686_EXIT_FAULT;
         }
         exc = x80calc(ctx, k, r, sa, sb);
         /* R7-30: an unmasked raise inhibits the store below. */
@@ -151,7 +147,7 @@ static int do_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mbytes,
             b = x87_get_f64(ctx, insn->modrm_rm);
         } else {
             uint32_t va = x87_ea_checked(ctx, insn, mbytes, 0u);
-            b = (mbytes == 4) ? (double)ld_f32(ctx, va) : ld_f64(ctx, va);
+            if (load_real(ctx, va, mbytes, &b, NULL)) return I686_EXIT_FAULT;
         }
         /* An unmasked invalid comparison preserves condition codes and TOP. */
         if (exc_ie_cmp(ctx, a, b, isnan(a) || isnan(b), unordered))
@@ -169,11 +165,7 @@ static int do_fcom(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mbytes,
             x87_get_ext80(ctx, insn->modrm_rm, sb);
         } else {
             uint32_t va = x87_ea_checked(ctx, insn, mbytes, 0u);
-            if (mbytes == 4) {
-                x87_80_from_f32(sb, ld_f32(ctx, va));
-            } else {
-                x87_80_from_f64(sb, ld_f64(ctx, va));
-            }
+            if (load_real(ctx, va, mbytes, NULL, sb)) return I686_EXIT_FAULT;
         }
         x87_80_fcom(sa, sb, unordered, &c3, &c2, &c0);
         if (c0 && c2 && c3 &&
