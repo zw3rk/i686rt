@@ -6,6 +6,7 @@
 #include "os/host_bridge.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,8 @@ extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint
 #ifndef I686RT_NO_DBT
 extern void i686_dbt_invalidate_range(i686_ctx_t *, uint32_t, uint32_t);
 extern void i686_dbt_flush_all(void);
+extern void i686_dbt_enable_tso(void);
+extern void dbt_tcache_fini(void);
 #endif
 
 struct i686_bridge {
@@ -35,6 +38,15 @@ struct i686_bridge {
     void *opaque;
     uint32_t tid;
     uint32_t ldt_generation;
+    /* The initial binding owns the process, LDT, window and host handle.
+     * Serialize execution at instruction/block boundaries so descriptor and
+     * protection changes always see stopped CPUs. Never hold this mutex over
+     * a trap callback, which may wait for another guest thread. */
+    struct i686_bridge *root, *workers, *next;
+    pthread_mutex_t lock;
+    pthread_cond_t empty;
+    int32_t status;
+    bool stopping;
     bool child;
     bool repeating;
     sigjmp_buf checkpoint;
@@ -167,6 +179,7 @@ int i686_bridge_thread(i686_ctx_t *child, const i686_ctx_t *parent,
     struct i686_bridge *b = calloc(1, sizeof(*b));
     if (!b) return -1;
     b->child = true;
+    b->root = parent->bridge->root;
     b->handler = parent->bridge->handler;
     b->opaque = parent->bridge->opaque;
     b->tid = tid;
@@ -191,6 +204,15 @@ void i686_bridge_close(i686_ctx_t *ctx)
 {
     if (!ctx || !ctx->bridge) return;
     bool child = ctx->bridge->child;
+    if (!child) {
+        struct i686_bridge *root = ctx->bridge;
+        pthread_mutex_lock(&root->lock);
+        root->stopping = true;
+        while (root->workers) pthread_cond_wait(&root->empty, &root->lock);
+        pthread_mutex_unlock(&root->lock);
+        pthread_cond_destroy(&root->empty);
+        pthread_mutex_destroy(&root->lock);
+    }
 #ifndef I686RT_NO_DBT
     i686_dbt_flush_all();
 #endif
@@ -233,11 +255,23 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
     for (unsigned i = 0; i < boot.vmap_count; i++) {
         const a32h_darwin_vmap_t *m = maps + i;
         if (!m->len || ((m->va | m->len) & 4095u) || m->prot > 7 ||
-            m->va > UINT32_MAX - m->len ||
-            (i && m->va < maps[i-1].va + maps[i-1].len)) return -1;
+            (uint64_t)m->va + m->len > (1ULL << 32) ||
+            (i && m->va < (uint64_t)maps[i-1].va + maps[i-1].len)) return -1;
     }
     ctx->bridge = calloc(1, sizeof(*ctx->bridge));
     if (!ctx->bridge) return -1;
+    if (pthread_mutex_init(&ctx->bridge->lock, NULL)) {
+        free(ctx->bridge);
+        ctx->bridge = NULL;
+        return -1;
+    }
+    if (pthread_cond_init(&ctx->bridge->empty, NULL)) {
+        pthread_mutex_destroy(&ctx->bridge->lock);
+        free(ctx->bridge);
+        ctx->bridge = NULL;
+        return -1;
+    }
+    ctx->bridge->root = ctx->bridge;
     ctx->bridge->handler = fn;
     ctx->bridge->opaque = opaque;
     ctx->bridge->tid = boot.initial_tid;
@@ -259,7 +293,7 @@ int i686_bridge_boot(i686_ctx_t *ctx, a32h_trap_handler_fn fn, void *opaque)
     ctx->bridge->ldt_generation = st->gen;
     for (unsigned i = 0; i < boot.vmap_count; i++) {
         const a32h_darwin_vmap_t *m = maps + i;
-        if (rt32_vm_record_region(ctx, m->va, m->va + m->len, m->prot,
+        if (rt32_vm_record_region(ctx, m->va, (uint64_t)m->va + m->len, m->prot,
                                   m->flags, "[guest]")) goto fail;
     }
     memset(ctx->gpr, 0, sizeof(ctx->gpr));
@@ -489,10 +523,53 @@ static int exchange_trap(i686_ctx_t *ctx)
     return 0;
 }
 
-int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
+static void *worker_main(void *arg);
+
+/* Called with the process mutex held. Publish a detached worker only on
+ * success. The list pins every binding until its final host exchange. */
+static int spawn(i686_ctx_t *ctx, const a32h_x86_trap_t *t)
 {
-    if (!ctx || !ctx->bridge || !status || reload_segments(ctx, ctx->seg_sel)) return -1;
+    struct i686_bridge *root = ctx->bridge->root;
+    if (t->spawn_tid == root->tid) return -1;
+    for (struct i686_bridge *w = root->workers; w; w = w->next)
+        if (w->tid == t->spawn_tid) return -1;
+
+    i686_ctx_t *child = calloc(1, sizeof(*child));
+    if (!child) return -1;
+    if (i686_bridge_thread(child, ctx, t->spawn_tid, t->spawn_fs_base,
+                           t->spawn_gs_base)) {
+        free(child);
+        return -1;
+    }
+    child->eip = t->spawn_eip;
+    child->gpr[I686_REG_ESP] = t->spawn_esp;
+    child->gpr[I686_REG_EAX] = t->spawn_eax;
+    child->is_thread_clone = true;
+    pthread_attr_t attr;
+    pthread_t thread;
+    int rc = pthread_attr_init(&attr);
+    if (!rc) {
+        rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#ifndef I686RT_NO_DBT
+        i686_dbt_enable_tso();
+#endif
+        if (!rc) rc = pthread_create(&thread, &attr, worker_main, child);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc) {
+        free(child->bridge);
+        free(child);
+        return -1;
+    }
+    child->bridge->next = root->workers;
+    root->workers = child->bridge;
+    return 0;
+}
+
+static int run_locked(i686_ctx_t *ctx, int32_t *status)
+{
     struct i686_bridge *b = ctx->bridge;
+    struct i686_bridge *root = b->root;
     a32h_x86_trap_t *t = &b->trap;
     memset(t, 0, sizeof(*t));
     memset(&b->cpu, 0, sizeof(b->cpu));
@@ -500,6 +577,8 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     t->tid = b->tid;
     t->cpu_state_ptr = (uintptr_t)&b->cpu;
     while (!t->exit_reason) {
+        if (root->stopping) return 1;
+        if (reload_segments(ctx, ctx->seg_sel)) return -1;
         /* Consume the stop before the callback. A new request raised
          * while the host handles this one survives until the next run. */
         if (__atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) &&
@@ -508,7 +587,13 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
             break;
         }
         int r = step(ctx, true);
-        if (r == 0 || t->exit_reason) continue;
+        if (r == 0 || t->exit_reason) {
+            if (root->workers && !t->exit_reason) {
+                pthread_mutex_unlock(&root->lock);
+                pthread_mutex_lock(&root->lock);
+            }
+            continue;
+        }
         if (r == I686_EXIT_SVC) {
             t->exit_reason = A32H_DEXIT_SVC_TRAP;
             t->trap_vector = ctx->exit_arg;
@@ -529,13 +614,19 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     if (t->x86_trapno != 14) t->fault_kind = 0;
     snapshot(ctx);
     uint32_t next = b->cpu.next_eip;
-    if (exchange_trap(ctx)) return -1;
+    pthread_mutex_unlock(&root->lock);
+    int rc = exchange_trap(ctx);
+    pthread_mutex_lock(&root->lock);
+    if (root->stopping) return 1;
+    if (rc) return -1;
     uint32_t action = t->reply_action;
     if (action & ~(A32H_DACT_EXIT_PROCESS | A32H_DACT_EXIT_THREAD | A32H_DACT_FLUSH_ICACHE |
-                   A32H_DACT_SYNC_VM_PROT | A32H_DACT_DELIVER_SIGNAL | A32H_DACT_SYNC_LDT))
+                   A32H_DACT_SYNC_VM_PROT | A32H_DACT_DELIVER_SIGNAL | A32H_DACT_SYNC_LDT |
+                   A32H_DACT_SPAWN_THREAD))
         return -1;
-    if (action & (A32H_DACT_EXIT_PROCESS | A32H_DACT_EXIT_THREAD)) {
-        *status = t->exit_status;
+    if (action & A32H_DACT_EXIT_PROCESS) {
+        root->status = t->exit_status;
+        root->stopping = true;
         return 1;
     }
     /* Validate both ranges before performing any requested updates. */
@@ -543,7 +634,7 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
         (!t->flush_len || (uint64_t)t->flush_va + t->flush_len > (1ULL << 32)))
         return -1;
     if ((action & A32H_DACT_SYNC_VM_PROT) &&
-        (!t->prot_len || t->prot_va > UINT32_MAX - t->prot_len ||
+        (!t->prot_len || (uint64_t)t->prot_va + t->prot_len > (1ULL << 32) ||
          t->prot_flags > 7 || ((t->prot_va | t->prot_len) & 4095u))) return -1;
     if ((action & A32H_DACT_SYNC_LDT) && i686_bridge_sync_ldt(ctx)) return -1;
     if ((action & A32H_DACT_SYNC_VM_PROT) &&
@@ -552,12 +643,32 @@ int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
     if (action & A32H_DACT_FLUSH_ICACHE)
         i686_dbt_invalidate_range(ctx, t->flush_va, t->flush_va + t->flush_len);
 #endif
-    return resume(ctx, next);
+    if (!(action & A32H_DACT_EXIT_THREAD) && resume(ctx, next)) return -1;
+    if ((action & A32H_DACT_SPAWN_THREAD) && spawn(ctx, t)) return -1;
+    if (!(action & A32H_DACT_EXIT_THREAD)) return 0;
+    *status = t->exit_status;
+    return 1;
 }
 
-int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
+int i686_bridge_run(i686_ctx_t *ctx, int32_t *status)
 {
-    if (!ctx || !ctx->bridge || reload_segments(ctx, ctx->seg_sel)) return -1;
+    if (!ctx || !ctx->bridge || !status) return -1;
+    struct i686_bridge *root = ctx->bridge->root;
+    pthread_mutex_lock(&root->lock);
+    int rc = run_locked(ctx, status);
+    /* A raw leader exit leaves the other CPUs running. Keep the caller's
+     * stack and its device handle alive until the last worker retires. */
+    if (rc == 1 && root == ctx->bridge) {
+        while (root->workers) pthread_cond_wait(&root->empty, &root->lock);
+    }
+    if (root->stopping) *status = root->status;
+    pthread_mutex_unlock(&root->lock);
+    return rc;
+}
+
+static int thread_exit_locked(i686_ctx_t *ctx, int32_t status)
+{
+    if (reload_segments(ctx, ctx->seg_sel)) return -1;
     struct i686_bridge *b = ctx->bridge;
     memset(&b->cpu, 0, sizeof(b->cpu));
     b->trap = (a32h_x86_trap_t){
@@ -565,7 +676,53 @@ int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
         .exit_status = status, .cpu_state_ptr = (uintptr_t)&b->cpu
     };
     snapshot(ctx);
-    return exchange_trap(ctx);
+    struct i686_bridge *root = b->root;
+    pthread_mutex_unlock(&root->lock);
+    int rc = exchange_trap(ctx);
+    pthread_mutex_lock(&root->lock);
+    if (!rc && !root->stopping && (b->trap.reply_action & A32H_DACT_EXIT_PROCESS)) {
+        root->stopping = true;
+        root->status = b->trap.exit_status;
+    }
+    return rc;
+}
+
+int i686_bridge_thread_exit(i686_ctx_t *ctx, int32_t status)
+{
+    if (!ctx || !ctx->bridge) return -1;
+    struct i686_bridge *root = ctx->bridge->root;
+    pthread_mutex_lock(&root->lock);
+    int rc = thread_exit_locked(ctx, status);
+    pthread_mutex_unlock(&root->lock);
+    return rc;
+}
+
+static void *worker_main(void *arg)
+{
+    i686_ctx_t *ctx = arg;
+    struct i686_bridge *root = ctx->bridge->root;
+    int32_t status = 1;
+    int rc;
+    pthread_mutex_lock(&root->lock);
+    do {
+        rc = run_locked(ctx, &status);
+    } while (!rc);
+    if (!root->stopping && rc > 0) rc = thread_exit_locked(ctx, status);
+    if (!root->stopping && rc) {
+        root->stopping = true;
+        root->status = 1;
+    }
+#ifndef I686RT_NO_DBT
+    dbt_tcache_fini();
+#endif
+    struct i686_bridge **link = &root->workers;
+    while (*link != ctx->bridge) link = &(*link)->next;
+    *link = ctx->bridge->next;
+    free(ctx->bridge);
+    free(ctx);
+    if (!root->workers) pthread_cond_broadcast(&root->empty);
+    pthread_mutex_unlock(&root->lock);
+    return NULL;
 }
 
 static int device(void *opaque, uint32_t arch, unsigned long op, void *arg)

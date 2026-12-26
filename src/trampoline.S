@@ -91,13 +91,12 @@ _i686_jit_run_block:
     ldr     x23, [x11, #8]          /* slot->host_code (key@0, epoch@4,
                                        host_code@8) */
     cbz     x23, .Lexit             /* cleared slot -> C epilogue */
-    add     x25, x25, #1            /* one chained link: flush at .Lexit */
-    subs    x24, x24, #1            /* block budget: check pending_signals
-                                       every 4096 blocks */
-    b.gt    .Lcall_block
-    ldr     x14, [x19, #424]        /* ctx->pending_signals */
-    cbnz    x14, .Lexit
-    movz    x24, #0x1000
+    /* Emitted self-loops consume this same budget and can arrive with
+     * x24 already zero. Return to C even with no pending signals so a
+     * peer can run, publish process exit or quiesce this CPU for exec. */
+    subs    x24, x24, #1
+    b.le    .Lexit
+    add     x25, x25, #1
     b       .Lcall_block
 
 .Lexit:

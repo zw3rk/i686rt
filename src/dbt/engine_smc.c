@@ -103,21 +103,6 @@ static void smc_lock_release(void)
     atomic_store_explicit(&g_smc_lock, 0U, memory_order_release);
 }
 
-/* Exclusive-end clamp for i686_vm32_widen_prot (M2). hbase + h in
- * 32 bits wraps to 0 when hbase is the top host page (0xFFFFC000 on
- * 16 KiB, 0xFFFF0000 on 64 KiB). widen_prot treats end <= start as an
- * error and would cover nothing; clamping to 0xFFFFFFFF still covers
- * the last sub-page (0xFFFFF000) because widen rounds the exclusive
- * end up to a host multiple. */
-static uint32_t smc_span_end(uint32_t hbase, uint32_t h)
-{
-    uint64_t end64 = (uint64_t)hbase + (uint64_t)h;
-
-    if (end64 > UINT64_C(0xFFFFFFFF)) {
-        return 0xFFFFFFFFU;
-    }
-    return (uint32_t)end64;
-}
 
 void dbt_bump_cache_epoch(void)
 {
@@ -246,7 +231,7 @@ static void smc_unprotect_host(i686_ctx_t *ctx, uint32_t hbase, uint32_t h)
                  : atomic_load_explicit(&g_smc_regime,
                                         memory_order_acquire);
     if (regime == I686_VM_REGIME_A2 && h > SMC_PAGE && ctx != NULL) {
-        (void)i686_vm32_widen_prot(ctx, hbase, smc_span_end(hbase, h));
+        (void)i686_vm32_widen_prot(ctx, hbase, (uint64_t)hbase + h);
         return;
     }
     host = ((ctx != NULL)
@@ -311,7 +296,7 @@ void smc_protect(i686_ctx_t *ctx, uint32_t eip)
         smc_page_mark(hbase + off);
     }
     if (ctx != NULL && ctx->vm_regime == I686_VM_REGIME_A2 && h > SMC_PAGE) {
-        (void)i686_vm32_widen_prot(ctx, hbase, smc_span_end(hbase, h));
+        (void)i686_vm32_widen_prot(ctx, hbase, (uint64_t)hbase + h);
         smc_lock_release();
         return;
     }

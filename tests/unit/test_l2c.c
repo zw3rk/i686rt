@@ -112,7 +112,7 @@ int rt32_vm_munmap(i686_ctx_t *c, uint32_t addr, uint32_t len)
     return 0;
 }
 
-int rt32_vm_record_region(i686_ctx_t *c, uint32_t start, uint32_t end,
+int rt32_vm_record_region(i686_ctx_t *c, uint32_t start, uint64_t end,
                           uint32_t prot, uint32_t flags, const char *name)
 {
     (void)c;

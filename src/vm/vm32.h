@@ -84,7 +84,7 @@ void i686_vm32_exec_leave(void);
 
 /* Union host protection of one host page covering guest [start, end):
  * PROT_READ | PROT_WRITE when any sub-page is writable, never PROT_EXEC. */
-int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end);
+int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end);
 
 /* Widened (most-restrictive) host protection of every host page covering
  * guest [start, end): each host page carries the AND of its sub-page
@@ -96,8 +96,8 @@ int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end);
  * lock, and immediately re-widen.  Never PROT_EXEC. */
 /* Apply a proposed protection without publishing the page mirror.
  * proposed = -1 reuses the current mirror throughout. */
-int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint32_t end, int proposed);
-int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end);
+int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint64_t end, int proposed);
+int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end);
 
 struct timespec;
 long i686_vm32_futex(i686_ctx_t *ctx, uint32_t uaddr, uint32_t op,

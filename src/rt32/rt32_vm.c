@@ -176,9 +176,9 @@ static void vm_remove_region_at(size_t idx)
     g_vm_region_count--;
 }
 
-void rt32_vm_file_sync_prot_locked(uint32_t start, uint32_t end)
+void rt32_vm_file_sync_prot_locked(uint32_t start, uint64_t end)
 {
-    uint32_t cur = start;
+    uint64_t cur = start;
     (void)i686_vm_file_init((g_vm_root_ctx != NULL) ? g_vm_root_ctx->guest_base
                                                     : 0ULL);
     while (cur < end) {
@@ -187,7 +187,7 @@ void rt32_vm_file_sync_prot_locked(uint32_t start, uint32_t end)
         for (i = 0U; i < g_vm_region_count; i++) {
             const i686_region_t *r = &g_vm_regions[i];
             if (r->start <= cur && r->end > cur) {
-                uint32_t seg_end = (r->end < end) ? r->end : end;
+                uint64_t seg_end = (r->end < end) ? r->end : end;
                 i686_vm_file_set_prot(cur, seg_end - cur,
                                       (uint8_t)(r->prot & 0x7U));
                 i686_vm_file_flags_add(cur, seg_end - cur, 0x80u);
@@ -197,7 +197,7 @@ void rt32_vm_file_sync_prot_locked(uint32_t start, uint32_t end)
             }
         }
         if (!hit) {
-            uint32_t next = end;
+            uint64_t next = end;
             for (i = 0U; i < g_vm_region_count; i++) {
                 if (g_vm_regions[i].start > cur &&
                     g_vm_regions[i].start < next) {
@@ -216,7 +216,7 @@ void rt32_vm_file_sync_prot_locked(uint32_t start, uint32_t end)
  * intersection (AND) of its 4 KiB sub-page protections. Union (OR) is
  * reserved for the transient locked emulate window; leaving it in place
  * would expose a PROT_NONE hole beside a mapped sibling sub-page. */
-void rt32_vm_widen_protect_a2(i686_ctx_t *ctx, uint32_t start, uint32_t end)
+void rt32_vm_widen_protect_a2(i686_ctx_t *ctx, uint32_t start, uint64_t end)
 {
     if (ctx == NULL || end <= start ||
         ctx->vm_regime != I686_VM_REGIME_A2) {
@@ -224,7 +224,7 @@ void rt32_vm_widen_protect_a2(i686_ctx_t *ctx, uint32_t start, uint32_t end)
     }
     (void)i686_vm32_widen_prot(ctx, start, end);
 }
-static int vm_insert_region_raw(uint32_t start, uint32_t end,
+static int vm_insert_region_raw(uint32_t start, uint64_t end,
                                 uint32_t prot, uint32_t flags, const char *name)
 {
     if (start >= end || g_vm_region_count >= I686_MAX_REGIONS) {
@@ -252,7 +252,7 @@ static int vm_insert_region_raw(uint32_t start, uint32_t end,
     return 0;
 }
 
-static bool vm_file_contiguous(uint32_t end_a, uint32_t start_b)
+static bool vm_file_contiguous(uint64_t end_a, uint32_t start_b)
 {
     int fd_a = -1;
     int fd_b = -1;
@@ -296,12 +296,12 @@ static void vm_coalesce_regions_locked(void)
     }
     g_vm_region_count = dst + 1U;
 }
-static int vm_unmap_final_count(uint32_t s, uint32_t e, size_t *out_final)
+static int vm_unmap_final_count(uint32_t s, uint64_t e, size_t *out_final)
 {
     size_t fully = 0U;
     size_t interior = 0U;
     size_t i;
-    if (s >= e) {
+    if (s >= e || e > RT32_WINDOW_SIZE) {
         return -1;
     }
     for (i = 0U; i < g_vm_region_count; i++) {
@@ -318,14 +318,14 @@ static int vm_unmap_final_count(uint32_t s, uint32_t e, size_t *out_final)
     *out_final = g_vm_region_count - fully + interior;
     return 0;
 }
-int rt32_vm_can_unmap_locked(uint32_t s, uint32_t e)
+int rt32_vm_can_unmap_locked(uint32_t s, uint64_t e)
 {
     size_t fin = 0U;
     return (vm_unmap_final_count(s, e, &fin) != 0 || fin > I686_MAX_REGIONS)
                ? -1
                : 0;
 }
-int rt32_vm_unmap_regions_locked(uint32_t unmap_start, uint32_t unmap_end)
+int rt32_vm_unmap_regions_locked(uint32_t unmap_start, uint64_t unmap_end)
 {
     size_t i = 0U;
     size_t fin = 0U;
@@ -366,7 +366,7 @@ int rt32_vm_unmap_regions_locked(uint32_t unmap_start, uint32_t unmap_end)
     }
     return 0;
 }
-int rt32_vm_can_record_locked(uint32_t start, uint32_t end)
+int rt32_vm_can_record_locked(uint32_t start, uint64_t end)
 {
     size_t fin = 0U;
     if (start >= end || vm_unmap_final_count(start, end, &fin) != 0 ||
@@ -375,13 +375,13 @@ int rt32_vm_can_record_locked(uint32_t start, uint32_t end)
     }
     return 0;
 }
-int rt32_vm_record_region_locked(uint32_t start, uint32_t end,
+int rt32_vm_record_region_locked(uint32_t start, uint64_t end,
                                  uint32_t prot, uint32_t flags, const char *name)
 {
     char name_copy[64];
     uint32_t clean_flags;
     int rc;
-    if (start >= end) {
+    if (start >= end || end > RT32_WINDOW_SIZE) {
         return -1;
     }
     if (rt32_vm_can_record_locked(start, end) != 0) {
@@ -404,11 +404,11 @@ int rt32_vm_record_region_locked(uint32_t start, uint32_t end,
     rt32_vm_file_sync_prot_locked(start, end);
     return rc;
 }
-static int vm_mprotect_final_count(uint32_t s, uint32_t e, size_t *out_final)
+static int vm_mprotect_final_count(uint32_t s, uint64_t e, size_t *out_final)
 {
     size_t need = 0U;
     size_t i;
-    if (s >= e) {
+    if (s >= e || e > RT32_WINDOW_SIZE) {
         return -1;
     }
     for (i = 0U; i < g_vm_region_count; i++) {
@@ -421,14 +421,14 @@ static int vm_mprotect_final_count(uint32_t s, uint32_t e, size_t *out_final)
     *out_final = g_vm_region_count + need;
     return 0;
 }
-int rt32_vm_can_mprotect_locked(uint32_t s, uint32_t e)
+int rt32_vm_can_mprotect_locked(uint32_t s, uint64_t e)
 {
     size_t fin = 0U;
     return (vm_mprotect_final_count(s, e, &fin) != 0 || fin > I686_MAX_REGIONS)
                ? -1
                : 0;
 }
-int rt32_vm_mprotect_regions_locked(uint32_t mp_start, uint32_t mp_end,
+int rt32_vm_mprotect_regions_locked(uint32_t mp_start, uint64_t mp_end,
                                     uint32_t prot)
 {
     size_t i = 0U;
@@ -484,7 +484,7 @@ int rt32_vm_mprotect_regions_locked(uint32_t mp_start, uint32_t mp_end,
     return 0;
 }
 
-bool rt32_vm_range_overlaps_locked(uint32_t start, uint32_t end)
+bool rt32_vm_range_overlaps_locked(uint32_t start, uint64_t end)
 {
     for (size_t i = 0U; i < g_vm_region_count && g_vm_regions[i].start < end; i++) {
         if (g_vm_regions[i].end > start) {
@@ -494,14 +494,14 @@ bool rt32_vm_range_overlaps_locked(uint32_t start, uint32_t end)
     return false;
 }
 
-bool rt32_vm_check_mapped_range_locked(uint32_t start, uint32_t end,
+bool rt32_vm_check_mapped_range_locked(uint32_t start, uint64_t end,
                                        uint32_t *out_prot, uint32_t *out_flags,
                                        char *out_name, size_t name_sz)
 {
-    if (start >= end) {
+    if (start >= end || end > RT32_WINDOW_SIZE) {
         return false;
     }
-    uint32_t cur = start;
+    uint64_t cur = start;
     bool     first = true;
     uint32_t first_prot  = 0U;
     uint32_t first_flags = 0U;
@@ -686,7 +686,7 @@ int rt32_vm_init(i686_ctx_t *ctx, uint64_t requested_window)
     return 0;
 }
 
-int rt32_vm_record_region(i686_ctx_t *ctx, uint32_t start, uint32_t end,
+int rt32_vm_record_region(i686_ctx_t *ctx, uint32_t start, uint64_t end,
                           uint32_t prot, uint32_t flags, const char *name)
 {
     if (!ctx || start >= end) {

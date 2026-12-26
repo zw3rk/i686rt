@@ -198,13 +198,13 @@ static int vm_mprotect_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     uint64_t end64       = (uint64_t)addr + aligned_len;
     if (addr < I686_LOW_GUARD_SIZE ||
         aligned_len == 0ULL ||
-        end64 > (uint64_t)I686_TASK_SIZE_TOP ||
-        !rt32_vm_check_mapped_range_locked(addr, (uint32_t)end64, NULL, NULL,
+        end64 > (ctx->bridge ? RT32_WINDOW_SIZE : I686_TASK_SIZE_TOP) ||
+        !rt32_vm_check_mapped_range_locked(addr, end64, NULL, NULL,
                                            NULL, 0U)) {
         return -ENOMEM;
     }
 
-    if (rt32_vm_can_mprotect_locked(addr, (uint32_t)end64) != 0) {
+    if (rt32_vm_can_mprotect_locked(addr, end64) != 0) {
         return -ENOMEM;
     }
     /* Capacity is preflighted under the VM lock. Leave both VMA and
@@ -213,14 +213,14 @@ static int vm_mprotect_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     int rc = 0;
     if (subpage) {
         i686_vm32_subpage_lock();
-        rc = i686_vm32_cover(ctx, addr, (uint32_t)end64, (int)prot);
+        rc = i686_vm32_cover(ctx, addr, end64, (int)prot);
     } else if (mprotect(i686_guest_ptr(ctx, addr), (size_t)aligned_len,
                         i686_host_prot(ctx, prot)) != 0) {
         rc = i686_host_error(errno);
         /* Linux can change earlier VMAs before a later one rejects. */
-        (void)i686_vm32_widen_prot(ctx, addr, (uint32_t)end64);
+        (void)i686_vm32_widen_prot(ctx, addr, end64);
     }
-    if (!rc && rt32_vm_mprotect_regions_locked(addr, (uint32_t)end64, prot))
+    if (!rc && rt32_vm_mprotect_regions_locked(addr, end64, prot))
         rc = -ENOMEM;
     if (subpage) i686_vm32_subpage_unlock();
     return rc;

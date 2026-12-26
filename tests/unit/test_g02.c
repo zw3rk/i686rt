@@ -173,6 +173,7 @@ static void run(i686_ctx_t *c, mock_t *m, uint32_t ip, uint32_t reason)
 #include "g02_cpu.h"
 #include "g02_sse.h"
 #include "g02_precision.h"
+#include "g02_lifecycle.h"
 
 static void query(i686_ctx_t *c, mock_t *m, uint8_t op, uint8_t modrm, uint16_t sel,
                   bool ok, uint32_t result)
@@ -708,6 +709,7 @@ int main(int argc, char **argv)
     CHECK(!i686_vm32_init(&cpu, UINT64_MAX));
     CHECK(!mprotect(i686_guest_ptr(&cpu, CODE), 0x70000, PROT_READ | PROT_WRITE));
     linux_precision(&cpu);
+    lifecycle(&cpu);
     i686_seg_init(&peer);
     CHECK(peer.ldt && ((i686_segstate_t *)peer.ldt)->ldt_bm[0] == UINT32_MAX);
     free(peer.ldt);

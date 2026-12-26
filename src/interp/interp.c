@@ -31,6 +31,7 @@
 #endif
 
 #include "dbt/aot/aot.h"
+#include "vm/vm32.h"
 #include "interp/flags.h"
 #include "interp/interp.h"
 #include "os/marshal.h"
@@ -182,8 +183,8 @@ void i686_diag_fault(i686_ctx_t *ctx)
         size_t i;
         for (i = 0U; i < ctx->region_count; i++) {
             const i686_region_t *rg = &ctx->regions[i];
-            (void)fprintf(stderr, "MAP %08x-%08x %c%c%c %s\n",
-                          rg->start, rg->end,
+            (void)fprintf(stderr, "MAP %08x-%08llx %c%c%c %s\n",
+                          rg->start, (unsigned long long)rg->end,
                           (rg->prot & 0x1U) ? 'r' : '-',
                           (rg->prot & 0x2U) ? 'w' : '-',
                           (rg->prot & 0x4U) ? 'x' : '-',
@@ -456,8 +457,8 @@ static void diag(const char *what, const i686_ctx_t *ctx, uint16_t op)
         for (i = 0U; i < ctx->region_count; i++) {
             const i686_region_t *rg = &ctx->regions[i];
             (void)fprintf(stderr,
-                          "MAP %08x-%08x %c%c%c %s\n",
-                          rg->start, rg->end,
+                          "MAP %08x-%08llx %c%c%c %s\n",
+                          rg->start, (unsigned long long)rg->end,
                           (rg->prot & 0x1U) ? 'r' : '-',
                           (rg->prot & 0x2U) ? 'w' : '-',
                           (rg->prot & 0x4U) ? 'x' : '-',
@@ -470,8 +471,6 @@ static void diag(const char *what, const i686_ctx_t *ctx, uint16_t op)
  * handlers (D2). Returns 0 on success, or the terminal exit reason. */
 static int interp_step(i686_ctx_t *ctx)
 {
-    extern void i686_vm32_exec_enter(const i686_ctx_t *);
-    extern void i686_vm32_exec_leave(void);
     x86_insn_t insn;
     i686_interp_fn fn;
     int r;
@@ -538,7 +537,6 @@ int i686_interp_step(i686_ctx_t *ctx)
 {
     if (s_fault_jmp || ctx->bridge) return interp_step(ctx);
     /* Standalone callers have no outer engine checkpoint. */
-    extern void i686_vm32_exec_leave(void);
     sigjmp_buf jb;
     int r;
     if (sigsetjmp(jb, 1)) {
@@ -554,8 +552,6 @@ int i686_interp_step(i686_ctx_t *ctx)
 
 static int interp_run(i686_ctx_t *ctx)
 {
-    extern void i686_vm32_exec_enter(const i686_ctx_t *);
-    extern void i686_vm32_exec_leave(void);
     static int s_faults_installed;
     sigjmp_buf fault_jmp;
     int faulted;
@@ -607,8 +603,6 @@ static int interp_run(i686_ctx_t *ctx)
         /* Retry only host protection faults on mapped guest pages. */
         if (faulted == 1 && fa >= ctx->guest_base &&
             fa < ctx->guest_base + 0x100000000ULL) {
-            extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t,
-                                            uint32_t);
             extern int i686_spurious_emulate(i686_ctx_t *, uint32_t);
             extern int i686_spurious_allow(i686_ctx_t *, uint32_t);
             uint32_t rga = (uint32_t)(fa - ctx->guest_base);
@@ -626,7 +620,7 @@ static int interp_run(i686_ctx_t *ctx)
                      ctx->vm_host_page <= 4096u) &&
                     i686_spurious_allow(ctx, rga) != 0 &&
                     i686_vm32_widen_prot(ctx, rga & ~0xFFFU,
-                                         (rga & ~0xFFFU) + 0x1000U) == 0) {
+                                         (rga & ~0xFFFU) + 0x1000ULL) == 0) {
                     s_last_remap_ga = (uint64_t)rga;
                     i686_fault_arm(&fault_jmp);
                     goto run_loop; /* cover re-asserted; retry */

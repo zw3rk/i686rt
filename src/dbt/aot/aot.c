@@ -126,8 +126,7 @@ bool i686_mem_is_unaligned(const void *p, unsigned width)
 bool i686_span_mapped_writable(const i686_ctx_t *ctx, uint32_t ea,
                                unsigned bytes)
 {
-    uint64_t end;
-    uint32_t cur;
+    uint64_t end, cur;
     size_t i;
     if (ctx == NULL || bytes == 0U) {
         return false;
@@ -148,7 +147,7 @@ bool i686_span_mapped_writable(const i686_ctx_t *ctx, uint32_t ea,
         return true;
     }
     cur = ea;
-    while (cur < (uint32_t)end) {
+    while (cur < end) {
         bool ok = false;
         for (i = 0U; i < ctx->region_count; i++) {
             const i686_region_t *r = &ctx->regions[i];

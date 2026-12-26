@@ -108,7 +108,7 @@ enum {
 
 typedef struct i686_region {
     uint32_t start;
-    uint32_t end;
+    uint64_t end;  /* exclusive, including 0x100000000 for the last guest page */
     uint32_t prot;
     uint32_t flags;
     char     name[64];
@@ -360,10 +360,10 @@ _Static_assert(offsetof(i686_ctx_t, ibtc_hits) == 464, "ibtc_hits must be at off
 /* C-only tail pin (C6a dead-flag elimination): the DBT emitters bump
  * flags_elided from generated code with a register-offset X-form
  * load/store; the offset rides a MOVZ immediate (offset >> 3). */
-#define I686_CTX_FLAGS_ELIDED_OFFSET 76992U
+#define I686_CTX_FLAGS_ELIDED_OFFSET 81088U
 _Static_assert(offsetof(i686_ctx_t, flags_elided) ==
                    I686_CTX_FLAGS_ELIDED_OFFSET,
-               "flags_elided must be at offset 76992 (emitted-code pinned)");
+               "flags_elided must be at offset 81088 (emitted-code pinned)");
 _Static_assert(offsetof(i686_ctx_t, ras_hits) == 472, "ras_hits must be at offset 472");
 _Static_assert(offsetof(i686_ctx_t, ras_top) == 480, "ras_top must be at offset 480");
 _Static_assert(offsetof(i686_ctx_t, ras) == 488, "ras must be at offset 488 (0x1e8)");

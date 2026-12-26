@@ -155,7 +155,7 @@ static int tr_page_readable(const i686_ctx_t *ctx, uint32_t va)
     }
     for (i = 0U; i < ctx->region_count; i++) {
         uint32_t start = ctx->regions[i].start;
-        uint32_t end = ctx->regions[i].end;
+        uint64_t end = ctx->regions[i].end;
         if (end > start && page >= start && page < end) {
             return (ctx->regions[i].prot & 0x05U) != 0U ? 1 : 0;
         }

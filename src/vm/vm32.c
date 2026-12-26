@@ -241,7 +241,7 @@ void i686_vm32_fini(i686_ctx_t *ctx)
     i686_vm_file_fini();
 }
 
-int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
+int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end)
 {
     uint64_t host_page;
     uint64_t hva_start;
@@ -249,7 +249,7 @@ int i686_vm32_union_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
     uint64_t page;
     int prot;
     uint32_t a;
-    if (ctx == NULL || end <= start) {
+    if (ctx == NULL || end <= start || end > (1ULL << 32)) {
         return -1;
     }
     host_page = (ctx->vm_host_page != 0u) ? (uint64_t)ctx->vm_host_page : 4096u;
@@ -276,14 +276,14 @@ extern int i686_dbt_smc_page_marked(uint32_t guest_page);
 /* Most-restrictive cover: the host page denies whatever any sub-page
  * denies.  Untracked (never-mapped) sub-pages read prot 0 and therefore
  * restrict, which keeps munmap-created holes trapping (C2-2). */
-int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint32_t end,
+int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint64_t end,
                     int proposed)
 {
     uint64_t host_page;
     uint64_t hva_start;
     uint64_t hva_end;
     uint64_t page;
-    if (ctx == NULL || end <= start) {
+    if (ctx == NULL || end <= start || end > (1ULL << 32)) {
         return -1;
     }
     host_page = (ctx->vm_host_page != 0u) ? (uint64_t)ctx->vm_host_page : 4096u;
@@ -320,7 +320,7 @@ int i686_vm32_cover(i686_ctx_t *ctx, uint32_t start, uint32_t end,
     return 0;
 }
 
-int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint32_t end)
+int i686_vm32_widen_prot(i686_ctx_t *ctx, uint32_t start, uint64_t end)
 {
     return i686_vm32_cover(ctx, start, end, -1);
 }

@@ -24,6 +24,7 @@
 #endif
 
 #include "dbt/aot/aot.h"
+#include "vm/vm32.h"
 #include "dbt/emit.h"
 #include "dbt/engine_internal.h"
 #include "interp/interp.h"
@@ -470,10 +471,6 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
         {
             extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t,
                                               uint32_t *, uint32_t *);
-            extern void i686_vm32_subpage_lock(void);
-            extern void i686_vm32_subpage_unlock(void);
-            extern int i686_vm32_union_prot(i686_ctx_t *, uint32_t, uint32_t);
-            extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t, uint32_t);
             bool a2_subpage = (ctx->vm_regime == I686_VM_REGIME_A2 &&
                                ctx->vm_host_page > 4096U);
             uint32_t rprot0 = 0U;
@@ -495,10 +492,10 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
             if (a2_subpage && p0_ok) {
                 i686_vm32_subpage_lock();
                 (void)i686_vm32_union_prot(ctx, vpn0 << 12U,
-                                           (vpn0 << 12U) + 0x1000U);
+                                           (vpn0 << 12U) + 0x1000ULL);
                 if (p1_ok) {
                     (void)i686_vm32_union_prot(ctx, vpn1 << 12U,
-                                               (vpn1 << 12U) + 0x1000U);
+                                               (vpn1 << 12U) + 0x1000ULL);
                 }
             } else if (smc_on && p0_ok) {
                 smc_protect(ctx, eip);
@@ -541,10 +538,10 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
             if (len == 0U) {
                 if (a2_subpage && p0_ok) {
                     (void)i686_vm32_widen_prot(ctx, vpn0 << 12U,
-                                               (vpn0 << 12U) + 0x1000U);
+                                               (vpn0 << 12U) + 0x1000ULL);
                     if (p1_ok) {
                         (void)i686_vm32_widen_prot(ctx, vpn1 << 12U,
-                                                   (vpn1 << 12U) + 0x1000U);
+                                                   (vpn1 << 12U) + 0x1000ULL);
                     }
                     i686_vm32_subpage_unlock();
                 }
@@ -565,10 +562,10 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
                     }
                 } else {
                     (void)i686_vm32_widen_prot(ctx, vpn0 << 12U,
-                                               (vpn0 << 12U) + 0x1000U);
+                                               (vpn0 << 12U) + 0x1000ULL);
                     if (p1_ok) {
                         (void)i686_vm32_widen_prot(ctx, vpn1 << 12U,
-                                                   (vpn1 << 12U) + 0x1000U);
+                                                   (vpn1 << 12U) + 0x1000ULL);
                     }
                 }
                 i686_vm32_subpage_unlock();
@@ -667,7 +664,6 @@ static int dbt_run(i686_ctx_t *ctx)
                           memory_order_relaxed);
     int faulted = sigsetjmp(fj, 1);
     if (faulted) {
-        extern void i686_vm32_exec_leave(void);
         uint64_t fa = i686_fault_addr();
         extern int i686_deliver_sync(i686_ctx_t *, int);
         extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t,
@@ -710,7 +706,6 @@ static int dbt_run(i686_ctx_t *ctx)
         }
         if (faulted == 1 && fa >= ctx->guest_base &&
             fa < ctx->guest_base + 0x100000000ULL) {
-            extern int i686_vm32_widen_prot(i686_ctx_t *, uint32_t, uint32_t);
             extern int i686_spurious_emulate(i686_ctx_t *, uint32_t);
             extern int i686_spurious_allow(i686_ctx_t *, uint32_t);
             uint32_t rga = (uint32_t)(fa - ctx->guest_base);
@@ -727,7 +722,7 @@ static int dbt_run(i686_ctx_t *ctx)
                      ctx->vm_host_page <= 4096u) &&
                     i686_spurious_allow(ctx, rga) != 0 &&
                     i686_vm32_widen_prot(ctx, rga & ~0xFFFU,
-                                         (rga & ~0xFFFU) + 0x1000U) == 0) {
+                                         (rga & ~0xFFFU) + 0x1000ULL) == 0) {
                     s_last_remap_ga = (uint64_t)rga;
                     goto dispatch;
                 }
@@ -749,8 +744,6 @@ dispatch:
     for (;;) {
         if (__atomic_load_n(&ctx->exec_retire, __ATOMIC_ACQUIRE))
             return i686_thread_retire(ctx);
-        extern void i686_vm32_exec_enter(const i686_ctx_t *);
-        extern void i686_vm32_exec_leave(void);
         dbt_sync_thread_cache(ctx);
         dbt_graveyard_drain();
         /* Native SIMD cannot deliver precise unmasked #XM faults. */
