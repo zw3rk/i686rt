@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "i686rt.h"
 #include "interp/interp.h"
@@ -35,7 +36,6 @@
 
 extern int g_pass;
 extern int g_fail;
-extern i686_interp_fn t_reg[I686_OP_COUNT];
 extern uint8_t g_window[0x10000];
 extern i686_ctx_t ctx;
 

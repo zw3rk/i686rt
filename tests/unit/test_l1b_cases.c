@@ -280,8 +280,8 @@ void t_pushf_popf(void)
     i = mk(I686_OP_POPF);
     i.len = 1U;
     run(c, I686_OP_POPF, &i);
-    /* popped settable bits: CF|PF|ZF|IF|DF; IOPL/RF/VM bits masked out */
-    CHECK(c->eflags == 0x647U);
+    /* CPL3 with IOPL 0 leaves IF clear. CF, PF, ZF and DF are writable. */
+    CHECK(c->eflags == 0x447U);
     CHECK(c->gpr[I686_REG_ESP] == 0x8004U);
     CHECK(c->lazy_op == (uint32_t)I686_FOP_NONE);
 
@@ -316,7 +316,9 @@ void t_flag_bits_sahf_lahf(void)
     run(c, I686_OP_CMC, &i);
     CHECK((c->eflags & I686_EF_CF) != 0U);
 
-    /* CLC/STC/CLI/STI/CLD/STD leave the other bits alone */
+    /* CLC/STC/CLD/STD leave the other bits alone. CLI/STI belong to the
+     * segment handlers: at CPL3 they raise #GP(0) (exit_arg 13, error
+     * code 0) without touching IF or EIP. */
     c = new_ctx();
     c->eflags = I686_EF_CF | I686_EF_IF | I686_EF_DF | 0x02U;
     i = mk(I686_OP_CLC);
@@ -329,19 +331,29 @@ void t_flag_bits_sahf_lahf(void)
     run(c, I686_OP_STC, &i);
     CHECK((c->eflags & I686_EF_CF) != 0U);
     i = mk(I686_OP_CLI);
-    run(c, I686_OP_CLI, &i);
-    CHECK((c->eflags & I686_EF_IF) == 0U);
+    i.len = 1U;
+    CHECK(run_rc(c, I686_OP_CLI, &i) == I686_EXIT_FAULT);
+    CHECK(c->exit_arg == 13U); /* #GP(0) */
+    CHECK(c->exit_dest == 0U);
+    CHECK((c->eflags & I686_EF_IF) != 0U); /* fault precedes any IF change */
     CHECK((c->eflags & I686_EF_DF) != 0U);
+    CHECK(c->eip == 0x1003U); /* resumable at the faulting insn */
+    c->eflags &= ~I686_EF_IF;
     i = mk(I686_OP_STI);
-    run(c, I686_OP_STI, &i);
-    CHECK((c->eflags & I686_EF_IF) != 0U);
+    i.len = 1U;
+    CHECK(run_rc(c, I686_OP_STI, &i) == I686_EXIT_FAULT);
+    CHECK(c->exit_arg == 13U);
+    CHECK(c->exit_dest == 0U);
+    CHECK((c->eflags & I686_EF_IF) == 0U);
+    CHECK(c->eip == 0x1003U);
     i = mk(I686_OP_CLD);
     run(c, I686_OP_CLD, &i);
     CHECK((c->eflags & I686_EF_DF) == 0U);
     i = mk(I686_OP_STD);
     run(c, I686_OP_STD, &i);
     CHECK((c->eflags & I686_EF_DF) != 0U);
-    CHECK(c->eip == 0x100BU); /* one 1-byte insn + five mk() defaults of 2 */
+    /* CLC(1) + STC(2) advance; CLI/STI faults do not; CLD/STD mk() len 2. */
+    CHECK(c->eip == 0x1007U);
 
     /* SAHF: SF/ZF/AF/PF/CF from AH, OF and the rest preserved */
     c = new_ctx();

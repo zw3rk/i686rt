@@ -155,17 +155,17 @@ test-p2-busybox-oracle: busybox ## Oracle self-check: run the fetched i686 busyb
 ## ------------------------------------------------------------------ ##
 
 difftest: build fixtures ## Differential-trace test_p1_isa under interp vs dbt (tools/difftest.sh; DIFFTEST: EQUAL)
-	tools/difftest.sh $(BUILD_DIR)/test_p1_isa
+	timeout -k 5s 120s env I686RT_BIN="$(I686RT_BIN)" tools/difftest.sh $(BUILD_DIR)/test_p1_isa
 
 test-p3-lima: fixtures busybox ## RC3 differential: test_p1_isa + busybox echo smoke, interp vs dbt (single PASS)
 	@set -e; \
 	mkdir -p $(BUILD_DIR)/bb; \
 	for a in sh ls echo cat; do ln -sf ../busybox-i686 $(BUILD_DIR)/bb/$$a; done; \
-	tools/difftest.sh $(BUILD_DIR)/test_p1_isa >$(BUILD_DIR)/difftest-p1.log || { \
+	timeout -k 5s 120s env I686RT_BIN="$(I686RT_BIN)" tools/difftest.sh $(BUILD_DIR)/test_p1_isa >$(BUILD_DIR)/difftest-p1.log || { \
 	  cat $(BUILD_DIR)/difftest-p1.log; echo "FAIL: test_p1_isa difftest not EQUAL"; exit 1; }; \
 	grep -Fxq PASS $(BUILD_DIR)/difftest-p1.log || { echo "FAIL: ISA missing PASS"; exit 1; }; \
 	out=$$(PATH="$(CURDIR)/$(BUILD_DIR)/bb:$$PATH" \
-	  tools/difftest.sh $(BUILD_DIR)/busybox-i686 sh -c 'echo ok'); \
+	  timeout -k 5s 120s env I686RT_BIN="$(I686RT_BIN)" tools/difftest.sh $(BUILD_DIR)/busybox-i686 sh -c 'echo ok'); \
 	case "$$out" in *"DIFFTEST: EQUAL"*) ;; *) \
 	  printf '%s\n' "$$out"; echo "FAIL: busybox difftest not EQUAL"; exit 1;; esac; \
 	printf '%s\n' "$$out" | grep -Fxq ok || { echo "FAIL: busybox missing ok"; exit 1; }; \
@@ -429,8 +429,23 @@ $(BUILD_DIR)/test_l1d: tests/unit/test_l1d.c tests/unit/test_l1d_cases.c tests/u
 test-l1d: $(BUILD_DIR)/test_l1d ## Check branch, bit and trap handlers
 	timeout --kill-after=5s 15s ./$<
 
+.PHONY: test-l1b test-l1c test-l5b
+check-full: test-l1b test-l1c test-l5b
+# Exercise the production decoder, flags and handler registry as in L1d.
+$(BUILD_DIR)/test_l1b: tests/unit/test_l1b.c tests/unit/test_l1b_cases.c tests/unit/test_l1b_internal.h src/interp/interp.c $(L1D_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< tests/unit/test_l1b_cases.c $(L1D_RUNTIME) -pthread -lm -o $@
+
+$(BUILD_DIR)/test_l1c: tests/unit/test_l1c.c src/interp/interp.c $(L1D_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(L1D_RUNTIME) -pthread -lm -o $@
+
+$(BUILD_DIR)/test_l5b: tests/unit/test_l5b.c tests/unit/test_l5b_cases.c tests/unit/test_l5b_internal.h src/interp/interp.c $(L1D_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< tests/unit/test_l5b_cases.c $(L1D_RUNTIME) -pthread -lm -o $@
+
+test-l1b test-l1c test-l5b: test-%: $(BUILD_DIR)/test_%
+	timeout --kill-after=5s 30s ./$<
+
 ifeq ($(G02_DEFS),)
-DBT_SUITES := test-l3a test-l3b test-l3c
+DBT_SUITES := test-l3a test-l3b test-l3c test-l4c test-l5a
 .PHONY: $(DBT_SUITES)
 check-full: $(DBT_SUITES)
 $(BUILD_DIR)/test_l3%: tests/unit/test_l3%.c tests/unit/test_l3_jit.h $(G02_RUNTIME) $(HDRS)
@@ -438,6 +453,12 @@ $(BUILD_DIR)/test_l3%: tests/unit/test_l3%.c tests/unit/test_l3_jit.h $(G02_RUNT
 
 $(DBT_SUITES): test-%: $(BUILD_DIR)/test_%
 	timeout --kill-after=5s 30s ./$<
+
+$(BUILD_DIR)/test_l4c: tests/unit/test_l4c.c tests/unit/test_l3_jit.h $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+$(BUILD_DIR)/test_l5a: tests/unit/test_l5a.c tests/unit/test_l5a_cases.c tests/unit/test_l5a_internal.h tests/unit/test_l3_jit.h $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) tests/unit/test_l5a.c tests/unit/test_l5a_cases.c $(G02_RUNTIME) -pthread -lm -o $@
 endif
 
 .PHONY: test-l2c

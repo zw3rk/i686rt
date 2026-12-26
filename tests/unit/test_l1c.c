@@ -6,18 +6,10 @@
  *
  * Builds hand-made x86_insn_t values and drives the handlers in
  * src/interp/h_mov.c and src/interp/h_string.c against a fake 64 KiB
- * guest window (guest_base = malloc'ed slab).  The coordinator-owned
- * translation units (decode.c, flags.c, interp.c) are represented by
- * minimal reference implementations of exactly the frozen symbols the
- * handlers import: x86_reg_read/write, x86_rm_read/write, the lazy
- * i686_flags_sub recording, and i686_interp_register itself.
- *
- * Flag effects are asserted on the lazy descriptor (lazy_op/src1/src2/
- * res), not on materialized EFLAGS — flags.c is deliberately absent.
- * DF is driven directly through ctx->eflags (bit 10 lives outside the
- * lazy descriptor per SPEC D6).  Prints "L1C OK" on success.
+ * guest window using the runtime decoder and lazy flags.
  */
 
+#include "interp/interp.c"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,41 +31,33 @@ static int t_fails;
         }                                                                    \
     } while (0)
 
-/* Direct guest-window access (endian-independent byte math). */
-static uint32_t t_gm_read(const i686_ctx_t *ctx, uint32_t va, unsigned width)
+/* Direct guest-window access (endian-independent byte math).  These
+ * helpers take a BYTE count (the test call sites pass 1/2/4); the
+ * production decoder handles its own bit-to-byte conversion. */
+static uint32_t t_gm_read(const i686_ctx_t *ctx, uint32_t va, unsigned nbytes)
 {
     const uint8_t *p = (const uint8_t *)i686_guest_ptr(ctx, va);
     uint32_t v = 0;
 
-    for (unsigned i = 0; i < width; i++) {
+    for (unsigned i = 0; i < nbytes; i++) {
         v |= (uint32_t)p[i] << (8U * i);
     }
     return v;
 }
 
-static void t_gm_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val)
+static void t_gm_write(i686_ctx_t *ctx, uint32_t va, unsigned nbytes, uint32_t val)
 {
     uint8_t *p = (uint8_t *)i686_guest_ptr(ctx, va);
 
-    for (unsigned i = 0; i < width; i++) {
+    for (unsigned i = 0; i < nbytes; i++) {
         p[i] = (uint8_t)(val >> (8U * i));
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* interp.c stand-in: registry + invocation                            */
-/* ------------------------------------------------------------------ */
-
-static i686_interp_fn t_tab[65536];
-
-void i686_interp_register(uint16_t op, i686_interp_fn fn)
-{
-    t_tab[op] = fn;
-}
-
 static int run(i686_ctx_t *ctx, x86_insn_t *insn)
 {
-    i686_interp_fn fn = t_tab[insn->op];
+    i686_interp_fn fn = s_registry[insn->op];
 
     if (fn == NULL) {
         t_fails++;
@@ -85,110 +69,28 @@ static int run(i686_ctx_t *ctx, x86_insn_t *insn)
 }
 
 /* ------------------------------------------------------------------ */
-/* decode.c stand-ins (frozen signatures)                              */
-/* ------------------------------------------------------------------ */
-
-/* x86 partial-register semantics: byte writes to 0-3 touch bits 7:0 of
- * EAX..EBX, to 4-7 bits 15:8; word writes preserve bits 31:16. */
-uint32_t x86_reg_read(const i686_ctx_t *ctx, uint8_t reg, unsigned width)
-{
-    uint32_t full;
-
-    if (width == 1U) {
-        if (reg < 4U) {
-            return ctx->gpr[reg] & 0xffU;
-        }
-        return (ctx->gpr[reg - 4U] >> 8) & 0xffU;
-    }
-    full = ctx->gpr[reg & 7U];
-    if (width == 2U) {
-        return full & 0xffffU;
-    }
-    return full;
-}
-
-void x86_reg_write(i686_ctx_t *ctx, uint8_t reg, unsigned width, uint32_t val)
-{
-    if (width == 1U) {
-        if (reg < 4U) {
-            ctx->gpr[reg] = (ctx->gpr[reg] & 0xffffff00U) | (val & 0xffU);
-        } else {
-            uint8_t r = (uint8_t)(reg - 4U);
-            ctx->gpr[r] = (ctx->gpr[r] & 0xffff00ffU) | ((val & 0xffU) << 8);
-        }
-    } else if (width == 2U) {
-        uint8_t r = reg & 7U;
-        ctx->gpr[r] = (ctx->gpr[r] & 0xffff0000U) | (val & 0xffffU);
-    } else {
-        ctx->gpr[reg & 7U] = val;
-    }
-}
-
-static uint32_t t_ea_off(const i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    uint32_t off = insn->ea_disp;
-
-    if (insn->ea_base != 0xFFU) {
-        off += ctx->gpr[insn->ea_base & 7U];
-    }
-    if (insn->ea_index != 0xFFU) {
-        off += ctx->gpr[insn->ea_index & 7U] << insn->ea_scale;
-    }
-    return off; /* 32-bit wrap; tests stay inside the window anyway */
-}
-
-static uint8_t t_ea_seg(const x86_insn_t *insn)
-{
-    if (insn->pfx_seg != 0xFFU) {
-        return insn->pfx_seg;
-    }
-    /* SS default when the base register is EBP/ESP (x86 rule). */
-    if (insn->ea_base == I686_REG_EBP || insn->ea_base == I686_REG_ESP) {
-        return I686_SEG_SS;
-    }
-    return I686_SEG_DS;
-}
-
-uint32_t x86_rm_read(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width)
-{
-    if (insn->has_modrm != 0U && insn->modrm_mod == 3U) {
-        return x86_reg_read(ctx, insn->modrm_rm, width);
-    }
-    return t_gm_read(ctx, t_ea_off(ctx, insn) + ctx->seg_base[t_ea_seg(insn)], width);
-}
-
-void x86_rm_write(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width, uint32_t val)
-{
-    if (insn->has_modrm != 0U && insn->modrm_mod == 3U) {
-        x86_reg_write(ctx, insn->modrm_rm, width, val);
-        return;
-    }
-    t_gm_write(ctx, t_ea_off(ctx, insn) + ctx->seg_base[t_ea_seg(insn)], width, val);
-}
-
-/* ------------------------------------------------------------------ */
-/* flags.c stand-in: lazy SUB recording per the frozen flags.h text    */
-/* ------------------------------------------------------------------ */
-
-void i686_flags_sub(i686_ctx_t *ctx, uint32_t src1, uint32_t src2, unsigned width)
-{
-    uint32_t mask = (width <= 1U) ? 0xffU : (width == 2U) ? 0xffffU : 0xffffffffU;
-
-    ctx->lazy_op = I686_FOP_SUB;
-    ctx->lazy_src1 = src1 & mask;
-    ctx->lazy_src2 = src2 & mask;
-    ctx->lazy_res = (src1 - src2) & mask;
-}
-
-/* ------------------------------------------------------------------ */
-/* Harness                                                             */
-/* ------------------------------------------------------------------ */
+extern void i686_interp_seg_init(void);
 
 static void t_reset(i686_ctx_t *ctx)
 {
     memset(ctx, 0, sizeof(*ctx));
     memset(t_win, 0, T_WIN_SIZE);
     ctx->guest_base = (uintptr_t)t_win;
+    /* PUSHA and ENTER preflight every destination before writing. */
+    ctx->region_count = 1;
+    ctx->regions[0].end = T_WIN_SIZE;
+    ctx->regions[0].prot = 3;
+    /* Valid flat selectors (mirrors main.c CS/DS/ES/SS; FS/GS use the
+     * flat data alias too so seg limit checks pass on override paths —
+     * individual cases still override seg_base as needed). */
+    ctx->seg_sel[I686_SEG_CS] = 0x23U;
+    ctx->seg_sel[I686_SEG_DS] = 0x2bU;
+    ctx->seg_sel[I686_SEG_ES] = 0x2bU;
+    ctx->seg_sel[I686_SEG_SS] = 0x2bU;
+    ctx->seg_sel[I686_SEG_FS] = 0x2bU;
+    ctx->seg_sel[I686_SEG_GS] = 0x2bU;
+    ctx->cs_d = 1U;
+    ctx->ss_b = 1U;
     ctx->eflags = 0x202U; /* reserved bit 1 + IF */
     ctx->gpr[I686_REG_ESP] = 0x8000U;
 }
@@ -865,6 +767,7 @@ int main(void)
     memset(t_win, 0, T_WIN_SIZE);
 
     i686_interp_mov_init(); /* also registers the string ops */
+    i686_interp_seg_init(); /* POP_FS / MOV_SwEw (h_seg.c) */
 
     t_reset(&ctx);
     test_mov_rm(&ctx);

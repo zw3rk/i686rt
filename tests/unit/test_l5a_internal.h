@@ -53,7 +53,6 @@ typedef struct {
 } case_t;
 
 extern uint8_t  *g_win;
-extern uint8_t  *g_code;
 extern uint32_t  g_epoch;
 extern int       g_pass;
 extern int       g_fail;

@@ -7,6 +7,19 @@
 
 #include "test_l5a_internal.h"
 
+/* Exceptional four-byte comparisons and conversions must decline
+ * before the destination changes. Only HLT may cause the final #GP. */
+static void check_fallback(const case_t *k)
+{
+    uint32_t fr = 0, fa = 0, fd = 0;
+    prime(k);
+    ctx_setup(&g_c, k);
+    int rc = dbt_engine(&g_c, &fr, &fa, &fd);
+    CHECK(fr == I686_EXIT_UNDEF && fa == 4U && fd == CASE_EIP);
+    CHECK(rc == I686_EXIT_FAULT && g_c.eip == CASE_EIP + k->clen &&
+          g_c.exit_arg == 13 && !g_c.exit_dest);
+}
+
 void run_l5a_part2(void)
 {
     /* 9. ADD/SUB/MUL/DIV ps/pd/ss/sd (NEON-intrinsic expectations;
@@ -94,13 +107,14 @@ void run_l5a_part2(void)
             {0x3F800000U, 0x40400000U, 0x3F800000U, 0U},  /* 1,3,1,0    */
             {0x40A00000U, 0x40A00000U, 0x40A00000U, 0x40A00000U},
             {0x3F800000U, 0x3F800000U, nan, 0x3F800000U},
-            {0x40000000U, 0U, 0x42484000U, 0U},           /* 2.0d       */
+            {0U, 0x40000000U, 0x42484000U, 0U},           /* 2.0d       */
             {0x3F800000U, 0xDEADBEEFU, 0xCAFEBABEU, 0U},  /* 1.0f       */
         };
         case_t k = {code, sizeof code, NULL,
                     {0U, 0U, 0U, 0U, 0U, 0U, DATA1, DATA2},
                     0U, xmm, 0U, 0U, {0U, 0U, 0U}};
-        if (run_case("cmpp predicates", &k) == 0) {
+        check_fallback(&k);
+        {
             static const uint32_t m = 0xFFFFFFFFU;
             static const uint32_t e0[4] = {m, 0U, 0U, m}; /* eq; -0.0==0.0 */
             static const uint32_t e2[4] = {0U, 0U, 0U, 0U}; /* lt: 5<1.. all F */
@@ -110,8 +124,20 @@ void run_l5a_part2(void)
             xmm_eq(0, e0);
             xmm_eq(2, e2);
             xmm_eq(3, e3);
-            xmm_eq(4, e4); /* 2.0 != 0.5, upper lanes preserved */
+            xmm_eq(4, e4); /* 2.0 != packed source as double, upper lanes preserved */
             xmm_eq(5, e5); /* 1.0 <= 1.0, upper lanes preserved */
+        }
+        /* Exercise the same five predicates on the native finite path. */
+        uint32_t finite[8][4];
+        memcpy(finite, xmm, sizeof finite);
+        finite[0][2] = finite[3][2] = 0x40000000U;
+        k.xmm = (const uint32_t (*)[4])finite;
+        if (run_case("finite cmpp predicates", &k) == 0) {
+            xmm_eq(0, (uint32_t[]){UINT32_MAX, 0, 0, UINT32_MAX});
+            xmm_eq(2, (uint32_t[]){0, 0, 0, 0});
+            xmm_eq(3, (uint32_t[]){0, 0, 0, 0});
+            xmm_eq(4, (uint32_t[]){UINT32_MAX, UINT32_MAX, 0x42484000U, 0});
+            xmm_eq(5, (uint32_t[]){UINT32_MAX, 0xDEADBEEFU, 0xCAFEBABEU, 0});
         }
     }
 
@@ -342,26 +368,27 @@ void run_l5a_part2(void)
             0x0F, 0xAE, 0x16,             /* ldmxcsr [esi]  */
             0x0F, 0xAE, 0x1F,             /* stmxcsr [edi]  */
             0x0F, 0x77,                   /* emms           */
-            0xF3, 0x0F, 0x90, 0xC0,       /* pause          */
-            0xB8, 0x33, 0x00, 0x00, 0x00, /* mov eax, 0x33  */
+            0xF3, 0x90,                   /* pause          */
         };
         static const uint32_t mem[4] = {0x00009F80U, 0U, 0U, 0U};
         case_t k = {code, sizeof code, mem,
-                    {0U, 0U, 0U, 0U, 0U, 0U, DATA1, DATA2},
+                    {0x12345678U, 0U, 0U, 0U, 0U, 0U, DATA1, DATA2},
                     0U, NULL, 0x1F80U, 0x5555U, {0U, 0U}};
         if (run_case("mxcsr/emms/pause", &k) == 0) {
             CHECK(g_c.mxcsr == 0x00009F80U);
             CHECK(data_word(DATA2, 0) == 0x00009F80U);
             CHECK(g_c.ftag == 0xFFFFU);
-            CHECK(g_c.gpr[I686_REG_EAX] == 0x33U);
+            CHECK(memcmp(g_c.gpr, k.gpr, sizeof k.gpr) == 0);
+            CHECK(g_c.eflags == 0x2U);
         }
     }
 
-    /* 17. R15-1: CVTSD2SS/CVTPD2PS of a NaN must match the interpreter's
-     * -QNaN (0xFFC00000), not the host FCVT(N) result (0x7FC00000).
-     * NaN lanes take the D2 interpret-one exit at the convert's own PC
-     * (first exit UNDEF with the convert length); finite lanes,
-     * including Infs, stay on the fast native path. */
+    /* 17. R15-1: CVTSD2SS/CVTPD2PS of an exceptional (+qNaN/+Inf) lane
+     * takes the D2 interpret-one exit at the convert's own PC (first
+     * exit UNDEF with the convert length, result from the interpreter
+     * oracle): a positive qNaN converts to the positive quiet NaN
+     * 0x7FC00000 (sign preserved), +Inf to +Inf 0x7F800000. Neither is
+     * executed by the native FCVT(N) path. */
     {
         static const uint8_t sd_nan[] = {0xF2, 0x0F, 0x5A, 0xC3};
         static const uint8_t pd_nan[] = {0x66, 0x0F, 0x5A, 0xC3};
@@ -397,40 +424,31 @@ void run_l5a_part2(void)
             {0U, 0U, 0U, 0U},
         };
         case_t k;
-        uint32_t fr, fa, fd;
-        int rc;
-        /* CVTSD2SS qNaN -> 0xFFC00000 via interpret-one. */
+        /* CVTSD2SS +qNaN -> 0x7FC00000 via interpret-one. */
         memset(&k, 0, sizeof(k));
         k.code = sd_nan; k.clen = sizeof sd_nan;
         k.xmm = (const uint32_t (*)[4])xmm;
-        prime(&k);
-        ctx_setup(&g_c, &k);
-        rc = dbt_engine(&g_c, &fr, &fa, &fd);
-        CHECK(rc == I686_EXIT_FAULT);
-        CHECK(fr == I686_EXIT_UNDEF && fa == 4U && fd == CASE_EIP);
-        CHECK(xmm_word(0, 0) == 0xFFC00000U);
+        check_fallback(&k);
+        CHECK(xmm_word(0, 0) == 0x7FC00000U);
         CHECK(g_c.mxcsr == 0x1F80U);
-        /* CVTPD2PS {qNaN, 1.5} -> {0xFFC00000, 0x3FC00000}. */
+        /* CVTPD2PS {+qNaN, 1.5} -> {0x7FC00000, 0x3FC00000}. */
         memset(&k, 0, sizeof(k));
         k.code = pd_nan; k.clen = sizeof pd_nan;
         k.xmm = (const uint32_t (*)[4])xmm_pd;
-        prime(&k);
-        ctx_setup(&g_c, &k);
-        rc = dbt_engine(&g_c, &fr, &fa, &fd);
-        CHECK(rc == I686_EXIT_FAULT);
-        CHECK(fr == I686_EXIT_UNDEF && fa == 4U && fd == CASE_EIP);
-        CHECK(xmm_word(0, 0) == 0xFFC00000U);
+        check_fallback(&k);
+        CHECK(xmm_word(0, 0) == 0x7FC00000U);
         CHECK(xmm_word(0, 1) == 0x3FC00000U);
         CHECK(xmm_word(0, 2) == 0U && xmm_word(0, 3) == 0U);
         CHECK(g_c.mxcsr == 0x1F80U);
-        /* CVTSD2SS +Inf stays fully native with 0x7F800000. */
+        /* CVTSD2SS +Inf: exceptional exponent bits take the same
+         * interpret-one fallback (UNDEF at the convert PC), and the
+         * interpreter oracle yields +Inf 0x7F800000. */
         memset(&k, 0, sizeof(k));
         k.code = sd_inf; k.clen = sizeof sd_inf;
         k.xmm = (const uint32_t (*)[4])xmm_inf;
-        if (run_case("cvtsd2ss inf native", &k) == 0) {
-            CHECK(xmm_word(0, 0) == 0x7F800000U);
-            CHECK(g_c.mxcsr == 0x1F80U);
-        }
+        check_fallback(&k);
+        CHECK(xmm_word(0, 0) == 0x7F800000U);
+        CHECK(g_c.mxcsr == 0x1F80U);
     }
 }
 

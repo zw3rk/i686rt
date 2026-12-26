@@ -69,6 +69,27 @@ done
 if ! run -n test-p1-fixture | grep -Fq 'tools/run_i386.sh alpine:3.20'; then
     echo 'missing bounded P1 oracle'; failed=1
 fi
+# With only BUILD_DIR supplied, both recipes must use the computed
+# translator for each engine and each guest. A command-line I686RT_BIN
+# would be exported automatically and hide a missing recipe assignment.
+cat > "$d/i686rt" <<'CUSTOM'
+#!/bin/sh
+echo "$I686RT_ENGINE" >> "$TMPDIR/engines"
+exec "$TMPDIR/runner" "$@"
+CUSTOM
+chmod +x "$d/i686rt"
+for target in difftest test-p3-lima; do
+    : > "$d/engines"
+    count=2
+    if [ "$target" = test-p3-lima ]; then count=4; fi
+    if ! OUTPUT=PASS STATUS=0 "$MAKE" -s --no-print-directory -o build -o fixtures -o busybox \
+         BUILD_DIR="$d" "$target" >"$d/log" 2>&1 ||
+       [ "$(wc -l < "$d/engines")" -ne "$count" ]; then
+        cat "$d/log"
+        echo "$target missed the translator in BUILD_DIR"
+        failed=1
+    fi
+done
 for target in test-p1-fixture test-p1-lima test-p1-hl test-p4-hl test-p3-lima; do
     OUTPUT=PASS STATUS=0 run "$target" >"$d/log" 2>&1 || { cat "$d/log"; exit 1; }
     if OUTPUT=PASS STATUS=7 run "$target" >"$d/log" 2>&1; then

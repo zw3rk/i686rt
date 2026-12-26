@@ -111,17 +111,6 @@ static void ctx_setup(i686_ctx_t *c, const case_t *k)
     c->gdt_tls_slots[0] = c->seg_base[I686_SEG_FS] = k->fs_base;
 }
 
-/* interp_run substitutes the opcode for the trap number. Step through
- * the sentinel so the test can check the architectural #GP(0) too. */
-static int through_hlt(i686_ctx_t *ctx)
-{
-    for (unsigned i = 0; i < 32; ++i) {
-        int rc = i686_interp_step(ctx);
-        if (rc != I686_INTERP_CONTINUE) return rc;
-    }
-    return -1;
-}
-
 static int sentinel_fault(int rc, const i686_ctx_t *ctx, const case_t *k)
 {
     return rc == I686_EXIT_FAULT && ctx->exit_arg == 13 && !ctx->exit_dest &&
@@ -155,7 +144,7 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
         }
         if (c->exit_reason == I686_EXIT_UNDEF) {
             c->eip = c->exit_dest;
-            return through_hlt(c);
+            return test_through_hlt(c);
         }
         return (int)c->exit_reason;
     }
@@ -216,7 +205,7 @@ static outcome_t run_case(const char *name, const case_t *k)
 
     prime(k);
     ctx_setup(&ref, k);
-    rc = through_hlt(&ref);
+    rc = test_through_hlt(&ref);
     if (!sentinel_fault(rc, &ref, k)) {
         printf("FAIL %s: reference rc=%d\n", name, rc);
         g_fail++;

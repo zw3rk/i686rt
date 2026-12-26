@@ -10,7 +10,7 @@
  * (an HLT sentinel ends the stream), and checks:
  *
  *  1. the LOCK instruction was EMITTED natively: the block exit is
- *     HLT with arg == 0 and dest one byte past the HLT. A declined
+ *     UNDEF with arg == 1 at the HLT sentinel. A declined
  *     LOCK would end the block as UNDEF with the LOCK's own length;
  *  2. the memory effect, the register effect, and EFLAGS match a host
  *     __atomic/__sync oracle executed over a shadow copy of the data
@@ -20,8 +20,7 @@
  *  3. the full final state (GPRs, EFLAGS, EIP, data window) is
  *     bit-identical to the interpreter oracle run on a fresh prime.
  *
- * Compiles and runs on aarch64 Linux only (the DBT emits and executes
- * A64; run inside the arm64 docker VM).  Expected final line: L4C OK.
+ * Runs on AArch64 Darwin and Linux. Expected final line: L4C OK.
  */
 
 #define _GNU_SOURCE /* MAP_ANONYMOUS/MAP_NORESERVE, as in src/rt32 */
@@ -49,15 +48,7 @@ extern size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
                                  size_t cap);
 extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                                    void *cur_entry, const void *epoch_ptr);
-
-/* src/dbt/engine.c is not linked into this unit test (it pulls the whole
- * runtime loop); src/os/clone.c's thread_entry references the engine
- * entry point.  No guest thread is cloned here — never reached. */
-int i686_dbt_run(i686_ctx_t *ctx)
-{
-    (void)ctx;
-    return -1;
-}
+#include "test_l3_jit.h"
 
 #define WIN_SIZE  0x1000000UL /* 16 MiB fake guest window (RW)       */
 #define CODE_CAP  4096U
@@ -89,7 +80,6 @@ typedef struct {
 } case_t;
 
 static uint8_t  *g_win;
-static uint8_t  *g_code;
 static uint32_t  g_epoch;
 static int       g_pass;
 static int       g_fail;
@@ -230,10 +220,25 @@ static void prime(const case_t *k)
     memcpy(&g_win[DATA_VA], &k->data, 4U);
 }
 
+/* Flat process segments (mirrors main.c): a zeroed ctx leaves DS null,
+ * so the interpreter leg faults #GP(0) on segment limit checks before
+ * the LOCK insn executes — both legs then agree on a premature fault
+ * and the differential proves nothing. */
+static void seg_flat_init(i686_ctx_t *c)
+{
+    c->seg_sel[I686_SEG_CS] = 0x23U;
+    c->seg_sel[I686_SEG_DS] = 0x2bU;
+    c->seg_sel[I686_SEG_ES] = 0x2bU;
+    c->seg_sel[I686_SEG_SS] = 0x2bU;
+    c->cs_d = 1U;
+    c->ss_b = 1U;
+}
+
 static void ctx_setup(i686_ctx_t *c, const case_t *k)
 {
     memset(c, 0, sizeof(*c));
     c->guest_base = (uint64_t)(uintptr_t)g_win;
+    seg_flat_init(c);
     c->eip = CASE_EIP;
     memcpy(c->gpr, k->gpr, sizeof(c->gpr));
     c->gpr[I686_REG_EBX] = DATA_VA; /* [ebx] is the atomic operand */
@@ -248,12 +253,12 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
     unsigned iter;
 
     for (iter = 0U; iter < 32U; iter++) {
-        size_t len = i686_dbt_translate(c, c->eip, g_code, CODE_CAP);
-        if (len == 0U) {
+        uint8_t *code = test_jit_begin(CODE_CAP);
+        if (!i686_dbt_translate(c, c->eip, code, CODE_CAP)) {
+            rt_host_jit_free(code, CODE_CAP);
             return -1;
         }
-        (void)i686_jit_run_block(c, (const void *)g_code, NULL,
-                                 (const void *)&g_epoch);
+        test_jit_run(c, code, CODE_CAP, &g_epoch);
         if (iter == 0U) {
             *first_reason = c->exit_reason;
             *first_arg = c->exit_arg;
@@ -265,7 +270,7 @@ static int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
         }
         if (c->exit_reason == I686_EXIT_UNDEF) {
             c->eip = c->exit_dest;
-            return i686_interp_run(c);
+            return test_through_hlt(c);
         }
         return (int)c->exit_reason;
     }
@@ -299,7 +304,7 @@ static void run_case(const char *name, const case_t *k)
      * declined LOCK would have ended block 1 with UNDEF and the
      * LOCK's own length instead. */
     CHECK(fr == I686_EXIT_UNDEF && fa == 1U && fd == CASE_EIP + k->clen);
-    CHECK(c.eip == CASE_EIP + k->clen);
+    CHECK(c.exit_arg == 13 && !c.exit_dest && c.eip == CASE_EIP + k->clen);
 
     memcpy(&got_data, &g_win[DATA_VA], 4U);
     CHECK(got_data == mem);
@@ -321,12 +326,13 @@ static void run_case(const char *name, const case_t *k)
      * R7-23: both legs terminate at the HLT sentinel's #GP fault. */
     prime(k);
     ctx_setup(&ref, k);
-    rc = i686_interp_run(&ref);
+    rc = test_through_hlt(&ref);
     if (rc != I686_EXIT_FAULT) {
         printf("FAIL %s: reference rc=%d\n", name, rc);
         g_fail++;
         return;
     }
+    CHECK(ref.exit_arg == 13 && !ref.exit_dest && ref.eip == CASE_EIP + (uint32_t)k->clen); /* reached the sentinel */
     {
         uint32_t ref_data;
         unsigned i;
@@ -370,12 +376,16 @@ static void run_unaligned_case(const char *name, const uint8_t *code,
     memset(&g_win[DATA_VA + 4U], 0, 8U);
     memset(&c, 0, sizeof(c));
     c.guest_base = (uint64_t)(uintptr_t)g_win;
+    seg_flat_init(&c);
     c.eip = CASE_EIP;
     c.gpr[I686_REG_EAX] = base;
     c.gpr[I686_REG_EBX] = src;
     c.eflags = 0x2U;
     rc = dbt_engine(&c, &fr, &fa, &fd);
     CHECK(rc == I686_EXIT_FAULT);
+    /* Completion at the HLT sentinel (not a premature fault at the
+     * LOCK): the misaligned LOCK ran via interpret-one on both legs. */
+    CHECK(c.exit_arg == 13 && !c.exit_dest && c.eip == CASE_EIP + (uint32_t)clen);
     CHECK(fr == I686_EXIT_UNDEF && fa == (uint32_t)clen && fd == CASE_EIP);
     memcpy(snap, &g_win[DATA_VA], sizeof(snap));
 
@@ -385,12 +395,14 @@ static void run_unaligned_case(const char *name, const uint8_t *code,
     memset(&g_win[DATA_VA + 4U], 0, 8U);
     memset(&ref, 0, sizeof(ref));
     ref.guest_base = (uint64_t)(uintptr_t)g_win;
+    seg_flat_init(&ref);
     ref.eip = CASE_EIP;
     ref.gpr[I686_REG_EAX] = base;
     ref.gpr[I686_REG_EBX] = src;
     ref.eflags = 0x2U;
-    rc2 = i686_interp_run(&ref);
+    rc2 = test_through_hlt(&ref);
     CHECK(rc2 == I686_EXIT_FAULT);
+    CHECK(ref.exit_arg == 13 && !ref.exit_dest && ref.eip == CASE_EIP + (uint32_t)clen); /* reached the sentinel */
     ok = (rc == I686_EXIT_FAULT && rc2 == I686_EXIT_FAULT &&
           c.eip == ref.eip &&
           i686_flags_read(&c) == i686_flags_read(&ref) &&
@@ -408,10 +420,8 @@ int main(void)
 {
     g_win = mmap(NULL, WIN_SIZE, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    g_code = mmap(NULL, CODE_CAP, PROT_READ | PROT_WRITE | PROT_EXEC,
-                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_win == MAP_FAILED || g_code == MAP_FAILED) {
-        printf("L4C FAILED: mmap window/code\n");
+    if (g_win == MAP_FAILED) {
+        printf("L4C FAILED: mmap window\n");
         return 1;
     }
     i686_interp_init_all();

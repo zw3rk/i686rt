@@ -8,38 +8,24 @@
  * SSE bytes into a fake guest window, runs them through
  * i686_dbt_translate + i686_jit_run_block (an HLT sentinel ends every
  * stream), and compares the resulting XMM/GPR/EFLAGS/MXCSR/memory/x87
- * state bit-exactly against expectations computed here in C — via the
- * frozen ctx layout plus <arm_neon.h> intrinsics for the FP arithmetic
- * families (the interpreter oracle h_sse is L5b's file and is not
- * merged yet).  The first block's exit {reason, arg, dest} is asserted
- * to prove the SSE insns executed natively: the block must end exactly
- * at the sentinel (an emitter decline would UNDEF at that insn's own
- * PC) as HLT (or the 1-byte-HLT UNDEF shape).
- *
- * Compiles and runs on aarch64 Linux only (the DBT emits and executes
- * A64; run inside the arm64 docker VM per docs/lanes/phase-5.md).
- * Expected final line: L5A OK.
+ * state against C expectations. Native cases require the first exit
+ * at HLT. LDMXCSR and exceptional inputs explicitly check fallback.
+ * Runs on AArch64 Darwin and Linux. Expected final line: L5A OK.
  */
 
 #include "test_l5a_internal.h"
-
-
-
-
 
 extern size_t i686_dbt_translate(i686_ctx_t *ctx, uint32_t eip, uint8_t *code,
                                  size_t cap);
 extern uint32_t i686_jit_run_block(i686_ctx_t *ctx, const void *code_ptr,
                                    void *cur_entry, const void *epoch_ptr);
-
+#include "test_l3_jit.h"
 
 uint8_t  *g_win;
-uint8_t  *g_code;
 uint32_t  g_epoch;
 int       g_pass;
 int       g_fail;
 i686_ctx_t g_c; /* final ctx of the last run case */
-
 
 /* Initial guest state per case: code + optional 16 B data at DATA1,
  * GPRs, EFLAGS, MXCSR, 8 XMM registers as LE u32 lanes, ftag, and the
@@ -60,6 +46,9 @@ void prime(const case_t *k)
 void ctx_setup(i686_ctx_t *c, const case_t *k)
 {
     memset(c, 0, sizeof(*c));
+    c->seg_sel[I686_SEG_CS] = 0x23;
+    c->seg_sel[I686_SEG_DS] = c->seg_sel[I686_SEG_ES] = c->seg_sel[I686_SEG_SS] = 0x2b;
+    c->cs_d = c->ss_b = 1;
     c->guest_base = (uint64_t)(uintptr_t)g_win;
     c->eip = CASE_EIP;
     memcpy(c->gpr, k->gpr, sizeof(c->gpr));
@@ -82,12 +71,12 @@ int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
     unsigned iter;
 
     for (iter = 0U; iter < 32U; iter++) {
-        size_t len = i686_dbt_translate(c, c->eip, g_code, CODE_CAP);
-        if (len == 0U) {
+        uint8_t *code = test_jit_begin(CODE_CAP);
+        if (!i686_dbt_translate(c, c->eip, code, CODE_CAP)) {
+            rt_host_jit_free(code, CODE_CAP);
             return -1;
         }
-        (void)i686_jit_run_block(c, (const void *)g_code, NULL,
-                                 (const void *)&g_epoch);
+        test_jit_run(c, code, CODE_CAP, &g_epoch);
         if (iter == 0U) {
             *first_reason = c->exit_reason;
             *first_arg = c->exit_arg;
@@ -99,11 +88,22 @@ int dbt_engine(i686_ctx_t *c, uint32_t *first_reason,
         }
         if (c->exit_reason == I686_EXIT_UNDEF) {
             c->eip = c->exit_dest;
-            return i686_interp_run(c);
+            return test_through_hlt(c);
         }
         return (int)c->exit_reason;
     }
     return -1;
+}
+
+/* LDMXCSR [esi] must go through the interpreter for reserved-bit
+ * validation. No other three-byte decline counts as native execution. */
+static int expected_exit(const case_t *k, uint32_t reason, uint32_t len, uint32_t pc)
+{
+    static const uint8_t load[] = {0x0F, 0xAE, 0x16};
+    if (reason != I686_EXIT_UNDEF) return 0;
+    if (len == 1 && pc == CASE_EIP + k->clen) return 1;
+    return len == sizeof load && pc == CASE_EIP && k->clen >= sizeof load &&
+           !memcmp(k->code, load, sizeof load);
 }
 
 /* Run one case into g_c.  Returns 0 when the engine reached HLT with
@@ -118,27 +118,16 @@ int run_case(const char *name, const case_t *k)
     rc = dbt_engine(&g_c, &fr, &fa, &fd);
     /* R7-23: the terminal exit is the HLT sentinel's #GP fault, reached
      * via interpret-one after the DBT prefix. */
-    if (rc != I686_EXIT_FAULT) {
+    if (rc != I686_EXIT_FAULT || g_c.exit_arg != 13U || g_c.exit_dest ||
+        g_c.eip != CASE_EIP + k->clen) {
         printf("FAIL %s: dbt engine rc=%d (first exit %u/%u ->%08x)\n", name,
                rc, fr, fa, fd);
         g_fail++;
         return -1;
     }
-    /* Native proof: the block covered every SSE insn and ended at the
-     * sentinel — the declined-HLT UNDEF shape (arg 1, dest = HLT PC;
-     * R7-23 declines HLT to the interpreter so CPL=3 #GP applies).
-     * The mxcsr case additionally declines LDMXCSR by design (R5-2:
-     * reserved-bits #GP lives in the interpreter), so UNDEF with the
-     * LDMXCSR length (3) at the case PC is accepted too.  Any other
-     * emitter decline UNDEFs at that SSE insn's own PC instead. */
-    if (!((fr == I686_EXIT_UNDEF && fa == 1U &&
-           fd == (uint32_t)(CASE_EIP + k->clen)) ||
-          (fr == I686_EXIT_UNDEF && fa == 3U &&
-           fd == (uint32_t)CASE_EIP))) {
-        printf("FAIL %s: not native: first exit %u/%u ->%08x (want UNDEF/1"
-               " ->%08x or UNDEF/3 ->%08x)\n",
-               name, fr, fa, fd, (uint32_t)(CASE_EIP + k->clen),
-               (uint32_t)CASE_EIP);
+    if (!expected_exit(k, fr, fa, fd)) {
+        printf("FAIL %s: unexpected first exit %u/%u ->%08x (HLT at %08x)\n",
+               name, fr, fa, fd, (uint32_t)(CASE_EIP + k->clen));
         g_fail++;
         return -1;
     }
@@ -182,7 +171,6 @@ uint32_t data_word(unsigned va, unsigned idx)
     return v;
 }
 
-
 int main(void)
 {
     g_win = mmap(NULL, WIN_FULL, PROT_READ | PROT_WRITE,
@@ -191,10 +179,8 @@ int main(void)
         g_win = mmap(NULL, WIN_SMALL, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
-    g_code = mmap(NULL, CODE_CAP, PROT_READ | PROT_WRITE | PROT_EXEC,
-                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_win == MAP_FAILED || g_code == MAP_FAILED) {
-        printf("L5A FAILED: mmap window/code\n");
+    if (g_win == MAP_FAILED) {
+        printf("L5A FAILED: mmap window\n");
         return 1;
     }
     i686_interp_init_all();
@@ -215,6 +201,8 @@ int main(void)
         case_t k = {code, sizeof code, mem,
                     {0U, 0U, 0U, 0U, 0U, 0U, DATA1, DATA2},
                     0U, xmm, 0U, 0U, {0U, 0U, 0U}};
+        /* Declining the initial three-byte MOVUPS must fail this case. */
+        CHECK(!expected_exit(&k, I686_EXIT_UNDEF, 3, CASE_EIP));
         if (run_case("movups/movaps", &k) == 0) {
             xmm_eq(0, xmm[1]);
             xmm_eq(2, mem);

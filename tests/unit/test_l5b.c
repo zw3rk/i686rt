@@ -5,8 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Drives the SSE/SSE2/MMX interpreter handlers of src/interp/h_sse.c
- * directly: after calling i686_interp_sse_init() (the coordinator wires
- * the call into i686_interp_init_all at S5), every case invokes the
+ * directly. After calling i686_interp_sse_init(), each case invokes the
  * registered handler with a hand-built x86_insn_t over a fake guest
  * window (tests/unit/test_l2e.c pattern).  Little-endian IEEE-754 host
  * assumed (macOS arm64, aarch64 Linux).
@@ -21,40 +20,13 @@
  * masking, and EMMS.  Prints "L5B OK" and exits 0 when all checks pass.
  */
 
+#include "interp/interp.c"
 #include "test_l5b_internal.h"
 
-
-
-/* src/interp/h_sse.c export (wired into i686_interp_init_all at S5). */
 extern void i686_interp_sse_init(void);
-
-/* ------------------------------------------------------------------ */
-/* Harness                                                             */
-/* ------------------------------------------------------------------ */
 
 int g_pass;
 int g_fail;
-
-
-/* Test-local handler registry (interp.c is not linked into this unit
- * test; h_sse.c's only external dependency is i686_interp_register). */
-i686_interp_fn t_reg[I686_OP_COUNT];
-
-void i686_interp_register(uint16_t op, i686_interp_fn fn)
-{
-    if ((unsigned)op < I686_OP_COUNT) {
-        t_reg[op] = fn;
-    }
-}
-
-/* Test-local lazy-flags stub (src/interp/flags.c is not linked; the
- * test always keeps ctx->eflags authoritative, lazy_op = NONE). */
-void i686_flags_materialize(i686_ctx_t *ctx)
-{
-    (void)ctx;
-}
-
-/* MXCSR exception bits (mirror of src/interp/h_sse.c). */
 
 
 uint8_t g_window[0x10000];
@@ -64,6 +36,14 @@ void reset(void)
 {
     memset(&ctx, 0, sizeof ctx);
     ctx.guest_base = (uint64_t)(uintptr_t)&g_window[0];
+    /* Flat segments (mirrors main.c): a null DS would fault the seg
+     * limit checks in the memory-form handlers before execution. */
+    ctx.seg_sel[I686_SEG_CS] = 0x23U;
+    ctx.seg_sel[I686_SEG_DS] = 0x2bU;
+    ctx.seg_sel[I686_SEG_ES] = 0x2bU;
+    ctx.seg_sel[I686_SEG_SS] = 0x2bU;
+    ctx.cs_d = 1U;
+    ctx.ss_b = 1U;
     ctx.lazy_op = I686_FOP_NONE;
     memset(g_window, 0, sizeof g_window);
 }
@@ -123,7 +103,9 @@ x86_insn_t mkmem(uint16_t op, unsigned reg)
 
 int run(const x86_insn_t *insn)
 {
-    return t_reg[insn->op](&ctx, insn);
+    i686_interp_fn fn = s_registry[insn->op];
+    CHECK(fn != NULL);
+    return fn ? fn(&ctx, insn) : -1;
 }
 
 /* FP bit helpers. */
@@ -249,7 +231,7 @@ static void t_arith(void)
     xs64(1, 0, 0x3FD0000000000000ull); /* 0.25 */
     xs64(1, 1, 0x3FD0000000000000ull);
     in = mkrr(I686_OP_ADDPS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0x3FFC000000000000ull &&  /* 1.75 */
           xl64(0, 1) == 0x4006000000000000ull);   /* 2.75 */
@@ -297,7 +279,7 @@ static void t_arith(void)
     xs64(0, 0, 0x3FF8000000000000ull); /* 1.5 */
     xs64(1, 0, 0x4008000000000000ull); /* 3.0 */
     in = mkrr(I686_OP_MULPS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0x4012000000000000ull); /* 4.5 */
 
@@ -350,7 +332,7 @@ static void t_ftz_daz(void)
     CHECK((ctx.mxcsr & (T_UE | T_PE | T_DE)) == 0);
 
     reset();
-    sse_set_mxcsr(&ctx, T_FTZ);
+    sse_set_mxcsr(&ctx, 0x1f80U | T_FTZ);
     xs32(0, 0, 0x00800000u);
     xs32(1, 0, bitsf(0.5f));
     in = mkrr(I686_OP_MULPS, 0, 1);
@@ -371,7 +353,7 @@ static void t_ftz_daz(void)
 
     /* DAZ on: denormal inputs are signed zeros (no DE). */
     reset();
-    sse_set_mxcsr(&ctx, T_DAZ);
+    sse_set_mxcsr(&ctx, 0x1f80U | T_DAZ);
     xs32(0, 0, 0x00000001u);
     xs32(1, 0, 0x00000002u);
     in = mkrr(I686_OP_ADDPS, 0, 1);
@@ -393,7 +375,7 @@ static void t_ftz_daz(void)
 
     /* f64 DAZ/DE mirror. */
     reset();
-    sse_set_mxcsr(&ctx, T_DAZ);
+    sse_set_mxcsr(&ctx, 0x1f80U | T_DAZ);
     xs64(0, 0, 0x0000000000000001ull); /* smallest f64 subnormal */
     xs64(1, 0, 0x0000000000000002ull);
     in = mkrr(I686_OP_ADDPS, 0, 1);
@@ -445,8 +427,9 @@ static void t_cmpps(void)
         in.imm = pred;
         CHECK(run(&in) == 0);
         CHECK((xl32(0, 0) == 0xFFFFFFFFu) == (wn[pred] != 0));
-        /* signaling predicates (0,1,2) raise IE on QNaN; quiet don't */
-        CHECK(((ctx.mxcsr & T_IE) != 0) == (pred <= 2U));
+        /* LT, LE, NLT and NLE signal invalid on a quiet NaN. */
+        CHECK(((ctx.mxcsr & T_IE) != 0) ==
+              (pred == 1 || pred == 2 || pred == 5 || pred == 6));
     }
 
     /* Scalar CMPSS NEQ on unordered lane 0 only. */
@@ -481,7 +464,7 @@ static void t_movmsk_comis(void)
 
     xs64(2, 0, 0x8000000000000000ull); /* lane0 sign set  */
     xs64(2, 1, 0x0000000000000001ull); /* lane1 sign clear */
-    in.pfx_opsize = 1; /* MOVMSKPD: bits 63/127 */
+    in.pfx_opsize = in.pfx_66 = 1; /* MOVMSKPD: bits 63/127 */
     CHECK(run(&in) == 0);
     CHECK(ctx.gpr[0] == 0x1u);
 
@@ -492,7 +475,7 @@ static void t_movmsk_comis(void)
     xs64(0, 0, 0x3FF0000000000000ull);
     xs64(1, 0, 0x4000000000000000ull);
     in = mkrr(I686_OP_COMISS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK((ctx.eflags & I686_EF_CF) != 0);
     CHECK((ctx.eflags & (I686_EF_ZF | I686_EF_PF | I686_EF_OF |
@@ -506,7 +489,7 @@ static void t_movmsk_comis(void)
     xs64(0, 0, 0x3FF0000000000000ull);
     xs64(1, 0, 0x3FF0000000000000ull);
     in = mkrr(I686_OP_COMISS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK((ctx.eflags & (I686_EF_ZF)) != 0 &&
           (ctx.eflags & (I686_EF_CF | I686_EF_PF)) == 0);
@@ -516,7 +499,7 @@ static void t_movmsk_comis(void)
     xs64(0, 0, 0x7FF8000000000000ull);
     xs64(1, 0, 0x3FF0000000000000ull);
     in = mkrr(I686_OP_COMISS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK((ctx.eflags & (I686_EF_CF | I686_EF_ZF | I686_EF_PF)) ==
           (I686_EF_CF | I686_EF_ZF | I686_EF_PF));
@@ -527,7 +510,7 @@ static void t_movmsk_comis(void)
     xs64(0, 0, 0x7FF8000000000000ull);
     xs64(1, 0, 0x3FF0000000000000ull);
     in = mkrr(I686_OP_UCOMISS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK((ctx.eflags & I686_EF_PF) != 0);
     CHECK((ctx.mxcsr & T_IE) == 0);

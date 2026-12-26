@@ -4,21 +4,10 @@
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Links only test_l1b.c + src/interp/h_alu.c + src/interp/h_flagsops.c:
- * decode.c, flags.c and interp.c are coordinator-owned and absent on this
- * lane, so this file provides minimal test doubles for the frozen decode,
- * flags and registry entry points.  Per docs/lanes/phase-1.md the
- * assertions target the lazy-flag descriptors (lazy_op/res/src1/src2/
- * cf_in), GPR/memory results and eflags effects — not flags.c equations.
- * The doubles record width-masked values exactly as the frozen flags.h
- * contract requires, so the handlers stay decoupled from flags.c.
- *
- * Compile (with the L1a header absent, -I/tmp/l1b_stub supplies the stub):
- *   clang -std=c11 -Wall -Wextra -Werror=vla -pedantic \
- *       -Isrc -Iinclude -I/tmp/l1b_stub -o /tmp/test_l1b \
- *       tests/unit/test_l1b.c src/interp/h_alu.c src/interp/h_flagsops.c
+ * Drive the production handlers and check lazy flags before materialization.
  */
 
+#include "interp/interp.c"
 #include "test_l1b_internal.h"
 
 
@@ -27,43 +16,17 @@ int g_fail;
 int g_checks;
 
 
-/* ---- double: handler registry (interp.c is not on this lane) ---------- */
-
-i686_interp_fn g_fns[REGISTRY_MAX];
-uint16_t g_ops[REGISTRY_MAX];
-int g_nreg;
-
-void i686_interp_register(uint16_t op, i686_interp_fn fn)
+int run_rc(i686_ctx_t *ctx, uint16_t op, const x86_insn_t *insn)
 {
-    for (int i = 0; i < g_nreg; i++) {
-        if (g_ops[i] == op) { /* idempotent */
-            g_fns[i] = fn;
-            return;
-        }
-    }
-    if (g_nreg < REGISTRY_MAX) {
-        g_ops[g_nreg] = op;
-        g_fns[g_nreg] = fn;
-        g_nreg++;
-    }
+    i686_interp_fn fn = op < I686_REGISTRY_MAX ? s_registry[op] : NULL;
+    CHECK(fn != NULL);
+    return (fn != NULL) ? fn(ctx, insn) : -1;
 }
 
 void run(i686_ctx_t *ctx, uint16_t op, const x86_insn_t *insn)
 {
-    i686_interp_fn fn = NULL;
-    for (int i = 0; i < g_nreg; i++) {
-        if (g_ops[i] == op) {
-            fn = g_fns[i];
-            break;
-        }
-    }
-    CHECK(fn != NULL);
-    if (fn != NULL) {
-        CHECK(fn(ctx, insn) == I686_INTERP_CONTINUE);
-    }
+    CHECK(run_rc(ctx, op, insn) == I686_INTERP_CONTINUE);
 }
-
-/* ---- double: decode.c operand accessors -------------------------------- */
 
 uint32_t mem_read(const i686_ctx_t *ctx, uint32_t va, unsigned width)
 {
@@ -82,249 +45,6 @@ void mem_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val)
         p[i] = (uint8_t)(val & 0xFFU);
         val >>= 8U;
     }
-}
-
-uint32_t x86_reg_read(const i686_ctx_t *ctx, uint8_t reg, unsigned width)
-{
-    if (width == 8U) { /* AL CL DL BL AH CH DH BH */
-        if (reg < 4U) {
-            return ctx->gpr[reg] & 0xFFU;
-        }
-        return (ctx->gpr[reg - 4U] >> 8U) & 0xFFU;
-    }
-    if (width == 16U) {
-        return ctx->gpr[reg] & 0xFFFFU;
-    }
-    return ctx->gpr[reg];
-}
-
-void x86_reg_write(i686_ctx_t *ctx, uint8_t reg, unsigned width, uint32_t val)
-{
-    if (width == 8U) {
-        if (reg < 4U) {
-            ctx->gpr[reg] = (ctx->gpr[reg] & ~0xFFU) | (val & 0xFFU);
-        } else {
-            uint32_t g = reg - 4U;
-            ctx->gpr[g] = (ctx->gpr[g] & ~0xFF00U) | ((val & 0xFFU) << 8U);
-        }
-        return;
-    }
-    if (width == 16U) { /* writes preserve the upper half */
-        ctx->gpr[reg] = (ctx->gpr[reg] & ~0xFFFFU) | (val & 0xFFFFU);
-        return;
-    }
-    ctx->gpr[reg] = val;
-}
-
-uint32_t x86_ea_compute(i686_ctx_t *ctx, const x86_insn_t *insn)
-{
-    uint32_t ea = insn->ea_disp;
-    if (insn->ea_base != 0xFFU) {
-        ea += ctx->gpr[insn->ea_base];
-    }
-    if (insn->ea_index != 0xFFU) {
-        ea += ctx->gpr[insn->ea_index] << (uint32_t)insn->ea_scale;
-    }
-    return ea; /* wraps in 32 bits */
-}
-
-uint32_t x86_rm_read(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width)
-{
-    if (insn->modrm_mod == 3U) {
-        return x86_reg_read(ctx, insn->modrm_rm, width);
-    }
-    return mem_read(ctx, x86_ea_compute(ctx, insn), width);
-}
-
-void x86_rm_write(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned width,
-                  uint32_t val)
-{
-    if (insn->modrm_mod == 3U) {
-        x86_reg_write(ctx, insn->modrm_rm, width, val);
-        return;
-    }
-    mem_write(ctx, x86_ea_compute(ctx, insn), width, val);
-}
-
-/* ---- double: lazy flags (flags.c is not on this lane) ------------------
- * Setters record the descriptor with width-masked values per the frozen
- * contract; materialize derives the arith bits so handlers that need the
- * previous value (ADC/SBB carry-in, INC/DEC CF, PUSHF) work.  The width is
- * kept in a test-only side variable; the real flags.c derives it from the
- * masked operands. */
-
-unsigned g_lazy_width;
-
-uint32_t wmask(unsigned width)
-{
-    if (width == 8U) {
-        return 0xFFU;
-    }
-    if (width == 16U) {
-        return 0xFFFFU;
-    }
-    return 0xFFFFFFFFU;
-}
-
-uint32_t wmsb(unsigned width)
-{
-    if (width == 8U) {
-        return 0x80U;
-    }
-    if (width == 16U) {
-        return 0x8000U;
-    }
-    return 0x80000000U;
-}
-
-void lazy_set(i686_ctx_t *ctx, uint32_t op, uint32_t res, uint32_t s1,
-                     uint32_t s2, uint32_t cf, unsigned width)
-{
-    ctx->lazy_op = op;
-    ctx->lazy_res = res;
-    ctx->lazy_src1 = s1;
-    ctx->lazy_src2 = s2;
-    ctx->lazy_cf_in = cf;
-    g_lazy_width = width;
-}
-
-void i686_flags_add(i686_ctx_t *ctx, uint32_t s1, uint32_t s2, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_ADD, (s1 + s2) & wmask(width), s1, s2, 0U, width);
-}
-
-void i686_flags_adc(i686_ctx_t *ctx, uint32_t s1, uint32_t s2, uint32_t cf,
-                    unsigned width)
-{
-    lazy_set(ctx, I686_FOP_ADC, (s1 + s2 + cf) & wmask(width), s1, s2, cf,
-             width);
-}
-
-void i686_flags_sub(i686_ctx_t *ctx, uint32_t s1, uint32_t s2, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_SUB, (s1 - s2) & wmask(width), s1, s2, 0U, width);
-}
-
-void i686_flags_sbb(i686_ctx_t *ctx, uint32_t s1, uint32_t s2, uint32_t cf,
-                    unsigned width)
-{
-    lazy_set(ctx, I686_FOP_SBB, (s1 - s2 - cf) & wmask(width), s1, s2, cf,
-             width);
-}
-
-void i686_flags_logic(i686_ctx_t *ctx, uint32_t res, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_LOGIC, res & wmask(width), 0U, 0U, 0U, width);
-}
-
-void i686_flags_inc(i686_ctx_t *ctx, uint32_t s1, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_INC, (s1 + 1U) & wmask(width), s1, 0U, 0U, width);
-}
-
-void i686_flags_dec(i686_ctx_t *ctx, uint32_t s1, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_DEC, (s1 - 1U) & wmask(width), s1, 0U, 0U, width);
-}
-
-void i686_flags_neg(i686_ctx_t *ctx, uint32_t s1, unsigned width)
-{
-    lazy_set(ctx, I686_FOP_NEG, (0U - s1) & wmask(width), s1, 0U, 0U, width);
-}
-
-uint32_t parity_bit(uint8_t v)
-{
-    v ^= v >> 4;
-    v ^= v >> 2;
-    v ^= v >> 1;
-    return (uint32_t)((~v) & 1U);
-}
-
-void i686_flags_materialize(i686_ctx_t *ctx)
-{
-    if (ctx->lazy_op == I686_FOP_NONE) {
-        return;
-    }
-    uint32_t m = wmask(g_lazy_width);
-    uint32_t msb = wmsb(g_lazy_width);
-    uint32_t r = ctx->lazy_res;
-    uint32_t s1 = ctx->lazy_src1;
-    uint32_t s2 = ctx->lazy_src2;
-    uint32_t cf = 0U, of = 0U, af = 0U;
-
-    switch (ctx->lazy_op) {
-    case I686_FOP_ADD:
-        cf = ((uint64_t)s1 + (uint64_t)s2) > (uint64_t)m ? 1U : 0U;
-        of = ((~(s1 ^ s2)) & (s1 ^ r)) & msb;
-        af = (s1 ^ s2 ^ r) & 0x10U;
-        break;
-    case I686_FOP_ADC:
-        cf = ((uint64_t)s1 + (uint64_t)s2 + (uint64_t)ctx->lazy_cf_in) >
-                     (uint64_t)m
-                 ? 1U
-                 : 0U;
-        of = ((~(s1 ^ s2)) & (s1 ^ r)) & msb;
-        af = (s1 ^ s2 ^ r) & 0x10U;
-        break;
-    case I686_FOP_SUB:
-        cf = (s1 < s2) ? 1U : 0U;
-        of = ((s1 ^ s2) & (s1 ^ r)) & msb;
-        af = (s1 ^ s2 ^ r) & 0x10U;
-        break;
-    case I686_FOP_SBB:
-        cf = ((uint64_t)s1 < (uint64_t)s2 + (uint64_t)ctx->lazy_cf_in) ? 1U
-                                                                        : 0U;
-        of = ((s1 ^ s2) & (s1 ^ r)) & msb;
-        af = (s1 ^ s2 ^ r) & 0x10U;
-        break;
-    case I686_FOP_LOGIC:
-        break; /* CF = OF = 0 */
-    case I686_FOP_INC:
-        of = (r == msb) ? 1U : 0U;
-        af = ((s1 & 0xFU) == 0xFU) ? 1U : 0U;
-        cf = (ctx->eflags & I686_EF_CF) != 0U ? 1U : 0U; /* preserved */
-        break;
-    case I686_FOP_DEC:
-        of = (s1 == msb) ? 1U : 0U;
-        af = ((s1 & 0xFU) == 0U) ? 1U : 0U;
-        cf = (ctx->eflags & I686_EF_CF) != 0U ? 1U : 0U; /* preserved */
-        break;
-    case I686_FOP_NEG:
-        cf = (s1 != 0U) ? 1U : 0U;
-        of = (s1 == msb) ? 1U : 0U;
-        af = (s1 ^ r) & 0x10U;
-        break;
-    default:
-        break;
-    }
-
-    uint32_t f = ctx->eflags & ~I686_EF_ARITH_MASK;
-    if (cf != 0U) {
-        f |= I686_EF_CF;
-    }
-    if (parity_bit((uint8_t)(r & 0xFFU)) != 0U) {
-        f |= I686_EF_PF;
-    }
-    if (af != 0U) {
-        f |= I686_EF_AF;
-    }
-    if (r == 0U) {
-        f |= I686_EF_ZF;
-    }
-    if ((r & msb) != 0U) {
-        f |= I686_EF_SF;
-    }
-    if (of != 0U) {
-        f |= I686_EF_OF;
-    }
-    ctx->eflags = f;
-    ctx->lazy_op = I686_FOP_NONE;
-}
-
-uint32_t i686_flags_read(i686_ctx_t *ctx)
-{
-    i686_flags_materialize(ctx);
-    return ctx->eflags;
 }
 
 /* ---- fixture: fake guest window + hand-built insns --------------------- */
@@ -347,11 +67,18 @@ i686_ctx_t *new_ctx(void)
         exit(1);
     }
     ctx->guest_base = (uint64_t)(uintptr_t)g_win;
+    /* Flat segments (mirrors main.c): seg limit checks in the linked
+     * handlers must not fault on a null DS before the insn runs. */
+    ctx->seg_sel[I686_SEG_CS] = 0x23U;
+    ctx->seg_sel[I686_SEG_DS] = 0x2bU;
+    ctx->seg_sel[I686_SEG_ES] = 0x2bU;
+    ctx->seg_sel[I686_SEG_SS] = 0x2bU;
+    ctx->cs_d = 1U;
+    ctx->ss_b = 1U;
     ctx->gpr[I686_REG_ESP] = WIN_SIZE; /* stack top, grows down */
     ctx->eip = 0x1000U;
     ctx->eflags = 0x02U; /* reserved bit 1; everything else clear */
     ctx->lazy_op = I686_FOP_NONE;
-    g_lazy_width = 32U;
     return ctx;
 }
 
@@ -576,6 +303,7 @@ static void t_adc_sbb_carry(void)
 int main(void)
 {
     i686_interp_alu_init(); /* registers ALU + flag-op handlers */
+    i686_interp_seg_init(); /* CLI/STI + segment handlers (h_seg.c) */
 
     t_add_forms();
     t_logic_forms();

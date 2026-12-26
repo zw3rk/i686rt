@@ -30,7 +30,7 @@ void t_cvt(void)
     xs32(1, 0, bitsf(1.5f)); xs32(1, 1, bitsf(2.5f));
     xs32(1, 2, bitsf(-1.5f)); xs32(1, 3, bitsf(3.5f));
     in = mkrr(I686_OP_CVTDQ2PS, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 2u && xl32(0, 1) == 2u &&
           xl32(0, 2) == 0xFFFFFFFEu && xl32(0, 3) == 4u);
@@ -54,7 +54,7 @@ void t_cvt(void)
     CHECK(xl64(0, 0) == 0x3FF8000000000000ull &&
           xl64(0, 1) == 0xBFD0000000000000ull);
     in = mkrr(I686_OP_CVTPS2PD, 0, 0); /* CVTPD2PS on the result */
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == bitsf(1.5f) && xl32(0, 1) == bitsf(-0.25f));
     CHECK(xl32(0, 2) == 0u && xl32(0, 3) == 0u);
@@ -132,7 +132,7 @@ void t_intops(void)
     /* PXOR xmm zero idiom then PAND/POR/PANDN spot. */
     reset();
     in = mkrr(I686_OP_PXOR, 0, 0);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     memset(ctx.xmm[0], 0xEE, 16);
     CHECK(run(&in) == 0);
     {
@@ -149,7 +149,7 @@ void t_intops(void)
     xs64(1, 0, 0xFFFF0000FFFF0000ull);
     xs64(1, 1, 0x0000FFFF0000FFFFull);
     in = mkrr(I686_OP_PAND, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0xF0F00000F0F00000ull &&
           xl64(0, 1) == 0x00000F0F00000F0Full);
@@ -158,7 +158,7 @@ void t_intops(void)
     xs32(0, 0, 0x12345678u);
     xs32(1, 0, 0xFF00FF00u);
     in = mkrr(I686_OP_POR, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 0xFF34FF78u);
 
@@ -166,7 +166,7 @@ void t_intops(void)
     xs32(0, 0, 0xF0F0F0F0u);
     xs32(1, 0, 0x0FF00FF0u);
     in = mkrr(I686_OP_PANDN, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 0x0F000F00u); /* ~dest & src */
 
@@ -177,12 +177,12 @@ void t_intops(void)
     xs32(1, 0, 1u);   xs32(1, 1, 3u);
     xs32(1, 2, 0xFFFFFFFFu); xs32(1, 3, 0u);
     in = mkrr(I686_OP_PADDD, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 101u && xl32(0, 1) == 2u &&
           xl32(0, 2) == 4u && xl32(0, 3) == 7u);
     in = mkrr(I686_OP_PSUBD, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 100u && xl32(0, 1) == 0xFFFFFFFFu &&
           xl32(0, 2) == 5u && xl32(0, 3) == 7u);
@@ -192,7 +192,7 @@ void t_intops(void)
     xs64(0, 0, 0xFFFFFFFFFFFFFFFFull);
     xs64(1, 0, 1ull);
     in = mkrr(I686_OP_PADDQ, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0ull);
     reset();
@@ -207,7 +207,7 @@ void t_intops(void)
     xs64(0, 0, 0ull);
     xs64(1, 0, 1ull);
     in = mkrr(I686_OP_PSUBQ, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0xFFFFFFFFFFFFFFFFull);
 
@@ -216,7 +216,7 @@ void t_intops(void)
     ctx.xmm[0][0] = 0xFF; ctx.xmm[0][1] = 0xFF;
     ctx.xmm[1][0] = 0x02; ctx.xmm[1][1] = 0x00;
     in = mkrr(I686_OP_PMULLW, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(ctx.xmm[0][0] == 0xFE && ctx.xmm[0][1] == 0xFF);
 
@@ -225,7 +225,7 @@ void t_intops(void)
     xs32(0, 0, 0xFFFFFFFFu);
     xs32(1, 0, 2u);
     in = mkrr(I686_OP_PMULUDQ, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0x1FFFFFFFEull);
 
@@ -236,7 +236,7 @@ void t_intops(void)
     xs32(1, 0, 0x30); xs32(1, 1, 0x21);
     xs32(1, 2, 0x12); xs32(1, 3, 0x03);
     in = mkrr(I686_OP_PSHUFW, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     in.imm = 0x1B;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 0x03 && xl32(0, 1) == 0x12 &&
@@ -268,7 +268,7 @@ void t_intops(void)
     xs32(1, 0, 0xB0); xs32(1, 1, 0xB1);
     xs32(1, 2, 0xB2); xs32(1, 3, 0xB3);
     in = mkrr(I686_OP_PUNPCKLDQ, 0, 1);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 0xA0 && xl32(0, 1) == 0xB0 &&
           xl32(0, 2) == 0xA1 && xl32(0, 3) == 0xB1);
@@ -277,14 +277,14 @@ void t_intops(void)
     reset();
     ctx.gpr[2] = 0xDEADBEEFu;
     in = mkrr(I686_OP_MOVQ_xmm, 0, 2);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     memset(ctx.xmm[0], 0x5A, 16);
     CHECK(run(&in) == 0);
     CHECK(xl32(0, 0) == 0xDEADBEEFu && xl32(0, 1) == 0u &&
           xl32(0, 2) == 0u && xl32(0, 3) == 0u);
     in = mkrr(I686_OP_MOVQ_xmm, 0, 3); /* row 7E: opnd[0]=RM32 */
     in.opnd[0] = I686_OPND_RM32;
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(ctx.gpr[3] == 0xDEADBEEFu);
 
@@ -296,7 +296,7 @@ void t_intops(void)
     CHECK(run(&in) == 0);
     CHECK(mm(0) == 0x00000000CAFEBABEull);
 
-    /* F3 7E MOVQ xmm,xmm: low 64 copied, high preserved. */
+    /* F3 0F 7E MOVQ xmm,xmm copies the low qword and clears the high qword. */
     reset();
     memcpy(ctx.xmm[1], "\x01\x02\x03\x04\x05\x06\x07\x08"
                        "\x11\x12\x13\x14\x15\x16\x17\x18", 16);
@@ -306,8 +306,8 @@ void t_intops(void)
     in.opnd[0] = I686_OPND_RM32;
     in.pfx_rep = 1;
     CHECK(run(&in) == 0);
-    CHECK(memcmp(ctx.xmm[0], "\x01\x02\x03\x04\x05\x06\x07\x08"
-                              "\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7", 16) == 0);
+    CHECK(xl64(0, 0) == UINT64_C(0x0807060504030201));
+    CHECK(xl64(0, 1) == 0);
 
     /* EMMS: ftag all-empty. */
     reset();
@@ -345,7 +345,7 @@ void t_mem_mxcsr(void)
     xs64(0, 1, 0x99AABBCCDDEEFF00ull);
     in = mkmem(I686_OP_MOVHPS, 0);
     in.opnd[0] = I686_OPND_RM32;
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(r64va(DATA_VA) == 0x99AABBCCDDEEFF00ull);
 
@@ -355,7 +355,7 @@ void t_mem_mxcsr(void)
     xs64(0, 0, 0xAABBCCDDEEFF0011ull);
     xs64(0, 1, 0xDEADBEEFDEADBEEFull);
     in = mkmem(I686_OP_MOVLPS, 0);
-    in.pfx_opsize = 1;
+    in.pfx_opsize = in.pfx_66 = 1;
     CHECK(run(&in) == 0);
     CHECK(xl64(0, 0) == 0x0102030405060708ull &&
           xl64(0, 1) == 0xDEADBEEFDEADBEEFull);
