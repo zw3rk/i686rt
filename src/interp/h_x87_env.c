@@ -17,8 +17,8 @@
 /* ------------------------------------------------------------------ */
 
 /* R7-29: legacy environment layouts.  op16 selects the 14-byte
- * 16-bit image (FCW@0, FSW@2, full FTW@4, FIP@6, FCS@8, opcode@10,
- * FDP@12); otherwise the 28-byte 32-bit image (FCW@0, FSW@4, full
+ * 16-bit image (FCW@0, FSW@2, full FTW@4, FIP@6, FCS@8, FDP@10,
+ * FDS@12); otherwise the 28-byte 32-bit image (FCW@0, FSW@4, full
  * FTW@8, FIP@12, FCS@16, opcode@18, FDP@20, FDS@24). */
 static void env_save(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 {
@@ -30,9 +30,9 @@ static void env_save(i686_ctx_t *ctx, uint32_t va, unsigned op16)
         mem_wr(ctx, va + 2, 2, ctx->fstat);
         mem_wr(ctx, va + 4, 2, ctx->ftag);
         mem_wr(ctx, va + 6, 2, (uint32_t)ctx->fpu_ip & 0xFFFFu);
-        mem_wr(ctx, va + 8, 2, ctx->seg_sel[I686_SEG_CS]);
-        mem_wr(ctx, va + 10, 2, ctx->fop);
-        mem_wr(ctx, va + 12, 2, (uint32_t)ctx->fpu_dp & 0xFFFFu);
+        mem_wr(ctx, va + 8, 2, ctx->fpu_cs);
+        mem_wr(ctx, va + 10, 2, ctx->fpu_dp & 0xffffU);
+        mem_wr(ctx, va + 12, 2, ctx->fpu_ds);
         return;
     }
     for (unsigned i = 0; i < 28; i++) {
@@ -42,10 +42,10 @@ static void env_save(i686_ctx_t *ctx, uint32_t va, unsigned op16)
     mem_wr(ctx, va + 4, 2, ctx->fstat);
     mem_wr(ctx, va + 8, 2, ctx->ftag);
     mem_wr(ctx, va + 12, 4, ctx->fpu_ip);
-    mem_wr(ctx, va + 16, 2, ctx->seg_sel[I686_SEG_CS]);
+    mem_wr(ctx, va + 16, 2, ctx->fpu_cs);
     mem_wr(ctx, va + 18, 2, ctx->fop);
     mem_wr(ctx, va + 20, 4, ctx->fpu_dp);
-    mem_wr(ctx, va + 24, 2, ctx->seg_sel[I686_SEG_DS]);
+    mem_wr(ctx, va + 24, 2, ctx->fpu_ds);
 }
 
 static void env_load(i686_ctx_t *ctx, uint32_t va, unsigned op16)
@@ -56,8 +56,10 @@ static void env_load(i686_ctx_t *ctx, uint32_t va, unsigned op16)
         ctx->ftag = (uint16_t)mem_rd(ctx, va + 4, 2);
         ctx->x87_top = (ctx->fstat >> 11) & 7U;
         ctx->fpu_ip = (uint32_t)mem_rd(ctx, va + 6, 2);
-        ctx->fop = (uint16_t)mem_rd(ctx, va + 10, 2);
-        ctx->fpu_dp = (uint32_t)mem_rd(ctx, va + 12, 2);
+        ctx->fpu_cs = (uint16_t)mem_rd(ctx, va + 8, 2);
+        ctx->fpu_dp = (uint32_t)mem_rd(ctx, va + 10, 2);
+        ctx->fpu_ds = (uint16_t)mem_rd(ctx, va + 12, 2);
+        ctx->fop = 0; /* no opcode field in a 14-byte environment */
         return;
     }
     ctx->fctrl = (uint16_t)mem_rd(ctx, va + 0, 2);
@@ -65,7 +67,9 @@ static void env_load(i686_ctx_t *ctx, uint32_t va, unsigned op16)
     ctx->ftag = (uint16_t)mem_rd(ctx, va + 8, 2);
     ctx->x87_top = (ctx->fstat >> 11) & 7U;
     ctx->fpu_ip = (uint32_t)mem_rd(ctx, va + 12, 4);
-    ctx->fop = (uint16_t)mem_rd(ctx, va + 18, 2);
+    ctx->fpu_cs = (uint16_t)mem_rd(ctx, va + 16, 2);
+    ctx->fop = (uint16_t)mem_rd(ctx, va + 18, 2) & 0x7ffU;
+    ctx->fpu_ds = (uint16_t)mem_rd(ctx, va + 24, 2);
     ctx->fpu_dp = (uint32_t)mem_rd(ctx, va + 20, 4);
 }
 
@@ -83,10 +87,14 @@ void i686_x87_op_fldenv(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 
 void i686_x87_op_fxsave(i686_ctx_t *ctx, uint32_t va)
 {
-    uint8_t *img = (uint8_t *)i686_guest_ptr(ctx, va);
+    x87_save_fx_image(ctx, i686_guest_ptr(ctx, va));
+}
+
+void x87_save_fx_image(const i686_ctx_t *ctx, uint8_t *img)
+{
     uint16_t atw = 0;
 
-    memset(img, 0, 512);
+    memset(img, 0, 464); /* software owns bytes 464..511 */
     img_wr16(img, 0, ctx->fctrl);
     img_wr16(img, 2, ctx->fstat);
     for (unsigned p = 0; p < 8; p++) {
@@ -99,9 +107,9 @@ void i686_x87_op_fxsave(i686_ctx_t *ctx, uint32_t va)
     img[4] = (uint8_t)atw; /* abridged tag: 1 = non-empty */
     img_wr16(img, 6, ctx->fop);
     img_wr32(img, 8, ctx->fpu_ip);
-    img_wr16(img, 12, ctx->seg_sel[I686_SEG_CS]);
+    img_wr16(img, 12, ctx->fpu_cs);
     img_wr32(img, 16, ctx->fpu_dp);
-    img_wr16(img, 20, ctx->seg_sel[I686_SEG_DS]);
+    img_wr16(img, 20, ctx->fpu_ds);
     img_wr32(img, 24, ctx->mxcsr);
     img_wr32(img, 28, ctx->mxcsr_mask);
     for (unsigned i = 0; i < 8; i++) {
@@ -120,7 +128,9 @@ void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
     ctx->fctrl = img_rd16(img, 0);
     ctx->fstat = img_rd16(img, 2);
     ctx->x87_top = (ctx->fstat >> 11) & 7U;
-    ctx->fop = img_rd16(img, 6);
+    ctx->fop = img_rd16(img, 6) & 0x7ffU;
+    ctx->fpu_cs = img_rd16(img, 12);
+    ctx->fpu_ds = img_rd16(img, 20);
     ctx->fpu_ip = img_rd32(img, 8);
     ctx->fpu_dp = img_rd32(img, 16);
     /* R7-37: MXCSR restores through the canonical setter, so DAZ
@@ -146,7 +156,7 @@ void i686_x87_op_fxrstor(i686_ctx_t *ctx, uint32_t va)
 }
 
 /* R7-29: legacy state images reuse the environment header above
- * (status at 4, full tag at 8) with registers in physical order
+ * (status at 4, full tag at 8) with registers in logical ST(i) order
  * after it (94 bytes for op16, 108 otherwise). */
 void i686_x87_op_fnsave(i686_ctx_t *ctx, uint32_t va, unsigned op16)
 {
@@ -156,18 +166,12 @@ void i686_x87_op_fnsave(i686_ctx_t *ctx, uint32_t va, unsigned op16)
     for (unsigned p = 0; p < 8; p++) {
         uint8_t b[10];
 
-        x87_get_ext80(ctx, (p - ctx->x87_top) & 7U, b); /* ST(i)=Rp */
+        x87_get_ext80(ctx, p, b);
         memcpy((uint8_t *)i686_guest_ptr(ctx, va) + rbase + 10 * p,
                b, 10);
     }
     /* FNSAVE reinitializes (FINIT semantics). */
-    ctx->fctrl = 0x037fU;
-    ctx->fstat = 0;
-    ctx->ftag = 0xffffU;
-    ctx->x87_top = 0;
-    ctx->fop = 0;
-    ctx->fpu_ip = 0;
-    ctx->fpu_dp = 0;
+    i686_x87_reset(ctx);
 }
 
 void i686_x87_op_frstor(i686_ctx_t *ctx, uint32_t va, unsigned op16)
@@ -181,7 +185,7 @@ void i686_x87_op_frstor(i686_ctx_t *ctx, uint32_t va, unsigned op16)
         uint8_t b[10];
 
         memcpy(b, &img[rbase + 10 * p], 10);
-        x87_set_ext80(ctx, (p - ctx->x87_top) & 7U, b);
+        x87_set_ext80(ctx, p, b);
     }
     /* The full tag restores verbatim after the value loop so the
      * setters' classification cannot resurrect empty slots. */

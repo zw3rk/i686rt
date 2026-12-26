@@ -463,13 +463,7 @@ static int h_fninit(i686_ctx_t *ctx, const x86_insn_t *insn)
         return undef_form(ctx, insn);
     }
     if (insn->modrm_rm == 3U) {
-        ctx->fctrl = 0x037fU;
-        ctx->fstat = 0;
-        ctx->ftag = 0xffffU;
-        ctx->x87_top = 0;
-        ctx->fop = 0;
-        ctx->fpu_ip = 0;
-        ctx->fpu_dp = 0;
+        i686_x87_reset(ctx);
         return done(ctx, insn);
     }
     if (insn->modrm_rm == 2U) {

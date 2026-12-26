@@ -59,6 +59,7 @@ void reset_fpu(i686_ctx_t *ctx)
     ctx->fop = 0;
     ctx->fpu_ip = 0;
     ctx->fpu_dp = 0;
+    ctx->fpu_cs = ctx->fpu_ds = 0;
 }
 
 i686_ctx_t *mkctx(int mode80)
@@ -522,6 +523,24 @@ static void test_arith(int mode80)
 static void test_sse_exceptions(void)
 {
     i686_ctx_t *c = mkctx(0);
+    /* DIVSS must fault even with ZE already sticky. A subsequent ADDSS
+     * with the same masks must ignore that old bit. */
+    {
+        float one = 1.0f;
+        c->mxcsr = 0x1d84;
+        memcpy(c->xmm[0], &one, sizeof(one));
+        CHECK(runb(c, 0xf3, 0x0f, 0x5e, 0xc1, -1) == I686_EXIT_FAULT);
+        CHECK(c->exit_arg == 19 && c->eip == CODE_VA && c->mxcsr == 0x1d84);
+        CHECK(memcmp(c->xmm[0], &one, sizeof(one)) == 0);
+        CHECK(runb(c, 0xf3, 0x0f, 0x58, 0xc1, -1) == 0);
+        CHECK(c->mxcsr == 0x1d84);
+        c->mxcsr = 0x1e82; /* denormal unmasked, DE sticky */
+        c->xmm[1][0] = 1;
+        c->eflags = 0x43;
+        CHECK(runb(c, 0x0f, 0x2f, 0xc1, -1) == I686_EXIT_FAULT);
+        CHECK(c->eflags == 0x43 && c->eip == CODE_VA);
+        c->xmm[1][0] = 0;
+    }
     /* Only finite nonzero dividends raise ZE when dividing by zero. */
     for (int finite = 0; finite <= 1; finite++) {
         double d = finite ? 1.0 : INFINITY;
@@ -602,7 +621,7 @@ int main(void)
     }
 
     free(t_win);
-    printf("%d checks, %d failed\n", t_pass, t_fail);
+    printf("%d checks, %d failed\n", t_pass + t_fail, t_fail);
     if (t_fail != 0) {
         return 1;
     }

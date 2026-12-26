@@ -311,6 +311,10 @@ typedef struct i686_ctx {
     uint32_t linux_personality; /* personality(2), independent of the host ABI */
     bool staging_image;         /* private ELF + stack, no published VMAs */
     bool owns_exec_args;
+
+    /* Interpreter scratch, cleared at each raising SIMD instruction. */
+    uint32_t sse_raised;
+    uint16_t fpu_cs, fpu_ds;    /* saved selectors for FIP and FDP */
 } i686_ctx_t;
 
 #define I686_PERSONA_3GB 0x08000000U

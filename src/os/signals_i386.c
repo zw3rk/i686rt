@@ -72,19 +72,46 @@ static const uint8_t retcode_rt[8] = {
 #define SA_RESTORER_ 0x04000000U
 #define SA_SIGINFO_  0x00000004U
 
-/* Last frame base pushed on this thread (v1 single-threaded): the
- * sigreturn entry reads the sigcontext from the EXACT address we
- * built, immune to esp-convention drift at the restorer. */
 #define SA_ONSTACK_ 0x08000000U /* i386 sa_flags bit (kernel uapi) */
-#define SIGFRAME_MAX_NEED                                                      \
-    (sizeof(i686_fpstate_32_t) + 16U + sizeof(i686_rt_sigframe_t) + 32U)
 
-static uint32_t push_bytes(i686_ctx_t *ctx, uint32_t *sp, const void *b,
-                           size_t n)
+/* The legacy header mirrors FXSR in logical register order but carries
+ * full physical tags and the last opcode in the upper half of FCS. */
+static void save_fpstate(const i686_ctx_t *ctx, i686_fpstate_32_t *fp)
 {
-    *sp -= (uint32_t)n;
-    (void)i686_copy_to_guest(ctx, *sp, b, n);
-    return *sp;
+    memset(fp, 0, sizeof(*fp));
+    x87_save_fx_image(ctx, (uint8_t *)fp + offsetof(i686_fpstate_32_t, fctrl));
+    fp->cwd = ctx->fctrl | 0xffff0000U;
+    fp->swd = ctx->fstat | 0xffff0000U;
+    fp->twd = ctx->ftag | 0xffff0000U;
+    fp->fip = ctx->fpu_ip;
+    fp->fcs = ctx->fpu_cs | ((uint32_t)ctx->fop << 16);
+    fp->foo = ctx->fpu_dp;
+    fp->fos = ctx->fpu_ds;
+    fp->status = ctx->fstat;
+    for (unsigned i = 0; i < 8; ++i)
+        memcpy((uint8_t *)fp->st_space + i * 10, fp->fxsr_st[i], 10);
+    fp->sw_reserved[0] = 0x46505853U; /* FP_XSTATE_MAGIC1 */
+    fp->sw_reserved[1] = sizeof(*fp) + 4; /* extended_size incl. magic slot */
+    fp->sw_reserved[2] = 3;   /* FP + SSE */
+    fp->sw_reserved[4] = 512; /* FXSR only, no XSAVE header or magic2 */
+}
+
+static void restore_fpstate(i686_ctx_t *ctx, const i686_fpstate_32_t *fp)
+{
+    /* As on Linux, the legacy header wins for x87 on IA32 sigreturn. */
+    ctx->fctrl = (uint16_t)fp->cwd;
+    ctx->fstat = (uint16_t)fp->swd;
+    ctx->fop = (uint16_t)(fp->fcs >> 16) & 0x7ffU;
+    ctx->fpu_ip = fp->fip;
+    ctx->fpu_cs = (uint16_t)fp->fcs;
+    ctx->fpu_dp = fp->foo;
+    ctx->fpu_ds = (uint16_t)fp->fos;
+    x87_set_top(ctx, (uint8_t)((fp->swd >> 11) & 7U));
+    for (unsigned i = 0; i < 8; ++i)
+        x87_set_ext80(ctx, i, (const uint8_t *)fp->st_space + i * 10);
+    ctx->ftag = (uint16_t)fp->twd;
+    ctx->mxcsr = fp->mxcsr;
+    memcpy(ctx->xmm, fp->xmm_space, sizeof(ctx->xmm));
 }
 
 /* Snapshot-carrying frame builder (I686-R4-6): the delivery path
@@ -99,14 +126,13 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
     i686_fpstate_32_t fp;
     uint32_t sp = ctx->gpr[I686_REG_ESP];
     uint32_t fp_va, frame_va;
-    uint32_t saved_sp = 0U, saved_flags = 0U, saved_size = 0U;
-    int disarm_altstack = 0;
-    int i;
+    uint32_t frame_size = sa_siginfo ? sizeof(i686_rt_sigframe_t)
+                                     : sizeof(i686_sigframe_t);
+    int enter_altstack = 0, disarm_altstack = 0;
 
     if (ga == NULL || ga->handler == 0U || ga->handler == 1U) {
         return -1; /* SIG_DFL: caller terminates */
     }
-    (void)fp_va; (void)i;
 
     /* Handler double-fault (RC7b T4b): when the same signal's handler is
      * already running (a live, not-yet-sigreturned frame) and a fault
@@ -140,81 +166,27 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
      * alternative stack precisely so the frame never lands on the
      * faulting (guard-adjacent) stack.  Deliver from its top when
      * active and we are not already inside it. */
-    if ((ga->flags & SA_ONSTACK_) != 0U && ctx->altstack_sp != 0U &&
-        (ctx->altstack_flags & 0x2U /* SS_DISABLE */) == 0U &&
-        (sp < ctx->altstack_sp ||
-         sp >= ctx->altstack_sp + ctx->altstack_size)) {
-        if ((ctx->altstack_flags & 0x80000000U /* SS_AUTODISARM */) != 0U) {
-            saved_sp = ctx->altstack_sp;
-            saved_flags = ctx->altstack_flags;
-            saved_size = ctx->altstack_size;
-            disarm_altstack = 1;
-        }
-        sp = ctx->altstack_sp + ctx->altstack_size;
-        ctx->altstack_onstack = 1U; /* entered on the alternate stack */
+    uint64_t alt_top = (uint64_t)ctx->altstack_sp + ctx->altstack_size;
+    int on_alt = ctx->altstack_sp && sp > ctx->altstack_sp && sp <= alt_top;
+    if ((ga->flags & SA_ONSTACK_) && ctx->altstack_sp &&
+        !(ctx->altstack_flags & 2U /* SS_DISABLE */) && !on_alt) {
+        if (alt_top > UINT32_MAX) return -1;
+        enter_altstack = 1;
+        disarm_altstack = (ctx->altstack_flags & 0x80000000U) != 0;
+        sp = (uint32_t)alt_top;
     }
 
-    /* Guard pre-check (RC7b): a frame crossing into the stack guard
-     * previously host-faulted inside push_bytes and the host-fault
-     * path re-entered delivery forever (a real kernel force-kills).
-     * Refuse instead; the caller treats it as undeliverable. */
-    {
-        uint32_t floor = ctx->altstack_sp;
-
-        if (sp >= ctx->stack_base && sp < ctx->stack_top) {
-            floor = ctx->stack_base; /* main stack */
-        }
-        if (sp - floor < SIGFRAME_MAX_NEED) {
-            return -1;
-        }
-    }
-
-    /* fpstate on the guest stack (fxsr image: magic1 per E05). */
-    memset(&fp, 0, sizeof(fp));
-    fp.cwd = ctx->fctrl;
-    fp.swd = ctx->fstat;
-    fp.twd = ctx->ftag;
-    fp.fip = ctx->fpu_ip;
-    fp.foo = ctx->fpu_dp;
-    fp.fop = ctx->fop;
-    fp.fpu_ip2 = ctx->fpu_ip;
-    fp.fpu_dp2 = ctx->fpu_dp;
-    fp.mxcsr = ctx->mxcsr;
-    /* D34 / I686-10: st_space is 8 x 10-byte x87 registers (80 bytes);
-     * ctx->x87_st is 8 x 16-byte slots holding IEEE binary64 in default
-     * mode (!ctx->x87_80) or 10-byte ext80 in --x87-80 mode. Convert
-     * binary64 slots to 80-bit extended precision in default mode. */
-    for (unsigned st_i = 0U; st_i < 8U; st_i++) {
-        uint8_t ext[10];
-        if (ctx->x87_80 != 0U) {
-            memcpy(ext, &ctx->x87_st[st_i][0], 10U);
-        } else {
-            double d;
-            memcpy(&d, &ctx->x87_st[st_i][0], sizeof(d));
-            x87_f64_to_ext80(d, ext);
-        }
-        memcpy((uint8_t *)fp.st_space + st_i * 10U, ext, 10U);
-    }
-    memcpy(&fp.xmm_space, ctx->xmm, sizeof(ctx->xmm));
-    fp.sw_reserved[0] = 0x46505853U; /* FP_XSTATE_MAGIC1 */
-    fp_va = push_bytes(ctx, &sp, &fp, sizeof(fp));
-    sp &= ~7U;
-
-    sp &= ~0xFU; /* before the push. The 268-byte rt frame then leaves ESP 4 mod 16. */
-    if (sa_siginfo) {
-        i686_rt_sigframe_t rt;
-        memset(&rt, 0, sizeof(rt));
-        rt.sig = sig;
-        rt.pinfo = sp + 0x10;   /* info immediately after header */
-        rt.puc = sp + 0x90;     /* kernel: uc at +0x90 */
-        frame_va = push_bytes(ctx, &sp, &rt, sizeof(rt));
-        /* fill sigcontext inside ucontext (uc@+0x90, sc at uc+20) */
-    } else {
-        i686_sigframe_t sf;
-        memset(&sf, 0, sizeof(sf));
-        sf.sig = sig;
-        frame_va = push_bytes(ctx, &sp, &sf, sizeof(sf));
-    }
+    /* E05: align the FXSAVE payload, then place the 112-byte FSAVE
+     * header below it. Handler entry must have (ESP + 4) % 16 == 0. */
+    uint32_t floor = 0;
+    if (on_alt || enter_altstack) floor = ctx->altstack_sp;
+    else if (sp >= ctx->stack_base && sp <= ctx->stack_top) floor = ctx->stack_base;
+    if (sp < sizeof(fp) + 63U + frame_size + 15U) return -1;
+    fp_va = ((sp - 512U) & ~63U) - 112U;
+    frame_va = ((fp_va - frame_size + 4U) & ~15U) - 4U;
+    if (frame_va < floor) return -1;
+    save_fpstate(ctx, &fp);
+    if (i686_copy_to_guest(ctx, fp_va, &fp, sizeof(fp)) != 0) return -1;
 
     /* sigcontext (both frames share the layout). */
     memset(&sc, 0, sizeof(sc));
@@ -236,110 +208,52 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
     sc.fpstate = fp_va;
     sc.cr2 = ctx->fault_addr;
 
-    /* siginfo bytes for the rt frame (frame+0x10..0x90).  The handler
-     * return address ([frame]) is the SA_RESTORER trampoline when the
-     * guest registered one — the kernel uses it too.  The embedded
-     * on-stack retcode is only the no-restorer fallback: the window
-     * stack is rw-, so executing it would fault (musl libc-test found
-     * this — every musl sigaction carries SA_RESTORER).
-     *
-     * The blocked mask rides IN the frame (kernel semantics): the
-     * handler runs under sig_mask | sig | sa_mask and sigreturn
-     * restores it.  musl's SIGCANCEL handler depends on this — it
-     * edits uc_sigmask and re-raises itself so the signal stays masked
-     * until the next cancellation point; without the frame mask the
-     * pending re-raise delivered at a random pc. */
-    {
-        /* The frame carries the PRE-DELIVERY mask (the kernel saves
-         * current->blocked unmodified; the sig | sa_mask blocking is
-         * live task state for the handler's duration and sigreturn
-         * restores the frame's copy — that is how a handler's own
-         * uc_sigmask edit (musl's SIGCANCEL re-raise) survives).
-         * A pselect temporary-mask override in flight (M2) stashes the
-         * pre-swap mask here: the frame saves the stash so sigreturn
-         * restores it, while the temporary mask stays live for the
-         * handler's duration.  The stash is consumed by the first
-         * frame built after the wait. */
-        uint64_t live_mask =
-            __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
-        uint64_t frame_mask = live_mask;
-        if (__atomic_load_n(&ctx->sig_pselect_oldmask_valid,
-                            __ATOMIC_SEQ_CST) != 0U) {
-            frame_mask = __atomic_load_n(&ctx->sig_pselect_oldmask,
-                                         __ATOMIC_SEQ_CST);
-            __atomic_store_n(&ctx->sig_pselect_oldmask_valid, 0U,
-                             __ATOMIC_SEQ_CST);
-        }
-        uint64_t blocked =
-            live_mask | (1ULL << (uint32_t)(sig - 1));
-
-        blocked |= ((uint64_t)ga->mask[1] << 32) | (uint64_t)ga->mask[0];
-        __atomic_store_n(&ctx->sig_mask, blocked, __ATOMIC_SEQ_CST);
-        if (sa_siginfo) {
-            /* uc_sigmask: ucontext@frame+0x90, +0x14 mcontext(88) -> +0x6c */
-            uint8_t m[8];
-            memcpy(m, &frame_mask, sizeof(m));
-            (void)i686_copy_to_guest(ctx, frame_va + 0x90U + 0x6cU, m,
-                                     sizeof(m));
-        } else {
-            sc.oldmask = (uint32_t)frame_mask;
-        }
-    }
+    /* Save the pre-delivery mask in the frame. A pselect temporary
+     * override remains live for the handler but not after sigreturn. */
+    uint64_t live_mask = __atomic_load_n(&ctx->sig_mask, __ATOMIC_SEQ_CST);
+    uint64_t frame_mask = live_mask;
+    int stashed = __atomic_load_n(&ctx->sig_pselect_oldmask_valid,
+                                  __ATOMIC_SEQ_CST) != 0;
+    if (stashed)
+        frame_mask = __atomic_load_n(&ctx->sig_pselect_oldmask, __ATOMIC_SEQ_CST);
+    sc.oldmask = (uint32_t)frame_mask;
+    uint32_t restorer = (ga->flags & SA_RESTORER_) ? ga->restorer
+                                                    : frame_va + frame_size - 8U;
     if (sa_siginfo) {
-        uint32_t hdr[4];
-        /* rt frame: sc lives in ucontext at frame+0x90+20 */
-        (void)i686_copy_to_guest(ctx, frame_va + 0x90U + 20U, &sc, sizeof(sc));
-        (void)i686_copy_to_guest(
-            ctx, frame_va + (uint32_t)sizeof(i686_rt_sigframe_t) - 8U,
-            retcode_rt, 8U);
-        hdr[0] = ((ga->flags & SA_RESTORER_) != 0U)
-                     ? ga->restorer
-                     : frame_va + (uint32_t)sizeof(i686_rt_sigframe_t) - 8U;
-        /* [frame+4] is the handler's signo argument (it previously held
-         * whatever the abandoned stack had there; signal-number checks
-         * in handlers read garbage without this store). */
-        hdr[1] = (uint32_t)sig;
-        hdr[2] = frame_va + 0x10U;
-        hdr[3] = frame_va + 0x90U;
-        (void)i686_copy_to_guest(ctx, frame_va, hdr, sizeof(hdr));
-        {
-            /* si_signo, si_errno, si_code(+8), si_addr(12 for SEGV) */
-            uint8_t si[16];
-            memset(si, 0, sizeof(si));
-            si[0] = (uint8_t)sig; si[1] = (uint8_t)(sig >> 8);
-            si[8] = (sig == 11) ? 1 : ((sig == 8) ? 1 : 0); /* SEGV_MAPERR / FPE_INTDIV */
-            if (sig == 11) {
-                uint32_t a = sc.cr2;
-                memcpy(si + 12, &a, 4);
-            }
-            (void)i686_copy_to_guest(ctx, frame_va + 0x10U, si, sizeof(si));
-        }
+        i686_rt_sigframe_t rt;
+        memset(&rt, 0, sizeof(rt));
+        rt.pretcode = restorer;
+        rt.sig = sig;
+        rt.pinfo = frame_va + offsetof(i686_rt_sigframe_t, siginfo);
+        rt.puc = frame_va + offsetof(i686_rt_sigframe_t, ucontext);
+        rt.ucontext.mcontext = sc;
+        rt.ucontext.sigmask = frame_mask;
+        rt.ucontext.stack_sp = ctx->altstack_sp;
+        rt.ucontext.stack_flags = ctx->altstack_flags;
+        rt.ucontext.stack_size = ctx->altstack_size;
+        memcpy(rt.retcode, retcode_rt, sizeof(retcode_rt));
+        rt.siginfo[0] = (uint8_t)sig;
+        rt.siginfo[8] = (sig == 11 || sig == 8) ? 1 : 0;
+        if (sig == 11) memcpy(rt.siginfo + 12, &sc.cr2, 4);
+        if (i686_copy_to_guest(ctx, frame_va, &rt, sizeof(rt)) != 0) return -1;
     } else {
-        uint32_t hdr[2];
-        (void)i686_copy_to_guest(ctx, frame_va + 8U, &sc, sizeof(sc));
-        (void)i686_copy_to_guest(
-            ctx, frame_va + (uint32_t)sizeof(i686_sigframe_t) - 8U,
-            retcode_nonrt, 8U);
-        hdr[0] = ((ga->flags & SA_RESTORER_) != 0U)
-                     ? ga->restorer
-                     : frame_va + (uint32_t)sizeof(i686_sigframe_t) - 8U;
-        /* [frame+4] is the handler's signo argument (see rt branch). */
-        hdr[1] = (uint32_t)sig;
-        (void)i686_copy_to_guest(ctx, frame_va, hdr, sizeof(hdr));
+        i686_sigframe_t sf;
+        memset(&sf, 0, sizeof(sf));
+        sf.pretcode = restorer;
+        sf.sig = sig;
+        sf.sc = sc;
+        sf.extramask = (uint32_t)(frame_mask >> 32);
+        memcpy(sf.retcode, retcode_nonrt, sizeof(retcode_nonrt));
+        if (i686_copy_to_guest(ctx, frame_va, &sf, sizeof(sf)) != 0) return -1;
     }
 
-    /* SS_AUTODISARM delivery: the pre-delivery stack rides in
-     * uc.uc_stack and the live stack disarms for the handler's
-     * duration; sigreturn restores it from the frame. */
-    if (disarm_altstack != 0) {
-        if (sa_siginfo != 0) {
-            uint8_t ss[12];
-            memcpy(ss + 0U, &saved_sp, 4U);
-            memcpy(ss + 4U, &saved_flags, 4U);
-            memcpy(ss + 8U, &saved_size, 4U);
-            (void)i686_copy_to_guest(ctx, frame_va + 0x90U + 8U, ss,
-                                     sizeof ss);
-        }
+    if (stashed)
+        __atomic_store_n(&ctx->sig_pselect_oldmask_valid, 0U, __ATOMIC_SEQ_CST);
+    uint64_t blocked = live_mask | (UINT64_C(1) << (sig - 1)) |
+                       ((uint64_t)ga->mask[1] << 32) | ga->mask[0];
+    __atomic_store_n(&ctx->sig_mask, blocked, __ATOMIC_SEQ_CST);
+    if (enter_altstack) ctx->altstack_onstack = 1U;
+    if (disarm_altstack) {
         ctx->altstack_sp = 0U;
         ctx->altstack_size = 0U;
         ctx->altstack_flags = 2U; /* SS_DISABLE */
@@ -348,7 +262,6 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
     /* Kernel-contiguous handler entry (i386): esp = frame base;
      * [esp]=pretcode is the handler return address, [esp+4]=sig,
      * [esp+8]=pinfo, [esp+0xc]=puc — the frame fields ARE the args. */
-    (void)sp;
     {
         /* Delivery forensics (RC7b T4b): sig/trapno/eip/cr2 per
          * delivery, env-gated like I686RT_TRACE. */
@@ -392,7 +305,7 @@ static int sigframe_build_snapshot(i686_ctx_t *ctx, int sig,
     ctx->sig_last_frame_va = frame_va;
     ctx->sig_last_frame_rt = (uint32_t)sa_siginfo;
     ctx->eip = ga->handler;
-    (void)info_va; (void)uc_va; (void)i;
+    (void)info_va; (void)uc_va;
     return 0;
 }
 
@@ -415,7 +328,10 @@ int i686_sigframe_build(i686_ctx_t *ctx, int sig, uint32_t handler,
 int i686_sigreturn(i686_ctx_t *ctx, int rt)
 {
     i686_sigcontext_t sc;
-    uint32_t base, frame, was_onstack;
+    i686_fpstate_32_t fp;
+    uint32_t frame;
+    uint64_t restored;
+    uint32_t saved_sp = 0, saved_flags = 0, saved_size = 0;
     extern int i686_sigtrace_on(void);
 
     /* The kernel locates the frame from the stack, not from bookkeeping
@@ -433,13 +349,23 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
     if (ctx->sig_last_frame_va != 0U && frame != ctx->sig_last_frame_va) {
         frame = ctx->sig_last_frame_va;
     }
-    ctx->sig_last_frame_va = 0U;
-    was_onstack = ctx->altstack_onstack;
-    ctx->altstack_onstack = 0U; /* sigreturn leaves the alternate stack */
-    base = frame + (rt ? (0x90U + 20U) : 8U);
-    if (i686_copy_from_guest(ctx, &sc, base, sizeof(sc)) != 0) {
-        return -1;
+    /* Stage guest reads before changing live registers or the mask. */
+    if (rt) {
+        i686_rt_sigframe_t sf;
+        if (i686_copy_from_guest(ctx, &sf, frame, sizeof(sf)) != 0) return -1;
+        sc = sf.ucontext.mcontext;
+        restored = sf.ucontext.sigmask;
+        saved_sp = sf.ucontext.stack_sp;
+        saved_flags = sf.ucontext.stack_flags;
+        saved_size = sf.ucontext.stack_size;
+    } else {
+        i686_sigframe_t sf;
+        if (i686_copy_from_guest(ctx, &sf, frame, sizeof(sf)) != 0) return -1;
+        sc = sf.sc;
+        restored = sc.oldmask | ((uint64_t)sf.extramask << 32);
     }
+    if (sc.fpstate && i686_copy_from_guest(ctx, &fp, sc.fpstate, sizeof(fp)) != 0)
+        return -1;
     if (i686_sigtrace_on()) {
         (void)fprintf(stderr,
                       "SIGRET rt=%d esp=%08x frame=%08x rec=%08x "
@@ -447,41 +373,14 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
                       rt, ctx->gpr[I686_REG_ESP], frame,
                       ctx->sig_last_frame_va, sc.eax, sc.ebp, sc.eip);
     }
-    /* Restore the blocked mask from the frame (the delivery blocked
-     * sig | sa_mask; the handler may have edited uc_sigmask — musl's
-     * SIGCANCEL re-raise relies on the edit surviving). */
-    if (rt) {
-        uint8_t m[8];
-        uint64_t restored = 0ULL;
-        if (i686_copy_from_guest(ctx, m, frame + 0x90U + 0x6cU, sizeof(m)) != 0) {
-            return -1;
-        }
-        memcpy(&restored, m, sizeof(restored));
-        __atomic_store_n(&ctx->sig_mask, restored, __ATOMIC_SEQ_CST);
-        /* SS_AUTODISARM: re-arm the pre-delivery stack saved in
-         * uc.uc_stack at delivery time. */
-        {
-            uint8_t ss[12];
-            uint32_t s_sp, s_flags, s_size;
-            if (i686_copy_from_guest(ctx, ss, frame + 0x90U + 8U,
-                                     sizeof(ss)) == 0) {
-                memcpy(&s_sp, ss + 0U, 4U);
-                memcpy(&s_flags, ss + 4U, 4U);
-                memcpy(&s_size, ss + 8U, 4U);
-                if ((s_flags & 0x80000000U) != 0U) {
-                    if (was_onstack == 0U) {
-                        s_flags &= ~1U; /* not on it: clear SS_ONSTACK */
-                    }
-                    ctx->altstack_sp = s_sp;
-                    ctx->altstack_flags = s_flags;
-                    ctx->altstack_size = s_size;
-                }
-            }
-        }
-    } else {
-        __atomic_store_n(&ctx->sig_mask, (uint64_t)sc.oldmask,
-                         __ATOMIC_SEQ_CST);
+    ctx->sig_last_frame_va = 0U;
+    if ((saved_flags & 0x80000000U) != 0U) { /* SS_AUTODISARM */
+        ctx->altstack_sp = saved_sp;
+        ctx->altstack_flags = ctx->altstack_onstack ? saved_flags : saved_flags & ~1U;
+        ctx->altstack_size = saved_size;
     }
+    ctx->altstack_onstack = 0U;
+    __atomic_store_n(&ctx->sig_mask, restored, __ATOMIC_SEQ_CST);
     ctx->gpr[I686_REG_EDI] = sc.edi; ctx->gpr[I686_REG_ESI] = sc.esi;
     ctx->gpr[I686_REG_EBP] = sc.ebp; ctx->gpr[I686_REG_ESP] = sc.esp;
     ctx->gpr[I686_REG_EBX] = sc.ebx; ctx->gpr[I686_REG_EDX] = sc.edx;
@@ -510,40 +409,13 @@ int i686_sigreturn(i686_ctx_t *ctx, int rt)
             i686_seg_sc_decode(ctx, segs);
         }
     }
-    /* fpstate restore: a bad frame takes the bad-frame path (like a
-     * bad sigcontext above), never a silent partial restore. */
-    if (sc.fpstate != 0U) {
-        i686_fpstate_32_t fp;
-        if (i686_copy_from_guest(ctx, &fp, sc.fpstate, sizeof(fp)) != 0) {
-            return -1;
-        }
-        {
-            ctx->fctrl = fp.cwd; ctx->fstat = fp.swd; ctx->ftag = fp.twd;
-            ctx->fop = fp.fop;
-            ctx->fpu_ip = (fp.fpu_ip2 != 0U) ? fp.fpu_ip2 : fp.fip;
-            ctx->fpu_dp = (fp.fpu_dp2 != 0U) ? fp.fpu_dp2 : fp.foo;
-            /* R7-21: phys_of() indexes the stack by ctx->x87_top, not
-             * by the status word — resync TOP from SWD bits 11-13 or
-             * every post-sigreturn access hits the wrong register. */
-            x87_set_top(ctx, (uint8_t)((fp.swd >> 11) & 7u));
-            ctx->mxcsr = fp.mxcsr;
-            for (unsigned st_i = 0U; st_i < 8U; st_i++) {
-                const uint8_t *ext = (const uint8_t *)fp.st_space + st_i * 10U;
-                if (ctx->x87_80 != 0U) {
-                    memcpy(&ctx->x87_st[st_i][0], ext, 10U);
-                    memset(&ctx->x87_st[st_i][10], 0, 6U);
-                } else {
-                    double d = x87_ext80_to_f64(ext);
-                    memcpy(&ctx->x87_st[st_i][0], &d, sizeof(d));
-                    memset(&ctx->x87_st[st_i][8], 0, 8U);
-                }
-            }
-            memcpy(ctx->xmm, &fp.xmm_space, sizeof(ctx->xmm));
-        }
+    if (sc.fpstate) {
+        restore_fpstate(ctx, &fp);
+    } else {
+        i686_x87_reset(ctx);
+        ctx->mxcsr = 0x1f80;
+        memset(ctx->xmm, 0, sizeof(ctx->xmm));
     }
-    /* non-RT: the frame pushed sc.esp as the resume esp implicitly via
-     * sigcontext; the 4-byte sig + pretcode slots were consumed by the
-     * retcode's `pop eax`. RT: sigreturn cleans its own frame. */
     return 0;
 }
 

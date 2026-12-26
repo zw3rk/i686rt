@@ -43,7 +43,7 @@ static uint32_t minmax32(i686_ctx_t *ctx, uint32_t a, uint32_t b, int is_max)
     a = sse_f32_src(ctx, a);
     b = sse_f32_src(ctx, b);
     if (f32_nan(a) || f32_nan(b)) {
-        ctx->mxcsr |= MXCSR_IE; /* NaN signals even when quiet; src2 wins */
+        ctx->sse_raised |= MXCSR_IE; /* NaN signals even when quiet; src2 wins */
         return b;
     }
     if (is_max) {
@@ -57,7 +57,7 @@ static uint64_t minmax64(i686_ctx_t *ctx, uint64_t a, uint64_t b, int is_max)
     a = sse_f64_src(ctx, a);
     b = sse_f64_src(ctx, b);
     if (f64_nan(a) || f64_nan(b)) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return b;
     }
     if (is_max) {
@@ -75,7 +75,7 @@ static uint32_t unary32(i686_ctx_t *ctx, unsigned k, uint32_t b)
     b = sse_f32_src(ctx, b);
     if (f32_nan(b)) {
         if (f32_snan(b)) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
         }
         return f32_quiet(b);
     }
@@ -83,7 +83,7 @@ static uint32_t unary32(i686_ctx_t *ctx, unsigned k, uint32_t b)
         return (k == 0x51U) ? b : ((b & 0x80000000u) | F32_POS_INF);
     }
     if ((b & 0x80000000u) != 0U && k != 0x53U) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return F32_QNAN_INDEF;
     }
     if (k == 0x51U) {
@@ -93,7 +93,7 @@ static uint32_t unary32(i686_ctx_t *ctx, unsigned k, uint32_t b)
         (void)feclearexcept(FE_ALL_EXCEPT);
         r = sqrtf(v);
         if (fetestexcept(FE_INEXACT) != 0) {
-            ctx->mxcsr |= MXCSR_PE;
+            ctx->sse_raised |= MXCSR_PE;
         }
         (void)fesetround(saved);
     } else if (k == 0x52U) {
@@ -112,7 +112,7 @@ static uint64_t unary64(i686_ctx_t *ctx, uint64_t b)
     b = sse_f64_src(ctx, b);
     if (f64_nan(b)) {
         if (f64_snan(b)) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
         }
         return f64_quiet(b);
     }
@@ -120,7 +120,7 @@ static uint64_t unary64(i686_ctx_t *ctx, uint64_t b)
         return b;
     }
     if ((b & 0x8000000000000000ull) != 0U) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return F64_QNAN_INDEF;
     }
     {
@@ -130,7 +130,7 @@ static uint64_t unary64(i686_ctx_t *ctx, uint64_t b)
         (void)feclearexcept(FE_ALL_EXCEPT);
         r = sqrt(v);
         if (fetestexcept(FE_INEXACT) != 0) {
-            ctx->mxcsr |= MXCSR_PE;
+            ctx->sse_raised |= MXCSR_PE;
         }
         (void)fesetround(saved);
     }
@@ -142,7 +142,7 @@ static int h_fp(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned k)
 {
     uint8_t dst[16];
     uint8_t src[16];
-    uint32_t mx_entry = sse_entry(ctx);
+    sse_entry(ctx);
     int unary = (k == 0x51U || k == 0x52U || k == 0x53U);
     int is_max = (k == 0x5FU);
     unsigned i;
@@ -187,7 +187,7 @@ static int h_fp(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned k)
                                                 lane32(src, i), is_max));
         }
     }
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);
@@ -205,25 +205,25 @@ static int32_t d2i(i686_ctx_t *ctx, double v, int trunc)
     int saved = fegetround();
 
     if (v != v || v >= 2147483648.0 || v <= -2147483649.0) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return INT32_MIN;
     }
     (void)fesetround(host_rm(ctx, trunc));
     r = nearbyint(v);
     (void)fesetround(saved);
     if (r >= 2147483648.0 || r < -2147483648.0) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return INT32_MIN;
     }
     if (r != v) {
-        ctx->mxcsr |= MXCSR_PE;
+        ctx->sse_raised |= MXCSR_PE;
     }
     return (int32_t)r;
 }
 
 static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    uint32_t mx_entry = sse_entry(ctx);
+    sse_entry(ctx);
     uint8_t src[16];
 
     memset(src, 0, sizeof src);
@@ -241,7 +241,7 @@ static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
         {
             int32_t r = d2i(ctx, v, 0);
 
-            if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+            if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
                 return I686_EXIT_FAULT;
             }
             ctx->gpr[insn->modrm_reg & 7U] = (uint32_t)r;
@@ -267,7 +267,7 @@ static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
             r0 = (uint32_t)d2i(ctx, (double)f32_from(sse_f32_src(ctx, lane32(src, 0))), 0);
             r1 = (uint32_t)d2i(ctx, (double)f32_from(sse_f32_src(ctx, lane32(src, 1))), 0);
         }
-        if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+        if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
         }
         mm_wr(ctx, insn->modrm_reg, ((uint64_t)r1 << 32) | r0);
@@ -278,7 +278,7 @@ static int h_cvt2d(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* E6: F3 CVTDQ2PD, F2 CVTPD2DQ, 66 CVTTPD2DQ. */
 static int h_cvte6(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    uint32_t mx_entry = sse_entry(ctx);
+    sse_entry(ctx);
     uint8_t src[16];
     uint8_t dst[16];
 
@@ -306,7 +306,7 @@ static int h_cvte6(i686_ctx_t *ctx, const x86_insn_t *insn)
     } else {
         return I686_EXIT_UNDEF;
     }
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);

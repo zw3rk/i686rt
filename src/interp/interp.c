@@ -518,7 +518,7 @@ int i686_interp_step(i686_ctx_t *ctx)
         ctx->exit_dest = ctx->eip + insn.len;
         ctx->exit_arg = A32H_X86_INT_HAIKU;
         r = ctx->personality == I686_HAIKU_X86GCC2 ? I686_EXIT_SVC : I686_EXIT_UNDEF;
-    } else r = fn(ctx, &insn);
+    } else r = insn.x87_escape ? i686_x87_exec(ctx, &insn, fn) : fn(ctx, &insn);
     i686_vm32_exec_leave();
     if (ctx->bridge) return r;
     ctx->blocks_executed++;
@@ -745,7 +745,7 @@ run_loop:
             return I686_EXIT_UNDEF;
         }
         i686_trace_insn(ctx, &insn, NULL);
-        r = fn(ctx, &insn);
+        r = insn.x87_escape ? i686_x87_exec(ctx, &insn, fn) : fn(ctx, &insn);
         i686_vm32_exec_leave();
         ctx->blocks_executed++;
 

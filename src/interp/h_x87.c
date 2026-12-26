@@ -7,6 +7,31 @@
 
 #include "interp/h_x87_internal.h"
 
+/* Only a completed data operation or an x87 arithmetic fault records
+ * FIP/FOP. In particular, #PF during operand access bypasses this commit.
+ * Control operations preserve the saved pointers (or restore/reset them). */
+int i686_x87_exec(i686_ctx_t *ctx, const x86_insn_t *insn, i686_interp_fn fn)
+{
+    uint32_t ip = ctx->eip;
+    int r = fn(ctx, insn);
+    if (r != I686_INTERP_CONTINUE &&
+        !(r == I686_EXIT_FAULT && ctx->exit_arg == 16U)) return r;
+    if (i686_x87_is_nowait(insn)) return r;
+    if (insn->modrm_mod != 3U) {
+        if (insn->op == I686_OP_FLDENV || insn->op == I686_OP_FLDCW ||
+            insn->op == I686_OP_FUCOM /* DD /4 FRSTOR */) return r;
+        uint8_t seg = x86_ea_seg(insn);
+        ctx->fpu_dp = x86_ea_compute(ctx, insn) - ctx->seg_base[seg];
+        ctx->fpu_ds = ctx->seg_sel[seg];
+    }
+    ctx->fpu_ip = ip;
+    ctx->fpu_cs = ctx->seg_sel[I686_SEG_CS];
+    ctx->fop = (uint16_t)(((insn->x87_escape & 7U) << 8) |
+                          (insn->modrm_mod << 6) |
+                          (insn->modrm_reg << 3) | insn->modrm_rm);
+    return r;
+}
+
 /* --- D9 ---------------------------------------------------------------- */
 
 /* D9 /0: FLD m32 | mod=3 C0+i FLD ST(i). */
@@ -350,14 +375,15 @@ static int h_fstp_m64(i686_ctx_t *ctx, const x86_insn_t *insn)
     return done(ctx, insn);
 }
 
-/* DD /4 mod=3 E0+i FUCOM ST(i) (memory form = FRSTOR m108). */
+/* DD /4 mod=3 E0+i FUCOM ST(i) (memory form = FRSTOR m94/108). */
 static int h_fucom(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     int un;
 
     if (insn->modrm_mod != 3U) {
-        i686_x87_op_frstor(ctx, x87_ea_checked(ctx, insn, 108u, 0u),
-                           insn->pfx_opsize != 0U);
+        unsigned bytes = insn->pfx_opsize ? 94U : 108U;
+        uint32_t va = x87_ea_checked(ctx, insn, bytes, 0U);
+        i686_x87_op_frstor(ctx, va, insn->pfx_opsize != 0U);
         return done(ctx, insn);
     }
     /* R7-31: empty sources read indefinite or fault. */
@@ -413,14 +439,15 @@ static int h_fucomp(i686_ctx_t *ctx, const x86_insn_t *insn)
     return r;
 }
 
-/* DD /6: FNSAVE m108 (no register form). */
+/* DD /6: FNSAVE m94/108 (no register form). */
 static int h_fnsave(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     if (insn->modrm_mod == 3U) {
         return undef_form(ctx, insn);
     }
-    i686_x87_op_fnsave(ctx, x87_ea_checked(ctx, insn, 108u, 1u),
-                       insn->pfx_opsize != 0U);
+    unsigned bytes = insn->pfx_opsize ? 94U : 108U;
+    uint32_t va = x87_ea_checked(ctx, insn, bytes, 1U);
+    i686_x87_op_fnsave(ctx, va, insn->pfx_opsize != 0U);
     return done(ctx, insn);
 }
 

@@ -123,30 +123,23 @@ static inline int sse_done_nocheck(i686_ctx_t *ctx,
     return I686_INTERP_CONTINUE;
 }
 
-/* N6: per-instruction MXCSR entry snapshot (status bits 0..5).
- * Every raising handler snapshots this FIRST, before any fetch or
- * compute that may set status bits (sse_f32_src/sse_f64_src set DE,
- * arithmetic/convert helpers set IE/ZE/OE/UE/PE). */
-static inline uint32_t sse_entry(i686_ctx_t *ctx)
+/* Keep pending status separate from architectural sticky bits. Source
+ * faults and rejected forms must not clear MXCSR. All SIMD lanes raise
+ * into this accumulator before the destination is published. */
+static inline void sse_entry(i686_ctx_t *ctx)
 {
     if (ctx->mxcsr == 0U && ctx->mxcsr_mask == 0U) {
         ctx->mxcsr = 0x1F80U;
         ctx->mxcsr_mask = 0xFFFFU;
     }
-    return ctx->mxcsr & 0x3fU;
+    ctx->sse_raised = 0;
 }
 
-/* N6: #XM check for bits newly raised by the current instruction.
- * Only status bits set since mx_entry that are unmasked (mask bits
- * 7..12) fault (#XM, EIP stays at the insn); pre-existing sticky
- * bits (e.g. unmasked by an earlier LDMXCSR) never fault on their
- * own, so a fault-free MOVAPS after such a restore completes.
- * Call BEFORE committing the destination register/memory, so a
- * faulting instruction leaves its destination untouched. */
-static inline int sse_xm_check(i686_ctx_t *ctx, uint32_t mx_entry)
+static inline int sse_xm_check(i686_ctx_t *ctx)
 {
-    uint32_t raised = (ctx->mxcsr & 0x3fU) & ~mx_entry;
+    uint32_t raised = ctx->sse_raised;
 
+    ctx->mxcsr |= raised;
     if ((raised & ~(ctx->mxcsr >> 7) & 0x3fU) != 0U) {
         extern void i686_fault_sig_record(int sig);
 
@@ -328,7 +321,7 @@ static inline uint32_t sse_f32_src(i686_ctx_t *ctx, uint32_t b)
         if (sse_daz(ctx)) {
             return b & 0x80000000u;
         }
-        ctx->mxcsr |= MXCSR_DE;
+        ctx->sse_raised |= MXCSR_DE;
     }
     return b;
 }
@@ -339,7 +332,7 @@ static inline uint64_t sse_f64_src(i686_ctx_t *ctx, uint64_t b)
         if (sse_daz(ctx)) {
             return b & 0x8000000000000000ull;
         }
-        ctx->mxcsr |= MXCSR_DE;
+        ctx->sse_raised |= MXCSR_DE;
     }
     return b;
 }

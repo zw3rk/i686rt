@@ -6,6 +6,9 @@
  */
 
 #include "test_l5c_internal.h"
+#include "interp/seg.h"
+#include "os/marshal.h"
+#include "os/sigframe_i386.h"
 
 void test_compare(int mode80)
 {
@@ -247,10 +250,114 @@ void test_transcendentals(int mode80)
     free(c);
 }
 
+/* Independent byte offsets from E05. Exercise delivery and return with
+ * nonzero TOP, edited XMM bytes and an edited upper signal mask. */
+static void test_signal_frame(int mode80, int rt)
+{
+    i686_ctx_t *c = mkctx(mode80);
+    const uint32_t act = 0x20000U;
+    const uint32_t sp = WIN_SIZE - 33;
+    i686_syscalls_init_once();
+    memset(t_win + act, 0, 20);
+    gm_wr32(c, act, CODE_VA);
+    gm_wr32(c, act + 4, rt ? 4 : 0);
+    c->gpr[I686_REG_EBX] = 10;
+    c->gpr[I686_REG_ECX] = act;
+    c->gpr[I686_REG_ESI] = 8;
+    CHECK(i686_sys_dispatch(c, 174) == 0);
+    c->stack_base = WIN_SIZE / 2;
+    c->stack_top = WIN_SIZE;
+    c->gpr[I686_REG_ESP] = sp;
+    c->sig_mask = UINT64_C(0x8023456700000008);
+    c->mxcsr = 0x1f80;
+    c->xmm[7][15] = 0xab;
+    push_d(c, 2.5);
+    int built = i686_sigframe_build(c, 10, CODE_VA, 0, rt, 0, 0);
+    CHECK(built == 0);
+    if (built != 0) {
+        free(c);
+        return;
+    }
+    uint32_t frame = c->gpr[I686_REG_ESP];
+    uint32_t fp = gm_rd32(c, frame + (rt ? 0xa4 : 8) + 0x4c);
+    CHECK(fp <= WIN_SIZE - 624);
+    if (fp > WIN_SIZE - 624) {
+        free(c);
+        return;
+    }
+    CHECK(((frame + 4) & 15) == 0);
+    CHECK(fp == ((sp - 512) & ~63U) - 112);
+    CHECK(frame + (rt ? 268 : 732) <= fp);
+    CHECK(gm_rd32(c, fp + 0x6c) == c->fstat);
+    CHECK(gm_rd32(c, fp + 0x70) == (0x037fU | ((uint32_t)c->fstat << 16)));
+    CHECK(t_win[fp + 0x74] == 0x80);
+    CHECK(gm_rd32(c, fp + 0x88) == 0x1f80);
+    CHECK(gm_rd64(c, fp + 0x1c) == UINT64_C(0xa000000000000000));
+    CHECK(!memcmp(t_win + fp + 0x1c, t_win + fp + 0x90, 10));
+    CHECK(t_win[fp + 0x110 + 127] == 0xab);
+    CHECK(gm_rd32(c, fp + 0x240) == 0x46505853);
+    CHECK(gm_rd32(c, fp + 0x244) == 628);
+    CHECK(gm_rd64(c, fp + 0x248) == 3);
+    CHECK(gm_rd32(c, fp + 0x250) == 512);
+    uint32_t high = frame + (rt ? 0x100 : 0x2d0);
+    CHECK(gm_rd32(c, high) == 0x80234567);
+    gm_wr32(c, high, 0x956789ab);
+    t_win[fp + 0x110 + 127] = 0xcd;
+    memset(c->xmm, 0, sizeof(c->xmm));
+    reset_fpu(c);
+    c->gpr[I686_REG_ESP] += rt ? 4 : 8;
+    CHECK(i686_sigreturn(c, rt) == 0);
+    CHECK(c->sig_mask == UINT64_C(0x956789ab00000008));
+    CHECK(c->xmm[7][15] == 0xcd && c->gpr[I686_REG_ESP] == sp);
+    CHECK(x87_top(c) == 7 && x87_get_f64(c, 0) == 2.5 && c->ftag == 0x3fff);
+    free(c);
+}
+
+static void test_legacy_images(int mode80)
+{
+    i686_ctx_t *c = mkctx(mode80);
+    static const uint8_t golden[14] = {
+        0x7f, 3, 0, 0, 0xff, 0xff, 0x42, 0x12, 0x23, 0, 0x56, 0x34, 0x33, 0
+    };
+    uint8_t *p = t_win + DATA_VA;
+    memcpy(p, golden, sizeof(golden));
+    CHECK(runb(c, 0x66, 0xd9, 0x20, -1) == 0); /* FLDENV */
+    CHECK(c->fpu_ip == 0x1242 && c->fpu_dp == 0x3456);
+    memset(p, 0, sizeof(golden));
+    CHECK(runb(c, 0x66, 0xd9, 0x30, -1) == 0); /* FNSTENV */
+    CHECK(!memcmp(p, golden, sizeof(golden)));
+
+    /* The descriptor ends exactly at the 94-byte image. A fake window
+     * also maps the low guard, so check the recorded #GP explicitly. */
+    i686_desc_t d = {.limit = DATA_VA + 93, .type = 2, .dpl = 3,
+                     .flags = I686_DESC_PRESENT};
+    memcpy(c->tls_desc[0], &d, sizeof(d));
+    c->seg_sel[I686_SEG_FS] = 0x33;
+    push_d(c, 1.0);
+    push_d(c, 2.5);
+    p[94] = 0xbe;
+    CHECK(runb(c, 0x64, 0x66, 0xdd, 0x30, -1) == 0); /* FNSAVE */
+    CHECK(c->exit_arg != 13 && p[94] == 0xbe);
+    CHECK(gm_rd64(c, DATA_VA + 14) == UINT64_C(0xa000000000000000));
+    CHECK(gm_rd64(c, DATA_VA + 24) == UINT64_C(0x8000000000000000));
+    /* Independent ST(0) = 3.0, ST(1) = 1.0 for FRSTOR. */
+    memset(p + 14, 0, 80);
+    p[21] = 0xc0; p[23] = 0x40;
+    p[31] = 0x80; p[32] = 0xff; p[33] = 0x3f;
+    c->exit_arg = 0;
+    CHECK(runb(c, 0x64, 0x66, 0xdd, 0x20, -1) == 0);
+    CHECK(c->exit_arg != 13 && c->ftag == 0x0fff && x87_top(c) == 6);
+    CHECK(x87_get_f64(c, 0) == 3 && x87_get_f64(c, 1) == 1);
+    free(c);
+}
+
 void test_env(int mode80)
 {
     i686_ctx_t *c = mkctx(mode80);
 
+    test_legacy_images(mode80);
+    test_signal_frame(mode80, 0);
+    test_signal_frame(mode80, 1);
     /* fldcw / fnstcw */
     wr32m(c, 0x0f7fU);
     CHECK(runb(c, 0xD9, 0x28, -1) == 0);
@@ -276,7 +383,9 @@ void test_env(int mode80)
 
     /* fnstenv/fldenv 28-byte layout: CW@0 SW@4 TW@8 */
     reset_fpu(c);
-    x87_set_int(c, 7);
+    c->seg_sel[I686_SEG_CS] = 0x23;
+    wr32m(c, 0x40e00000);
+    CHECK(runb(c, 0xd9, 0x00, -1) == 0); /* FLD [EAX] */
     {
         uint8_t *p = (uint8_t *)i686_guest_ptr(c, ENV_VA);
 
@@ -287,7 +396,10 @@ void test_env(int mode80)
         CHECK((gm_rd32(c, ENV_VA + 4) & 0xffffU) == (c->fstat & 0xffffU));
         /* top=7 -> physical slot 7 (bits 14-15) valid */
         CHECK(gm_rd32(c, ENV_VA + 8) == 0x3fffU);
-        CHECK(p[12] == 0 && p[13] == 0); /* FPU IP zeroed (v1) */
+        CHECK(gm_rd32(c, ENV_VA + 12) == CODE_VA);
+        CHECK(gm_rd32(c, ENV_VA + 16) == 0x01000023U);
+        CHECK(gm_rd32(c, ENV_VA + 20) == DATA_VA);
+        CHECK(gm_rd32(c, ENV_VA + 24) == 0x2b);
         p[0] = 0x7fU;
         p[1] = 0x0fU;
         CHECK(runb(c, 0xD9, 0x20, -1) == 0); /* fldenv */
@@ -315,6 +427,9 @@ void test_env(int mode80)
         CHECK(img[40] == 0x00U && img[41] == 0x40U); /* se 0x4000 */
         CHECK(gm_rd64(c, FX_VA + 48) == 0x8000000000000000ULL); /* 1.0 */
         CHECK(img[160 + 16 * 3] == 0x99U);
+        uint8_t sentinel[48];
+        memset(sentinel, 0xcc, sizeof(sentinel));
+        CHECK(!memcmp(img + 464, sentinel, sizeof(sentinel)));
 
         reset_fpu(c);
         c->xmm[3][0] = 0;

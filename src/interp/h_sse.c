@@ -102,7 +102,7 @@ static uint32_t sse_round_f64_to_f32(i686_ctx_t *ctx, double d)
     mag = fb & 0x7FFFFFFFu;
 
     if (mag >= 0x7F800000u) {
-        ctx->mxcsr |= MXCSR_OE | MXCSR_PE;
+        ctx->sse_raised |= MXCSR_OE | MXCSR_PE;
         if (rc == 0U || (rc == 2U && d > 0.0) || (rc == 1U && d < 0.0)) {
             return (d < 0.0) ? F32_NEG_INF : F32_POS_INF;
         }
@@ -114,17 +114,17 @@ static uint32_t sse_round_f64_to_f32(i686_ctx_t *ctx, double d)
             return fb;
         }
         if (sse_ftz(ctx)) {
-            ctx->mxcsr |= MXCSR_UE | MXCSR_PE;
+            ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
             return fb & 0x80000000u;
         }
         if ((double)f32_from(fb) != d) {
-            ctx->mxcsr |= MXCSR_UE | MXCSR_PE;
+            ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
         }
         return fb;
     }
 
     if ((double)f32_from(fb) != d) {
-        ctx->mxcsr |= MXCSR_PE;
+        ctx->sse_raised |= MXCSR_PE;
     }
     return fb;
 }
@@ -150,7 +150,7 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
     if (f32_nan(a) || f32_nan(b)) {
         uint32_t pick = f32_nan(a) ? a : b;
         if (f32_snan(a) || f32_snan(b)) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
         }
         return f32_quiet(pick);
     }
@@ -160,17 +160,17 @@ static uint32_t sse_f32_op(i686_ctx_t *ctx, uint32_t a, uint32_t b, fop_kind k)
 
     if (k == FOP_DIV && db == 0.0) {
         if (da == 0.0) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
             return F32_QNAN_INDEF;
         }
-        if (!f32_inf(a)) ctx->mxcsr |= MXCSR_ZE;
+        if (!f32_inf(a)) ctx->sse_raised |= MXCSR_ZE;
         return (((a ^ b) & 0x80000000u)) | F32_POS_INF;
     }
     if ((k == FOP_DIV && f32_inf(a) && f32_inf(b)) ||
         (k == FOP_MUL && ((f32_inf(a) && db == 0.0) || (da == 0.0 && f32_inf(b)))) ||
         (k == FOP_ADD && f32_inf(a) && f32_inf(b) && ((a ^ b) & 0x80000000u) != 0U) ||
         (k == FOP_SUB && f32_same_inf_sign(a, b))) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return F32_QNAN_INDEF;
     }
 
@@ -208,7 +208,7 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
     if (f64_nan(a) || f64_nan(b)) {
         uint64_t pick = f64_nan(a) ? a : b;
         if (f64_snan(a) || f64_snan(b)) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
         }
         return f64_quiet(pick);
     }
@@ -218,10 +218,10 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
 
     if (k == FOP_DIV && db == 0.0) {
         if (da == 0.0) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
             return F64_QNAN_INDEF;
         }
-        if (!f64_inf_bits(a)) ctx->mxcsr |= MXCSR_ZE;
+        if (!f64_inf_bits(a)) ctx->sse_raised |= MXCSR_ZE;
         return ((a ^ b) & 0x8000000000000000ull) | F64_POS_INF;
     }
     if ((k == FOP_DIV && f64_inf_bits(a) && f64_inf_bits(b)) ||
@@ -230,7 +230,7 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
         (k == FOP_ADD && f64_inf_bits(a) && f64_inf_bits(b) &&
          ((a ^ b) & 0x8000000000000000ull) != 0U) ||
         (k == FOP_SUB && f64_same_inf_sign(a, b))) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return F64_QNAN_INDEF;
     }
 
@@ -303,13 +303,13 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
         }
     }
     if ((flg & FE_INEXACT) != 0) {
-        ctx->mxcsr |= MXCSR_PE;
+        ctx->sse_raised |= MXCSR_PE;
     }
     if ((flg & FE_OVERFLOW) != 0) {
-        ctx->mxcsr |= MXCSR_OE;
+        ctx->sse_raised |= MXCSR_OE;
     }
     if ((flg & FE_UNDERFLOW) != 0) {
-        ctx->mxcsr |= MXCSR_UE;
+        ctx->sse_raised |= MXCSR_UE;
         if (sse_ftz(ctx)) {
             return f64_bits(r) & 0x8000000000000000ull; /* signed zero */
         }
@@ -327,12 +327,12 @@ static uint32_t sse_cvtt_f2i(i686_ctx_t *ctx, double d)
 
     /* The truncated integer must fit, including truncation to INT_MIN. */
     if (!(d > -2147483649.0 && d < 2147483648.0)) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return 0x80000000u;
     }
     t = (int32_t)d;
     if ((double)t != d) {
-        ctx->mxcsr |= MXCSR_PE;
+        ctx->sse_raised |= MXCSR_PE;
     }
     return (uint32_t)t;
 }
@@ -342,7 +342,7 @@ static uint32_t sse_cvt_f2i(i686_ctx_t *ctx, double d)
     double t;
 
     if (!(d > -2147483649.0 && d < 2147483648.0)) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return 0x80000000u;
     }
 
@@ -368,11 +368,11 @@ static uint32_t sse_cvt_f2i(i686_ctx_t *ctx, double d)
     }
 
     if (!(t >= -2147483648.0 && t < 2147483648.0)) {
-        ctx->mxcsr |= MXCSR_IE;
+        ctx->sse_raised |= MXCSR_IE;
         return 0x80000000u;
     }
     if (t != d) {
-        ctx->mxcsr |= MXCSR_PE;
+        ctx->sse_raised |= MXCSR_PE;
     }
     return (uint32_t)(int32_t)t;
 }
@@ -548,7 +548,7 @@ static int h_movq_xmm(i686_ctx_t *ctx, const x86_insn_t *insn)
 static int h_arith(i686_ctx_t *ctx, const x86_insn_t *insn, fop_kind k)
 {
     uint8_t dst[16];
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     sse_get_xmm(ctx, insn->modrm_reg, dst);
     if (insn->pfx_rep == 1U) {
@@ -585,7 +585,7 @@ static int h_arith(i686_ctx_t *ctx, const x86_insn_t *insn, fop_kind k)
         }
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);
@@ -668,7 +668,7 @@ static int h_cvtpi2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t dst[16];
     uint32_t w0, w1;
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     sse_get_xmm(ctx, insn->modrm_reg, dst);
     if (insn->pfx_rep != 0U) {
@@ -702,7 +702,7 @@ static int h_cvtpi2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);
@@ -711,7 +711,7 @@ static int h_cvtpi2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
 
 static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
     if (insn->pfx_rep != 0U) {
         uint32_t r;
         if (insn->pfx_rep == 1U) {
@@ -736,7 +736,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
             r = sse_cvtt_f2i(ctx, f64_from(sse_f64_src(ctx, s)));
         }
         /* N6: fault on newly raised unmasked bits before the dest commit. */
-        if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+        if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
         }
         ctx->gpr[insn->modrm_reg & 7U] = r;
@@ -765,7 +765,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
                   ((uint64_t)sse_cvtt_f2i(ctx, (double)f32_from(sse_f32_src(ctx, s1))) << 32);
         }
         /* N6: fault on newly raised unmasked bits before the dest commit. */
-        if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+        if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
             return I686_EXIT_FAULT;
         }
         mm_wr(ctx, insn->modrm_reg, out);
@@ -776,7 +776,7 @@ static int h_cvttps2pi(i686_ctx_t *ctx, const x86_insn_t *insn)
 static int h_cvtps2pd(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t dst[16];
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     sse_get_xmm(ctx, insn->modrm_reg, dst);
     if (insn->pfx_rep == 1U) {
@@ -826,7 +826,7 @@ static int h_cvtps2pd(i686_ctx_t *ctx, const x86_insn_t *insn)
         set_lane64(dst, 1, f64_bits((double)f32_from(sse_f32_src(ctx, s1))));
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);
@@ -837,7 +837,7 @@ static int h_cvtdq2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t dst[16], src[16];
     unsigned i;
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     sse_get_xmm(ctx, insn->modrm_reg, dst);
     if (insn->modrm_mod == 3U) {
@@ -863,7 +863,7 @@ static int h_cvtdq2ps(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);

@@ -220,7 +220,7 @@ static inline double ld_f64(i686_ctx_t *ctx, uint32_t va)
  * access.  Computes the linear address and runs the LDT limit/type
  * and null-selector checks for the access width and direction (the
  * segment is the insn's override-aware segment, as in x86_rm_read).
- * Callers pass the full image width (FLDENV 14/28, FNSAVE 108,
+ * Callers pass the full image width (FLDENV 14/28, FNSAVE 94/108,
  * FXSAVE 512). */
 static inline uint32_t x87_ea_checked(i686_ctx_t *ctx, const x86_insn_t *insn,
                                       unsigned bytes, unsigned write)

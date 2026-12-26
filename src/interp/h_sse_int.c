@@ -39,7 +39,7 @@ static int cmp_eval(i686_ctx_t *ctx, uint64_t a, uint64_t b, unsigned pred,
          * signaling NaN raises IE for every predicate. */
         if (pred == 1U || pred == 2U || pred == 5U || pred == 6U ||
             sn) {
-            ctx->mxcsr |= MXCSR_IE;
+            ctx->sse_raised |= MXCSR_IE;
         }
         unord = 1;
         lt = 0;
@@ -68,7 +68,7 @@ static int h_cmpps(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
     uint8_t dst[16];
     unsigned pred = insn->imm & 7U;
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     sse_get_xmm(ctx, insn->modrm_reg, dst);
     if (insn->pfx_rep == 1U) {
@@ -113,7 +113,7 @@ static int h_cmpps(i686_ctx_t *ctx, const x86_insn_t *insn)
         }
     }
     /* N6: fault on newly raised unmasked bits before the dest commit. */
-    if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
         return I686_EXIT_FAULT;
     }
     sse_set_xmm(ctx, insn->modrm_reg, dst);
@@ -138,7 +138,8 @@ static void comis_flags(i686_ctx_t *ctx, unsigned kind)
 static int h_comis(i686_ctx_t *ctx, const x86_insn_t *insn, int signaling)
 {
     int wide = (insn->pfx_66 != 0U);
-    uint32_t mx_entry = sse_entry(ctx); /* N6: before any flag-setting */
+    unsigned kind;
+    sse_entry(ctx); /* N6: before any flag-setting */
 
     if (wide) {
         uint8_t src[16];
@@ -155,20 +156,14 @@ static int h_comis(i686_ctx_t *ctx, const x86_insn_t *insn, int signaling)
         b = sse_f64_src(ctx, b);
         if (f64_nan(a) || f64_nan(b)) {
             if (signaling || f64_snan(a) || f64_snan(b)) {
-                ctx->mxcsr |= MXCSR_IE;
+                ctx->sse_raised |= MXCSR_IE;
             }
-            /* N6: fault on newly raised bits before flags commit. */
-            if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
-                return I686_EXIT_FAULT;
-            }
-            comis_flags(ctx, 3U);
+            kind = 3U;
         } else {
             double da = f64_from(a), db = f64_from(b);
-            comis_flags(ctx, da < db ? 2U : (da == db ? 1U : 0U));
+            kind = da < db ? 2U : (da == db ? 1U : 0U);
         }
-        return sse_done_nocheck(ctx, insn);
-    }
-    {
+    } else {
         uint8_t src[16];
         uint32_t a, b;
         sse_get_xmm(ctx, insn->modrm_reg, src);
@@ -183,19 +178,19 @@ static int h_comis(i686_ctx_t *ctx, const x86_insn_t *insn, int signaling)
         b = sse_f32_src(ctx, b);
         if (f32_nan(a) || f32_nan(b)) {
             if (signaling || f32_snan(a) || f32_snan(b)) {
-                ctx->mxcsr |= MXCSR_IE;
+                ctx->sse_raised |= MXCSR_IE;
             }
-            /* N6: fault on newly raised bits before flags commit. */
-            if (sse_xm_check(ctx, mx_entry) != I686_INTERP_CONTINUE) {
-                return I686_EXIT_FAULT;
-            }
-            comis_flags(ctx, 3U);
+            kind = 3U;
         } else {
             double da = (double)f32_from(a), db = (double)f32_from(b);
-            comis_flags(ctx, da < db ? 2U : (da == db ? 1U : 0U));
+            kind = da < db ? 2U : (da == db ? 1U : 0U);
         }
-        return sse_done_nocheck(ctx, insn);
     }
+    if (sse_xm_check(ctx) != I686_INTERP_CONTINUE) {
+        return I686_EXIT_FAULT;
+    }
+    comis_flags(ctx, kind);
+    return sse_done_nocheck(ctx, insn);
 }
 
 static int h_comiss(i686_ctx_t *ctx, const x86_insn_t *insn)  { return h_comis(ctx, insn, 1); }

@@ -674,4 +674,7 @@ void i686_x87_reset(i686_ctx_t *ctx)
     ctx->fstat = 0U;
     ctx->ftag = 0xFFFFU;
     ctx->x87_top = 0U;
+    ctx->fop = 0U;
+    ctx->fpu_ip = ctx->fpu_dp = 0U;
+    ctx->fpu_cs = ctx->fpu_ds = 0U;
 }

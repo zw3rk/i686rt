@@ -51,6 +51,10 @@ void    x87_set_int(i686_ctx_t *ctx, int64_t v);
 int64_t x87_get_int(const i686_ctx_t *ctx, unsigned i); /* rounded per CW */
 int64_t x87_get_int_trunc(const i686_ctx_t *ctx, unsigned i); /* FISTTP */
 
+/* FXSAVE image shared by the instruction and i386 signal delivery.
+ * Writes the first 464 bytes, leaving software-owned bytes intact. */
+void x87_save_fx_image(const i686_ctx_t *ctx, uint8_t *img);
+
 /* --- environment ---------------------------------------------------------- */
 /* CW field encodings (x86): RC = bits 10-11 (0=nearest-even,1=down,
  * 2=up,3=trunc); PC = bits 8-9 (0=24-bit,2=53-bit,3=64-bit). */
