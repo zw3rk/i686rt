@@ -27,7 +27,8 @@ static void *worker(void *arg)
 int main(void)
 {
     pthread_t th;
-    int shared = 0, rc = 0;
+    int shared = 0;
+    volatile int rc = 0;
 
     if (signal(SIGFPE, on_fpe) == SIG_ERR) { rc = 2; goto out; }
 

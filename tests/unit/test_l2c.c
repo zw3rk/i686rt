@@ -23,6 +23,9 @@
  * Prints "L2C OK" and exits 0 when every check passes.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* glibc msg_cbytes, as in sys_ipc_conv.c */
+#endif
 #include "os/structs_i386.h" /* before sys headers (Darwin sa_handler macro) */
 
 #include <errno.h>

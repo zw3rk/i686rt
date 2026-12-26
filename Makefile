@@ -235,7 +235,7 @@ $(BUILD_DIR)/test_p4_glibc: tests/test_p4_glibc.c tools/run_i386.sh
 	tools/run_i386.sh debian:bookworm-slim sh -ec '\
 	  export DEBIAN_FRONTEND=noninteractive; apt-get -qq update; \
 	  apt-get -qq install -y --no-install-recommends gcc libc6-dev; \
-	  gcc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror=vla -pedantic -pthread "$$1" -o "$$2.tmp"; \
+	  gcc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -Werror=vla -pedantic -pthread "$$1" -o "$$2.tmp"; \
 	  readelf -l "$$2.tmp" | grep -Fq /lib/ld-linux.so.2; mv "$$2.tmp" "$$2"' sh "$<" "$@"
 
 test-p4-hl: $(BUILD_DIR)/test_p4_glibc ## Run the glibc fixture through hl with SYSROOT and require PASS
