@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * CLONE_VM|CLONE_THREAD uses a host pthread with a private CPU context.
- * Fork-style clones retain a private copy of the guest window.
+ * Non-thread clones use a waitable process, sharing storage for CLONE_VM.
  */
 
 #include "os/host_errno.h"
@@ -28,6 +28,7 @@ long syscall(long, ...);
 #include "os/marshal.h"
 #include "os/threads.h"
 #include "os/vfork.h"
+#include "os/clone_vm.h"
 #include <time.h>
 
 static uint32_t clone_host_gettid(void)
@@ -586,9 +587,23 @@ static int64_t r_clone(i686_ctx_t *ctx)
     uint32_t r_val = 0U;
     uint32_t child_eip = ctx->eip; /* engine sets exit_dest at clone */
 
-    if (!(flags & I686_CLONE_VM) || !(flags & I686_CLONE_THREAD)) {
-        pid_t pid = (flags & I686_CLONE_VFORK)
-            ? i686_vfork_start(ctx, (flags & I686_CLONE_VM) != 0) : fork();
+    /* Linux clone(2) sharing dependencies apply before allocating any
+     * thread or process, even for namespace flags we otherwise ignore. */
+    const uint32_t newns = 0x00020000u, newuser = 0x10000000u, newpid = 0x20000000u;
+    if (((flags & I686_CLONE_THREAD) &&
+         (!(flags & I686_CLONE_SIGHAND) || (flags & (newuser | newpid)))) ||
+        ((flags & I686_CLONE_SIGHAND) && !(flags & I686_CLONE_VM)) ||
+        ((flags & I686_CLONE_FS) && (flags & (newns | newuser))))
+        return -EINVAL;
+
+    if (!(flags & I686_CLONE_THREAD)) {
+        pid_t pid;
+        if (flags & I686_CLONE_VFORK)
+            pid = i686_vfork_start(ctx, (flags & I686_CLONE_VM) != 0);
+        else if (flags & I686_CLONE_VM)
+            pid = i686_clone_vm(ctx);
+        else
+            pid = fork();
         if (pid < 0) return i686_host_error(errno);
         if (pid == 0) {
             ctx->host_tid = (int)getpid();
@@ -729,9 +744,8 @@ static int64_t r_clone(i686_ctx_t *ctx)
  * take the futex lock, so no cycle exists. */
 static void fork_prepare(void)
 {
-    extern void rt32_vm_fork_prepare(void);
     extern void i686_vm32_fork_prepare(void);
-    rt32_vm_fork_prepare();
+    i686_clone_vm_fork_prepare();
     (void)pthread_mutex_lock(&s_registry_lock);
     i686_vm32_fork_prepare();
 }
@@ -742,6 +756,7 @@ static void fork_parent(void)
     extern void i686_vm32_fork_parent(void);
     i686_vm32_fork_parent();
     (void)pthread_mutex_unlock(&s_registry_lock);
+    i686_clone_vm_fork_finish(NULL, false);
     rt32_vm_fork_parent();
 }
 
@@ -755,6 +770,7 @@ static void fork_child(void)
     extern void i686_dbt_fork_child(void);
 #endif
     i686_ctx_t *surviving;
+    i686_clone_vm_fork_finish(i686_current_ctx(), true);
     rt32_vm_fork_child();
     i686_vm32_fork_child();
     /* The signal-action mutex may be held by a dead thread; reinitialize
