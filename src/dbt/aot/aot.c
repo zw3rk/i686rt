@@ -253,16 +253,16 @@ size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
 size_t i686_aot_read_block(const uint8_t *buf, size_t len,
                            i686_aot_block_hdr_t *out_hdr,
                            const uint8_t **out_code,
-                           const dbt_mem_site_t **out_sites)
+                           dbt_mem_site_t *out_sites, size_t capacity)
 {
-    return i686_aot_read_block_for(NULL, buf, len, out_hdr, out_code, out_sites);
+    return i686_aot_read_block_for(NULL, buf, len, out_hdr, out_code, out_sites, capacity);
 }
 
 size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
                             const uint8_t *buf, size_t len,
                            i686_aot_block_hdr_t *out_hdr,
                            const uint8_t **out_code,
-                           const dbt_mem_site_t **out_sites)
+                           dbt_mem_site_t *out_sites, size_t capacity)
 {
     i686_aot_block_hdr_t hdr;
     size_t need;
@@ -284,7 +284,8 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
     crc = aot_crc32(buf, need);
     const uint8_t *table = buf + sizeof(hdr) + hdr.code_len;
     if (crc != hdr.crc32 || (out_sites && hdr.site_count &&
-                             (uintptr_t)table % _Alignof(dbt_mem_site_t))) {
+                             (hdr.site_count > capacity ||
+                              (uintptr_t)table % _Alignof(dbt_mem_site_t)))) {
         return 0u;
     }
     if (out_hdr != NULL) {
@@ -293,8 +294,8 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
     if (out_code != NULL) {
         *out_code = buf + sizeof(hdr);
     }
-    if (out_sites != NULL) {
-        *out_sites = hdr.site_count ? (const dbt_mem_site_t *)(const void *)table : NULL;
+    if (out_sites && hdr.site_count) {
+        memcpy(out_sites, table, hdr.site_count * sizeof *out_sites);
     }
     return need;
 }

@@ -125,16 +125,17 @@ size_t i686_aot_write_block_for(const i686_ctx_t *ctx,
 /* Parse + verify one block. Returns bytes consumed, 0 on any error
  * (bad magic/version/crc/truncation: the entry is rejected, never
  * partially applied — mutation rejection per Wave U6). A nonempty table
- * must be naturally aligned to return a typed view. */
+ * must be naturally aligned in the payload. If out_sites is supplied,
+ * copy at most capacity records into caller-owned typed storage. */
 size_t i686_aot_read_block(const uint8_t *buf, size_t len,
                            i686_aot_block_hdr_t *out_hdr,
                            const uint8_t **out_code,
-                           const dbt_mem_site_t **out_sites);
+                           dbt_mem_site_t *out_sites, size_t capacity);
 size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
                             const uint8_t *buf, size_t len,
                            i686_aot_block_hdr_t *out_hdr,
                            const uint8_t **out_code,
-                           const dbt_mem_site_t **out_sites);
+                           dbt_mem_site_t *out_sites, size_t capacity);
 
 /* Apply sp_rollback_delta recovery: *sp_reg = *sp_reg - delta undo.
  * Returns the restored SP value (pure helper for the landing pad). */

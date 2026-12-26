@@ -446,3 +446,13 @@ $(BUILD_DIR)/test_l2c: tests/unit/test_l2c.c $(G02_RUNTIME) $(HDRS)
 
 test-l2c: $(BUILD_DIR)/test_l2c ## Check i386 IPC layouts and dispatch guards
 	timeout --kill-after=5s 15s ./$<
+
+.PHONY: test-launch
+check-full: test-launch
+$(BUILD_DIR)/test_launch: tests/unit/test_launch.c src/main.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-launch: $(BUILD_DIR)/test_launch $(BUILD_DIR)/hello
+	@printf '#!%s\n' "$(BUILD_DIR)/hello" >$(BUILD_DIR)/launch-script
+	@chmod +x $(BUILD_DIR)/launch-script
+	@I686RT_HOST=none timeout -k 5 15 ./$< $(BUILD_DIR)/launch-script

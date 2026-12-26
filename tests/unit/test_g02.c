@@ -626,12 +626,12 @@ static void aot(i686_ctx_t *c, uint8_t *saved)
     uint8_t buf[128], code[] = {1, 2, 3, 4};
     size_t n = i686_aot_write_block_for(c, buf, sizeof(buf), CODE, code, sizeof(code),
                                         NULL, 0, 4);
-    CHECK(n && i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL) == n);
-    CHECK(!i686_aot_read_block(buf, n, NULL, NULL, NULL));
+    CHECK(n && i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL, 0) == n);
+    CHECK(!i686_aot_read_block(buf, n, NULL, NULL, NULL, 0));
     if (c->personality == I686_OS2) memcpy(saved, buf, n);
-    else CHECK(!i686_aot_read_block_for(c, saved, n, NULL, NULL, NULL));
+    else CHECK(!i686_aot_read_block_for(c, saved, n, NULL, NULL, NULL, 0));
     c->aot_personality_hash++;
-    CHECK(!i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL));
+    CHECK(!i686_aot_read_block_for(c, buf, n, NULL, NULL, NULL, 0));
     c->aot_personality_hash--;
 }
 
@@ -643,7 +643,13 @@ static void replies(i686_ctx_t *c, i686_ctx_t *child, mock_t *m)
     int32_t status = -1;
     PUT(c, pc, 0xcc,0xcc,0xcc,0xcc);
     __atomic_store_n(&c->pending_signals, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&c->sig_mask, 8, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&c->sig_sender[0], 42, __ATOMIC_SEQ_CST);
     CHECK(!i686_bridge_thread(child, c, 44, 0, 0));
+    CHECK(__atomic_load_n(&child->sig_mask, __ATOMIC_SEQ_CST) == 8);
+    CHECK(!__atomic_load_n(&child->sig_sender[0], __ATOMIC_SEQ_CST));
+    __atomic_store_n(&c->sig_mask, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&c->sig_sender[0], 0, __ATOMIC_SEQ_CST);
     CHECK(!__atomic_load_n(&child->pending_signals, __ATOMIC_SEQ_CST));
     CHECK(i686_seg_load(child, I686_SEG_FS, 0x33) == I686_SEG_F_NP);
     CHECK(i686_seg_load(child, I686_SEG_GS, 0x3b) == I686_SEG_F_NP);

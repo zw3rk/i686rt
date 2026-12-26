@@ -106,7 +106,7 @@ static void t_aot_roundtrip(void)
     dbt_mem_site_t sites[2];
     i686_aot_block_hdr_t hdr;
     const uint8_t *rcode;
-    const dbt_mem_site_t *rsites;
+    dbt_mem_site_t rsites[2];
     size_t n;
     size_t i;
     for (i = 0u; i < sizeof(code); i++) {
@@ -120,8 +120,10 @@ static void t_aot_roundtrip(void)
     n = i686_aot_write_block(buf, sizeof(buf), 0x08048000u, code, sizeof(code),
                              sites, 2u, 5u);
     CHECK(n > 0u, "aot write fits");
-    CHECK(i686_aot_read_block(buf, n, &hdr, &rcode, &rsites) == n,
+    CHECK(i686_aot_read_block(buf, n, &hdr, &rcode, rsites, 2) == n,
           "aot read consumes exactly");
+    CHECK(!i686_aot_read_block(buf, n, NULL, NULL, rsites, 1),
+          "aot insufficient output capacity");
     CHECK(hdr.magic == I686_AOT_MAGIC, "aot magic");
     CHECK(hdr.version == I686_AOT_VERSION, "aot version");
     CHECK(hdr.guest_base == 0x08048000u, "aot guest base");
@@ -131,11 +133,14 @@ static void t_aot_roundtrip(void)
     CHECK(rsites[0].sp_rollback_delta == -4, "aot site0 rollback");
     CHECK(rsites[1].width == 2u, "aot site1 width");
 
+    buf[n - sizeof(sites)] ^= 1;
+    CHECK(memcmp(rsites, sites, sizeof sites) == 0, "decoded records independent of bytes");
+    buf[n - sizeof(sites)] ^= 1;
     static i686_ctx_t other;
     other.personality = I686_OS2;
     memcpy(buf + offsetof(i686_aot_block_hdr_t, personality),
            &other.personality, sizeof other.personality);
-    CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL),
+    CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL, 0),
           "aot tampered personality rejected even in matching context");
     other.personality = I686_LINUX;
     memcpy(buf + offsetof(i686_aot_block_hdr_t, personality),
@@ -144,23 +149,23 @@ static void t_aot_roundtrip(void)
         other.aot_personality_hash = UINT64_C(1) << shift;
         memcpy(buf + offsetof(i686_aot_block_hdr_t, abi_hash),
                &other.aot_personality_hash, sizeof other.aot_personality_hash);
-        CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL),
+        CHECK(!i686_aot_read_block_for(&other, buf, n, NULL, NULL, NULL, 0),
               "aot tampered ABI hash rejected in matching context");
     }
     memset(buf + offsetof(i686_aot_block_hdr_t, abi_hash), 0, sizeof hdr.abi_hash);
     memmove(buf + 1, buf, n);
-    CHECK(!i686_aot_read_block(buf + 1, n, NULL, NULL, &rsites),
+    CHECK(!i686_aot_read_block(buf + 1, n, NULL, NULL, rsites, 2),
           "aot misaligned site address rejected");
     memmove(buf, buf + 1, n);
 
     /* Corruption anywhere rejects the whole entry. */
     buf[n / 2] ^= 0xFFu;
-    CHECK(i686_aot_read_block(buf, n, NULL, NULL, NULL) == 0u,
+    CHECK(i686_aot_read_block(buf, n, NULL, NULL, NULL, 0) == 0u,
           "aot corrupt rejects");
     buf[n / 2] ^= 0xFFu;
-    CHECK(i686_aot_read_block(buf, n, NULL, NULL, NULL) == n,
+    CHECK(i686_aot_read_block(buf, n, NULL, NULL, NULL, 0) == n,
           "aot healed accepts");
-    CHECK(i686_aot_read_block(buf, n - 1u, NULL, NULL, NULL) == 0u,
+    CHECK(i686_aot_read_block(buf, n - 1u, NULL, NULL, NULL, 0) == 0u,
           "aot truncation rejects");
     CHECK(i686_aot_write_block(buf, 10u, 0u, code, sizeof(code), sites, 2u,
                                1u) == 0u,

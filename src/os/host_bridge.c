@@ -5,6 +5,7 @@
  */
 #include "os/host_bridge.h"
 
+#include "os/child_context.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -183,13 +184,12 @@ int i686_bridge_thread(i686_ctx_t *child, const i686_ctx_t *parent,
     b->handler = parent->bridge->handler;
     b->opaque = parent->bridge->opaque;
     b->tid = tid;
-    memcpy(child, parent, sizeof(*child));
+    i686_child_context(child, parent);
     child->bridge = b;
     /* An absent base means a null selector. Inherited descriptors must
      * not let a later MOV Sreg recover another thread's TLS. */
     memset(child->gdt_tls_slots, 0, sizeof(child->gdt_tls_slots));
     memset(child->tls_desc, 0, sizeof(child->tls_desc));
-    __atomic_store_n(&child->pending_signals, 0, __ATOMIC_SEQ_CST);
     memset(child->ibtc, 0, sizeof(child->ibtc));
     memset(child->ras, 0, sizeof(child->ras));
     child->ras_top = 0;

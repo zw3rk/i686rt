@@ -71,6 +71,17 @@ static int parse_x87(const char *s, bool *x87_80)
     return -1;
 }
 
+static bool parse_window(const char *s, uint64_t *window)
+{
+    char *end;
+    if (strchr(s, '-')) return false;
+    errno = 0;
+    unsigned long long value = strtoull(s, &end, 0);
+    if (errno == ERANGE || end == s || *end || value >= UINT64_MAX) return false;
+    *window = (uint64_t)value;
+    return true;
+}
+
 /* Returns the index of the guest PATH in argv[], or -1 on error. */
 static int parse_args(i686_ctx_t *ctx, int argc, char **argv, bool *explicit_x87)
 {
@@ -92,13 +103,9 @@ static int parse_args(i686_ctx_t *ctx, int argc, char **argv, bool *explicit_x87
             return -1;
         }
         if (strcmp(argv[i], "--window") == 0) {
-            char *end = NULL;
-            unsigned long long v = strtoull(argv[i + 1], &end, 0);
-            if (end == argv[i + 1] || *end != '\0' || v > 0xffffffffffffffffULL) {
-                return -1;
-            }
-            /* Stored via I686RT_WINDOW-equivalent; consumed by vm init later. */
-            setenv("I686RT_WINDOW", argv[i + 1], 1);
+            uint64_t window;
+            if (!parse_window(argv[i + 1], &window) ||
+                setenv("I686RT_WINDOW", argv[i + 1], 1)) return -1;
         } else if (strcmp(argv[i], "--sysroot") == 0) {
             ctx->sysroot = argv[i + 1];
         } else if (strcmp(argv[i], "--cache") == 0) {
@@ -164,20 +171,13 @@ static void apply_env(i686_ctx_t *ctx, bool explicit_x87)
 static uint64_t env_window(void)
 {
     const char *s = getenv("I686RT_WINDOW");
-    char *end = NULL;
-    unsigned long long v;
-
-    if (s == NULL) {
-        /* Unset means "no explicit choice": rt32_vm_init then applies
-         * its own resolution order (env re-read, a32host hint, scan).
-         * A literal I686RT_WINDOW=0 still selects no-offset mode. */
-        return UINT64_MAX;
+    uint64_t window;
+    if (!s) return UINT64_MAX;
+    if (!parse_window(s, &window)) {
+        fprintf(stderr, "i686rt: invalid I686RT_WINDOW '%s'\n", s);
+        exit(2);
     }
-    v = strtoull(s, &end, 0);
-    if (end == s || *end != '\0') {
-        return UINT64_MAX; /* rt32_vm_init re-parses and reports it */
-    }
-    return (uint64_t)v;
+    return window;
 }
 
 /* Load the guest and run it on the configured engine.  Returns the guest
@@ -256,7 +256,7 @@ static int run_guest(i686_ctx_t *ctx)
                 argv_owned = 1;
                 ctx->guest_argv = na;
                 ctx->guest_argc += (na[1] == script_copy) ? 1 : 2;
-                ctx->exec_path = strdup(lpath); /* interpreter image */
+                ctx->exec_path = na[0]; /* owned interpreter path */
                 continue;
             }
             (void)lseek(fd, 0, SEEK_SET);
@@ -361,6 +361,7 @@ int main(int argc, char **argv)
     memset(&ctx, 0, sizeof(ctx));
     ctx.engine = -1; /* apply_env resolves both entry paths */
 
+    if (argc < 1 || !argv || !argv[0]) return 2;
     const char *base = strrchr(argv[0], '/');
     bool slim = !strcmp(base ? base + 1 : argv[0], "i686rt-slim");
     if (slim || (argc == 2 && !strcmp(argv[1], "--g02-x86"))) {
