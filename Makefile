@@ -467,3 +467,11 @@ $(BUILD_DIR)/test_darwin_epoll: tests/unit/test_darwin_epoll.c $(G02_RUNTIME) $(
 test-darwin-epoll: $(BUILD_DIR)/test_darwin_epoll
 	timeout -k 5 10 ./$<
 endif
+
+.PHONY: test-r5-signal
+check-full: test-r5-signal
+$(BUILD_DIR)/test_r5_signal: tests/unit/test_r5_signal.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-r5-signal: $(BUILD_DIR)/test_r5_signal ## Check signal frames, queues, process dispositions and wait status
+	timeout -k 5s 90s ./$<
