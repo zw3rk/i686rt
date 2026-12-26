@@ -85,6 +85,20 @@ uint32_t i686_vm_file_shrink_cut(uint32_t map_start, size_t map_len,
 int i686_vm_file_track_map(int fd, uint32_t gva, size_t len,
                            uint64_t file_offset, uint8_t kind,
                            uint8_t staged);
+/* Prepare descriptor ownership before mutating the host window. Under
+ * the VM lock, finish exactly once with either commit or cancellation. */
+#define I686_FILE_MAX_MAPS 256u
+struct i686_vm_file_change {
+    int tails[I686_FILE_MAX_MAPS];
+    int fd, owned;
+    uint32_t va;
+    size_t len;
+};
+int i686_vm_file_prepare(struct i686_vm_file_change *change, uint32_t va,
+                         size_t len, int fd);
+void i686_vm_file_cancel(struct i686_vm_file_change *change);
+void i686_vm_file_commit(struct i686_vm_file_change *change, uint64_t offset,
+                         uint8_t kind, uint8_t staged);
 int i686_vm_file_untrack_map(uint32_t gva, size_t len);
 /* Capacity check for a replacing mapping [gva, gva+len): 0 when untrack
  * would succeed and, if want_track is nonzero, a slot would remain for

@@ -173,6 +173,59 @@ void i686_shared_commit(struct i686_shared_alias *pending,
     }
 }
 
+/* Preserve the anonymous shared object across both moves and aliases.
+ * The destination has already been provisioned, including any extension. */
+int i686_shared_remap(i686_ctx_t *ctx, uint32_t src, size_t old_len,
+                      uint32_t dst, size_t len)
+{
+    size_t keep = old_len && old_len < len ? old_len : len;
+    size_t h = ctx->vm_host_page;
+    if (h <= I686_PAGE_SIZE || !((src | dst | keep) & (h - 1u))) {
+#ifdef __APPLE__
+        mach_vm_address_t target = (uintptr_t)i686_guest_ptr(ctx, dst);
+        vm_prot_t cur, max;
+        kern_return_t rc = mach_vm_remap(mach_task_self(), &target, keep, 0,
+            VM_FLAGS_OVERWRITE, mach_task_self(), (uintptr_t)i686_guest_ptr(ctx, src),
+            FALSE, &cur, &max, VM_INHERIT_SHARE);
+        if (rc != KERN_SUCCESS) return -ENOMEM;
+        return i686_vm32_widen_prot(ctx, dst, dst + len);
+#else
+        if (mremap(i686_guest_ptr(ctx, src), old_len, len,
+                   MREMAP_MAYMOVE | MREMAP_FIXED, i686_guest_ptr(ctx, dst)) == MAP_FAILED)
+            return i686_host_error(errno);
+        return 0;
+#endif
+    }
+    /* Mixed A2 covers require one retained view per source subpage. */
+    struct i686_shared_alias *pending = NULL;
+    int rc = -ENOMEM;
+    i686_vm32_subpage_lock();
+    for (size_t i = 0; i < keep; i += I686_PAGE_SIZE) {
+        uint8_t *word = i686_vm32_shared_word(ctx, src + (uint32_t)i);
+        if (!word) { rc = -EFAULT; goto done; }
+        struct i686_shared_alias *a = calloc(1, sizeof *a);
+        if (!a) goto done;
+        a->va = dst + (uint32_t)i;
+        a->offset = (uintptr_t)word & (h - 1);
+        a->len = h;
+        a->mapping = duplicate_shared(word - a->offset, h);
+        if (a->mapping == MAP_FAILED) {
+            free(a);
+            goto done;
+        }
+        a->next = pending;
+        pending = a;
+    }
+    i686_shared_commit(pending, dst, dst + keep);
+    pending = NULL;
+    i686_vm_file_flags_clear(dst, keep, I686_PAGE_HOST_SHARED);
+    rc = i686_vm32_widen_prot(ctx, dst, dst + keep);
+done:
+    i686_shared_cancel(pending);
+    i686_vm32_subpage_unlock();
+    return rc;
+}
+
 void i686_shared_open(uint32_t va, uint8_t *page)
 {
     struct i686_shared_alias *a = lookup(va);

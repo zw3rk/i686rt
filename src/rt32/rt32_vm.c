@@ -793,8 +793,6 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
                                           RT32_MAP_ANONYMOUS, 0u) ? 1 : 0;
         if (staged) {
             i686_vm32_subpage_lock();
-        }
-        if (staged) {
             if (rt32_vm_mmap2_staged_a2_locked(ctx, old_page, len, -1, 0u,
                                                true, false) != 0) {
                 i686_vm32_subpage_unlock();
@@ -814,6 +812,8 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
                 return curr;
             }
         }
+        i686_vm_file_flags_clear(old_page, len, UINT8_MAX);
+        i686_vm_file_set_state(old_page, len, I686_PAGE_ANON);
         if (rt32_vm_record_region_locked(old_page, new_page,
                                          (uint32_t)(PROT_READ | PROT_WRITE),
                                          0x22U, "[heap]") != 0) {

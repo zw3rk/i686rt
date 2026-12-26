@@ -145,8 +145,8 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     if (rt32_vm_can_record_locked(target_va, target_end) != 0) {
         return (uint32_t)(-ENOMEM);
     }
-    if (i686_vm_file_can_replace(target_va, (size_t)aligned_len,
-                                  want_track) != 0) {
+    struct i686_vm_file_change change;
+    if (i686_vm_file_prepare(&change, target_va, aligned_len, want_track ? fd : -1)) {
         return (uint32_t)(-ENOMEM);
     }
     bool subpage = ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u;
@@ -157,6 +157,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                                             (uint32_t)aligned_len, fd, file_off,
                                             is_anon, is_shared);
         if (rc != 0) {
+            i686_vm_file_cancel(&change);
             i686_vm32_subpage_unlock();
             return (uint32_t)rc;
         }
@@ -169,6 +170,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
                          is_anon ? 0 : host_off);
         if (res == MAP_FAILED) {
             int rc = i686_host_error(errno);
+            i686_vm_file_cancel(&change);
             if (subpage) i686_vm32_subpage_unlock();
             return (uint32_t)rc;
         }
@@ -183,6 +185,7 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
 
     if (rt32_vm_record_region_locked(target_va, target_end,
                                      prot & 0x7U, flags, "[mmap]") != 0) {
+        i686_vm_file_cancel(&change);
         if (!staged) {
             if (subpage) i686_vm32_subpage_unlock();
             (void)rt32_vm_reserve_prot_none(ctx, target_va,
@@ -193,38 +196,10 @@ static uint32_t vm_mmap2_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
         }
         return (uint32_t)(-ENOMEM);
     }
-    if (i686_vm_file_untrack_map(target_va, (size_t)aligned_len) != 0) {
-        (void)rt32_vm_unmap_regions_locked(target_va, target_end);
-        rt32_vm_file_sync_prot_locked(target_va, target_end);
-        if (!staged) {
-            if (subpage) i686_vm32_subpage_unlock();
-            (void)rt32_vm_reserve_prot_none(ctx, target_va,
-                                            (uint32_t)aligned_len);
-        } else {
-            (void)i686_vm32_widen_prot(ctx, target_va, target_end);
-            i686_vm32_subpage_unlock();
-        }
-        return (uint32_t)(-ENOMEM);
-    }
-    if (want_track) {
-        uint8_t kind = is_shared ? I686_BACKING_SHARED_FILE
-                                 : I686_BACKING_PRIVATE_FILE;
-        if (i686_vm_file_track_map(fd, target_va, (size_t)aligned_len,
-                                   (uint64_t)pgoffset * 4096u, kind,
-                                   (uint8_t)(staged ? 1 : 0)) != 0) {
-            (void)rt32_vm_unmap_regions_locked(target_va, target_end);
-            rt32_vm_file_sync_prot_locked(target_va, target_end);
-            if (!staged) {
-                if (subpage) i686_vm32_subpage_unlock();
-                (void)rt32_vm_reserve_prot_none(ctx, target_va,
-                                                (uint32_t)aligned_len);
-            } else {
-                (void)i686_vm32_widen_prot(ctx, target_va, target_end);
-                i686_vm32_subpage_unlock();
-            }
-            return (uint32_t)(-ENOMEM);
-        }
-    }
+    i686_vm_file_commit(&change, file_off, is_shared ? I686_BACKING_SHARED_FILE
+                                                       : I686_BACKING_PRIVATE_FILE,
+                         (uint8_t)staged);
+    if (!staged) i686_vm_file_set_state(target_va, aligned_len, I686_PAGE_ANON);
     if (subpage && want_track) {
         struct stat st;
         if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0) {
@@ -253,7 +228,7 @@ uint32_t rt32_vm_mmap2(i686_ctx_t *ctx, uint32_t addr, uint32_t len,
     rt32_vm_sync_from_ctx(ctx);
     uint32_t res = vm_mmap2_locked(ctx, addr, len, prot, flags, fd, pgoffset);
     rt32_vm_sync_to_ctx(ctx);
-    if ((flags & RT32_MAP_ANONYMOUS) && res <= 0xfffff000u)
+    if (res <= 0xfffff000u)
         rt32_vm_notify(ctx, VM_MAP, res, res + rt32_page_align_up(len));
     rt32_vm_lock_release();
 
@@ -376,21 +351,14 @@ static int vm_munmap_locked(i686_ctx_t *ctx, uint32_t addr, uint32_t len)
     if (rt32_vm_can_unmap_locked(start, end) != 0) {
         return -ENOMEM;
     }
-    /* I686-R5-8: preflight file-tracking split capacity before the host
-     * reservation, and only commit untrack after the reservation succeeds
-     * so a failed reservation never leaves a live mapping untracked. */
-    if (i686_vm_file_can_replace(start, (size_t)aligned_len, 0) != 0) {
-        return -ENOMEM;
+    struct i686_vm_file_change change;
+    if (i686_vm_file_prepare(&change, start, aligned_len, -1)) return -ENOMEM;
+    int rc = rt32_vm_reserve_prot_none(ctx, start, (uint32_t)aligned_len);
+    if (rc) {
+        i686_vm_file_cancel(&change);
+        return rc;
     }
-    {
-        int rc = rt32_vm_reserve_prot_none(ctx, start, (uint32_t)aligned_len);
-        if (rc != 0) {
-            return rc;
-        }
-    }
-    if (i686_vm_file_untrack_map(start, (size_t)aligned_len) != 0) {
-        return -ENOMEM;
-    }
+    i686_vm_file_commit(&change, 0, 0, 0);
 
     if (rt32_vm_unmap_regions_locked(start, end) != 0) {
         return -ENOMEM;
@@ -436,7 +404,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                         uint32_t new_len, uint32_t flags, uint32_t new_addr)
 {
     if (!ctx || (old_addr & (I686_PAGE_SIZE - 1U)) != 0U ||
-        old_len == 0U || new_len == 0U) {
+        new_len == 0U || (!old_len && !(flags & RT32_MREMAP_MAYMOVE))) {
         return (uint32_t)(-EINVAL);
     }
     if ((flags & ~(RT32_MREMAP_MAYMOVE | RT32_MREMAP_FIXED)) != 0U ||
@@ -456,6 +424,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     }
 
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
 
     uint32_t prot       = 0x3U;
@@ -463,12 +432,16 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     char     orig_name[64];
     orig_name[0] = '\0';
     if (!rt32_vm_check_mapped_range_locked(old_addr,
-                                           (uint32_t)((uint64_t)old_addr + old_aligned),
+                                           old_addr + (old_aligned ? old_aligned : I686_PAGE_SIZE),
                                            &prot, &orig_flags, orig_name,
                                            sizeof(orig_name))) {
         rt32_vm_sync_to_ctx(ctx);
         rt32_vm_lock_release();
         return (uint32_t)(-EFAULT);
+    }
+    if (!old_len && !(orig_flags & 1u)) {
+        rt32_vm_lock_release();
+        return (uint32_t)-EINVAL;
     }
     uint32_t    keep_flags  = orig_flags & 0x23U;
     uint32_t    anon_flags  = (((keep_flags & 0x01U) != 0U) ? 0x01U : 0x02U) | RT32_MAP_ANONYMOUS;
@@ -484,9 +457,11 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                               (map_fd >= 0);
     if (has_file) {
         hold_fd = dup(map_fd);
-        if (hold_fd >= 0) {
-            map_fd = hold_fd;
+        if (hold_fd < 0) {
+            rt32_vm_lock_release();
+            return (uint32_t)-ENOMEM;
         }
+        map_fd = hold_fd;
     }
 
     if ((flags & RT32_MREMAP_FIXED) == 0U) {
@@ -506,6 +481,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                 (void)close(hold_fd);
             }
             rt32_vm_sync_to_ctx(ctx);
+            if (!rc) rt32_vm_notify(ctx, VM_UNMAP, unmap_addr, unmap_addr + unmap_len);
             rt32_vm_lock_release();
             if (rc != 0) {
                 return (uint32_t)rc;
@@ -516,7 +492,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
 
         uint32_t old_end = (uint32_t)((uint64_t)old_addr + old_aligned);
         uint64_t new_end = (uint64_t)old_addr + new_aligned;
-        if (new_end <= (uint64_t)i686_task_top(ctx) &&
+        if (old_len && new_end <= (uint64_t)i686_task_top(ctx) &&
             !rt32_vm_range_overlaps_locked(old_end, (uint32_t)new_end)) {
             uint32_t ext_flags = (has_file ? keep_flags : anon_flags) | RT32_MAP_FIXED;
             int      ext_fd    = has_file ? map_fd : -1;
@@ -571,6 +547,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                     g_vm_mmap_cursor = ext_end;
                 }
                 rt32_vm_sync_to_ctx(ctx);
+                rt32_vm_notify(ctx, VM_MAP, old_end, ext_end);
                 rt32_vm_lock_release();
                 if ((prot & (uint32_t)PROT_EXEC) != 0U) {
                     rt32_vm_invalidate_jit(ctx, old_end, ext_end);
@@ -602,7 +579,25 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
     }
 
     bool     is_fixed  = (flags & RT32_MREMAP_FIXED) != 0U;
-    uint32_t rw_prot   = (prot & ~((uint32_t)PROT_EXEC)) | (uint32_t)(PROT_READ | PROT_WRITE);
+    bool shared = (keep_flags & 1u) != 0;
+    uint32_t rw_prot = shared ? prot : PROT_READ | PROT_WRITE;
+    size_t copy_bytes = old_aligned < new_aligned ? old_aligned : new_aligned;
+    /* A private file may contain dirty bytes in its final partial page.
+     * Never touch a whole page beyond EOF, even if the VMA includes it. */
+    if (has_file && !shared) {
+        struct stat st;
+        if (fstat(map_fd, &st)) {
+            int rc = i686_host_error(errno);
+            (void)close(hold_fd);
+            rt32_vm_lock_release();
+            return (uint32_t)rc;
+        }
+        if (S_ISREG(st.st_mode) && st.st_size >= 0) {
+            uint64_t size = (uint64_t)st.st_size;
+            uint64_t limit = size > map_foff ? rt32_page_align_up(size - map_foff) : 0;
+            if (copy_bytes > limit) copy_bytes = limit;
+        }
+    }
     uint32_t rel_flags = (has_file ? keep_flags : anon_flags) |
                          (is_fixed ? RT32_MAP_FIXED : 0U);
     int      rel_fd    = has_file ? map_fd : -1;
@@ -619,52 +614,18 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         return new_va;
     }
 
-    /* Copy existing bytes for anonymous/private mappings, or for Regime A2
-     * staged shared mappings where host MAP_SHARED could not be used.
-     * On Linux, moving a MAP_SHARED | MAP_ANONYMOUS region uses host mremap
-     * so shared identity across fork() is preserved (X-R2-2). I686-R3-9:
-     * when that host mremap fails, fail the guest mremap and remove the
-     * provisional destination instead of copying into a fresh object
-     * that no longer shares identity with a fork peer. */
-    bool moved_via_host_mremap = false;
-#ifdef __linux__
-    if (!has_file && (keep_flags & 0x01U) != 0U &&
-        !rt32_vm_a2_staged_needed(ctx, new_va, new_aligned, rel_flags, 0ULL)) {
-        void *mr = mremap(i686_guest_ptr(ctx, old_addr), (size_t)old_aligned,
-                          (size_t)new_aligned, MREMAP_MAYMOVE | MREMAP_FIXED,
-                          i686_guest_ptr(ctx, new_va));
-        if (mr != MAP_FAILED) {
-            moved_via_host_mremap = true;
-        } else {
-            int merrno = errno;
+    if (shared && !has_file) {
+        int rc = i686_shared_remap(ctx, old_addr, old_aligned, new_va, new_aligned);
+        if (rc) {
             (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
-            if (hold_fd >= 0) {
-                (void)close(hold_fd);
-            }
             rt32_vm_sync_to_ctx(ctx);
             rt32_vm_lock_release();
-            return (uint32_t)(-merrno);
+            return (uint32_t)rc;
         }
     }
-#endif
-    if (!has_file && (keep_flags & 0x01U) != 0U && !moved_via_host_mremap) {
-        /* I686-R3-9 (other backends): a shared anonymous mapping has
-         * fork-shared identity, so copying into the fresh provisional
-         * destination would silently drop sharing. No
-         * backing-preserving move exists here (Linux returns above via
-         * host mremap); fail and remove the provisional destination. */
-        (void)vm_munmap_locked(ctx, new_va, (uint32_t)new_aligned);
-        if (hold_fd >= 0) {
-            (void)close(hold_fd);
-        }
-        rt32_vm_sync_to_ctx(ctx);
-        rt32_vm_lock_release();
-        return (uint32_t)(-ENOMEM);
-    }
-    if (!moved_via_host_mremap &&
-        (!has_file || (keep_flags & 0x01U) == 0U ||
-         rt32_vm_a2_staged_needed(ctx, new_va, new_aligned, rel_flags, map_foff))) {
-        size_t copy_bytes = (size_t)((old_aligned < new_aligned) ? old_aligned : new_aligned);
+    /* Shared file destinations already name the same file and offset,
+     * including staged A2 aliases. No writable copy lease is needed. */
+    if (!shared && copy_bytes) {
         if (ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u) {
             /* Staged/A2 copy under the subpage exclusion protocol
              * (I686-R4-4, VM lock outer, subpage lock inner): open the
@@ -769,7 +730,7 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         rt32_vm_lock_release();
         return (uint32_t)(-ENOMEM);
     }
-    if (vm_munmap_locked(ctx, old_addr, (uint32_t)old_aligned) != 0) {
+    if (old_len && vm_munmap_locked(ctx, old_addr, (uint32_t)old_aligned) != 0) {
         if (hold_fd >= 0) {
             (void)close(hold_fd);
         }
@@ -781,9 +742,11 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         (void)close(hold_fd);
     }
     rt32_vm_sync_to_ctx(ctx);
+    if (old_len) rt32_vm_notify(ctx, VM_UNMAP, old_addr, old_addr + old_aligned);
+    rt32_vm_notify(ctx, VM_MAP, new_va, new_va + new_aligned);
     rt32_vm_lock_release();
 
-    rt32_vm_invalidate_jit(ctx, old_addr, (uint32_t)((uint64_t)old_addr + old_aligned));
+    if (old_len) rt32_vm_invalidate_jit(ctx, old_addr, (uint32_t)(old_addr + old_aligned));
     if (is_fixed || (prot & (uint32_t)PROT_EXEC) != 0U) {
         rt32_vm_invalidate_jit(ctx, new_va, (uint32_t)((uint64_t)new_va + new_aligned));
     }

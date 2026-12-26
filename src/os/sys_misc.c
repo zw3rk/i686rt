@@ -756,6 +756,64 @@ static int64_t r_old_mmap(i686_ctx_t *ctx)
     }
 }
 
+#ifdef __APPLE__
+/* Darwin MADV_DONTNEED is only a hint. Linux discards private bytes
+ * immediately. Restore one guest page at a time, including staged file
+ * images, without disturbing other 4 KiB pages in the host cover. */
+static int discard_private(i686_ctx_t *ctx, uint32_t start, uint64_t end)
+{
+    uint32_t h = ctx->vm_host_page;
+    for (uint32_t va = start; va < end; va += I686_PAGE_SIZE) {
+        uint32_t flags;
+        if (!rt32_vm_check_mapped_range_locked(va, va + I686_PAGE_SIZE,
+                                                NULL, &flags, NULL, 0)) return -ENOMEM;
+        if ((flags & 1u) || (i686_vm_file_flags(va) & I686_PAGE_EOF)) continue;
+        uint8_t *image = NULL;
+        int fd;
+        uint64_t off;
+        if (!i686_vm_file_lookup_map(va, &fd, &off, NULL, NULL)) {
+            int rc = i686_vm_file_stage(&image, I686_PAGE_SIZE, fd, off);
+            if (rc) return rc;
+        }
+        int rc = 0;
+        i686_vm32_subpage_lock();
+        if (mprotect(i686_guest_ptr(ctx, va & ~(h - 1u)), h, PROT_READ | PROT_WRITE))
+            rc = i686_host_error(errno);
+        else {
+            void *page = i686_guest_ptr(ctx, va);
+            if (image) memcpy(page, image, I686_PAGE_SIZE);
+            else memset(page, 0, I686_PAGE_SIZE);
+            i686_vm_file_set_state(va, I686_PAGE_SIZE,
+                                   image ? I686_PAGE_COW_CLEAN : I686_PAGE_ANON);
+            rc = i686_vm32_widen_prot(ctx, va, va + I686_PAGE_SIZE);
+        }
+        i686_vm32_subpage_unlock();
+        free(image);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int64_t darwin_madvise(i686_ctx_t *ctx, uint32_t va, uint64_t end, int behavior)
+{
+    int advice;
+    switch (behavior) {
+    case 0: advice = MADV_NORMAL; break;
+    case 1: advice = MADV_RANDOM; break;
+    case 2: advice = MADV_SEQUENTIAL; break;
+    case 3: advice = MADV_WILLNEED; break;
+    case 4: return discard_private(ctx, va, end);
+    case 8: advice = MADV_FREE; break;
+    default: return -EINVAL;
+    }
+    /* Hints can be ignored for partial host pages. Never free a neighbour. */
+    uint64_t mask = ctx->vm_host_page - 1u;
+    uint64_t first = (va + mask) & ~mask, last = end & ~mask;
+    if (last <= first) return 0;
+    return fixup(madvise(i686_guest_ptr(ctx, (uint32_t)first), last - first, advice));
+}
+#endif
+
 static int64_t r_madvise(i686_ctx_t *ctx)
 {
     /* Validated madvise (I686-R9-3): reject wrap/escape past the 4 GiB
@@ -779,16 +837,18 @@ static int64_t r_madvise(i686_ctx_t *ctx)
         return -ENOMEM;
     }
     rt32_vm_lock_acquire();
+    rt32_vm_notify(ctx, VM_BEGIN, 0, 0);
     rt32_vm_sync_from_ctx(ctx);
     mapped = rt32_vm_check_mapped_range_locked(addr, (uint32_t)end64,
                                               NULL, NULL, NULL, 0U);
     rt32_vm_sync_to_ctx(ctx);
+    if (!mapped) r = -ENOMEM;
+#ifdef __APPLE__
+    else r = darwin_madvise(ctx, addr, end64, behavior);
+#else
+    else r = fixup(madvise(i686_guest_ptr(ctx, addr), len, behavior));
+#endif
     rt32_vm_lock_release();
-    if (!mapped) {
-        return -ENOMEM;
-    }
-    r = fixup((int64_t)madvise(i686_guest_ptr(ctx, addr), (size_t)len,
-                               (int)behavior));
     if (r == 0 && (behavior == 4U || behavior == 8U || behavior == 9U)) {
         rt32_vm_invalidate_jit(ctx, addr, (uint32_t)end64);
     }

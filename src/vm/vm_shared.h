@@ -11,6 +11,8 @@ struct i686_shared_alias;
 int i686_shared_prepare(struct i686_shared_alias **pending, i686_ctx_t *ctx,
                         uint32_t start, uint64_t end, bool add_shared,
                         int fd, uint64_t file_off);
+int i686_shared_remap(i686_ctx_t *ctx, uint32_t src, size_t old_len,
+                      uint32_t dst, size_t len);
 void i686_shared_cancel(struct i686_shared_alias *pending);
 void i686_shared_commit(struct i686_shared_alias *pending,
                         uint32_t start, uint64_t end);

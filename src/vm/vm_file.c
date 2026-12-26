@@ -48,7 +48,6 @@ static int s_ready;
 static uint64_t s_arena_base; /* canonical HVA base (arena_base + gva) */
 
 /* Tracked file-backed mappings for the pwrite/ftruncate/mremap hooks. */
-#define I686_FILE_MAX_MAPS 256u
 
 typedef struct {
     int used;
@@ -618,17 +617,57 @@ static void vm_file_untrack_commit(uint32_t gva, uint64_t end,
     }
 }
 
+int i686_vm_file_prepare(struct i686_vm_file_change *change, uint32_t va,
+                         size_t len, int fd)
+{
+    if (vm_file_plan_replace(va, len, fd >= 0, NULL)) return -1;
+    change->va = va;
+    change->len = len;
+    change->fd = fd;
+    change->owned = fd >= 0 ? dup_map_fd(fd) : -1;
+    if (fd >= 0 && change->owned < 0) return -1;
+    if (vm_file_prepare_tails(va, va + len, change->tails)) {
+        if (change->owned >= 0) (void)close(change->owned);
+        return -1;
+    }
+    return 0;
+}
+
+void i686_vm_file_cancel(struct i686_vm_file_change *change)
+{
+    if (change->owned >= 0) (void)close(change->owned);
+    for (unsigned i = 0; i < I686_FILE_MAX_MAPS; ++i)
+        if (change->tails[i] >= 0) (void)close(change->tails[i]);
+}
+
+void i686_vm_file_commit(struct i686_vm_file_change *change, uint64_t offset,
+                         uint8_t kind, uint8_t staged)
+{
+    vm_file_untrack_commit(change->va, change->va + change->len, change->tails);
+    if (change->owned < 0) return;
+    /* prepare reserved a slot and owns the descriptor, even if replacing
+     * a mapping whose original descriptor was closed by untrack. */
+    for (unsigned i = 0; i < I686_FILE_MAX_MAPS; ++i) {
+        if (s_maps[i].used) continue;
+        file_map_t *m = &s_maps[i];
+        *m = (file_map_t){.used = 1, .fd = change->fd, .owned_fd = change->owned,
+                          .gva = change->va, .len = change->len,
+                          .file_offset = offset, .kind = kind, .staged = staged};
+        struct stat st;
+        if (!fstat(m->owned_fd, &st)) {
+            m->dev = st.st_dev;
+            m->ino = st.st_ino;
+            m->has_ino = 1;
+        }
+        return;
+    }
+}
+
 int i686_vm_file_untrack_map(uint32_t gva, size_t len)
 {
-    uint64_t end = (uint64_t)gva + (uint64_t)len;
-    int tail_fd[I686_FILE_MAX_MAPS];
-    if (vm_file_plan_replace(gva, len, 0, NULL) != 0) {
-        return -1;
-    }
-    if (vm_file_prepare_tails(gva, end, tail_fd) != 0) {
-        return -1;
-    }
-    vm_file_untrack_commit(gva, end, tail_fd);
+    struct i686_vm_file_change change;
+    if (i686_vm_file_prepare(&change, gva, len, -1)) return -1;
+    i686_vm_file_commit(&change, 0, 0, 0);
     return 0;
 }
 
@@ -636,57 +675,10 @@ int i686_vm_file_replace_map(int fd, uint32_t gva, size_t len,
                              uint64_t file_offset, uint8_t kind,
                              uint8_t staged)
 {
-    uint64_t end = (uint64_t)gva + (uint64_t)len;
-    int tail_fd[I686_FILE_MAX_MAPS];
-    int new_owned = -1;
-    struct stat st;
-    int have_st = 0;
-    uint32_t i;
-    if (vm_file_plan_replace(gva, len, 1, NULL) != 0) {
-        return -1;
-    }
-    /* I686-R4-5: duplicate the owned descriptor before deleting records. */
-    if (fd >= 0) {
-        new_owned = dup_map_fd(fd);
-        if (new_owned < 0) {
-            return -1;
-        }
-        have_st = (fstat(fd, &st) == 0) ? 1 : 0;
-    }
-    if (vm_file_prepare_tails(gva, end, tail_fd) != 0) {
-        if (new_owned >= 0) {
-            (void)close(new_owned);
-        }
-        return -1;
-    }
-    vm_file_untrack_commit(gva, end, tail_fd);
-    for (i = 0u; i < I686_FILE_MAX_MAPS; i++) {
-        if (s_maps[i].used == 0) {
-            s_maps[i].used = 1;
-            s_maps[i].fd = fd;
-            s_maps[i].owned_fd = new_owned;
-            if (have_st != 0) {
-                s_maps[i].dev = st.st_dev;
-                s_maps[i].ino = st.st_ino;
-                s_maps[i].has_ino = 1u;
-            } else {
-                s_maps[i].dev = 0;
-                s_maps[i].ino = 0;
-                s_maps[i].has_ino = 0u;
-            }
-            s_maps[i].gva = gva;
-            s_maps[i].len = len;
-            s_maps[i].file_offset = file_offset;
-            s_maps[i].kind = kind;
-            s_maps[i].staged = (staged != 0u) ? 1u : 0u;
-            return 0;
-        }
-    }
-    /* Unreachable: the plan reserved a slot. */
-    if (new_owned >= 0) {
-        (void)close(new_owned);
-    }
-    return -1;
+    struct i686_vm_file_change change;
+    if (fd < 0 || i686_vm_file_prepare(&change, gva, len, fd)) return -1;
+    i686_vm_file_commit(&change, file_offset, kind, staged);
+    return 0;
 }
 
 int i686_vm_file_lookup_map(uint32_t gva, int *out_fd,
