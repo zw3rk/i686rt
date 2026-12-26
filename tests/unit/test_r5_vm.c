@@ -147,6 +147,9 @@ static void file_peer(void)
     if (!pid) {
         int fd = backing(2*H, 0);
         CHECK(rt32_vm_mmap2(&cpu, A, H, 3, 0x11, fd, 0) == A);
+        CHECK(rt32_vm_mmap2(&cpu, A + H, H, 3, 0x11, fd, 0) == A + H);
+        CHECK(!rt32_vm_mprotect(&cpu, A, 2*H, 1));
+        CHECK(!rt32_vm_mprotect(&cpu, A, 2*H, 3));
         CHECK(rt32_vm_mmap2(&cpu, B, P, 3, 0x12, fd, 0) == B);
         put(B, 'Y');
         CHECK(rt32_vm_mmap2(&cpu, C, P, 3, 0x11, fd, 0) == C);
@@ -158,7 +161,7 @@ static void file_peer(void)
     i686_clone_vm_sync(&cpu);
     CHECK(i686_vm_file_prot(A) == 3 && byte(A) == 'X' && byte(B) == 'Y');
     put(A, 'Z');
-    CHECK(byte(C) == 'Z' && byte(B) == 'Y');
+    CHECK(byte(C) == 'Z' && byte(B) == 'Y' && byte(A + H) == 'Z');
     uint64_t dev, ino, off;
     CHECK(i686_vm32_shared_file(C, &dev, &ino, &off) && off == 0);
 }

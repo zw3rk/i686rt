@@ -30,6 +30,7 @@
 enum { CHUNKS = 1024, PAGES = 1024 };
 struct change {
     uint64_t version;
+    uint32_t mapping;
     uint8_t event, prot, shared;
 };
 struct topology {
@@ -231,6 +232,7 @@ static void refresh(i686_ctx_t *ctx, struct topology *g)
             if (c->version <= local) { ++j; continue; }
             unsigned k = j + 1;
             while (k < last && g->pages[k].version == c->version &&
+                   g->pages[k].mapping == c->mapping &&
                    g->pages[k].event == c->event && g->pages[k].prot == c->prot &&
                    g->pages[k].shared == c->shared) ++k;
             uint32_t va = j * I686_PAGE_SIZE;
@@ -291,9 +293,19 @@ static void observe(i686_ctx_t *ctx, enum vm_event event, uint32_t start, uint64
         unsigned page = (unsigned)(va / I686_PAGE_SIZE);
         struct change *c = &g->pages[page];
         c->version = g->chunks[page / PAGES] = version;
-        if (event != VM_PROTECT || !c->event) c->event = event;
-        c->prot = i686_vm_file_prot((uint32_t)va);
-        c->shared = i686_vm_file_flags((uint32_t)va) & I686_PAGE_HOST_SHARED_ANON;
+        /* Later mprotect calls may span consecutive views with unrelated
+         * offsets. They change permissions, never the mapping boundary. */
+        if (event != VM_PROTECT || !c->event) {
+            c->event = event;
+            c->mapping = start;
+        }
+        uint8_t flags = i686_vm_file_flags((uint32_t)va);
+        uint32_t prot = i686_vm_file_prot((uint32_t)va);
+        if (flags & I686_PAGE_EOF)
+            (void)rt32_vm_check_mapped_range_locked((uint32_t)va, va + I686_PAGE_SIZE,
+                                                     &prot, NULL, NULL, 0);
+        c->prot = (uint8_t)prot;
+        c->shared = flags & I686_PAGE_HOST_SHARED_ANON;
     }
     if (event != VM_PROTECT && end > start) publish_files(g, version);
     if (event == VM_MAP && end > start) {
