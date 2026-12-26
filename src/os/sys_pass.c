@@ -10,10 +10,6 @@
 #include "syscalls_i386_nr.h"
 #include "os/wake_signal.h"
 #include "os/backend_futex_time.h"
-#ifdef __linux__
-#include <setjmp.h>
-#include <stdatomic.h>
-#endif
 
 #include <pthread.h>
 
@@ -346,35 +342,6 @@ static long sys_personality(i686_ctx_t *ctx, uint32_t persona)
 }
 
 #ifdef __linux__
-/* There is no futex equivalent of pselect's atomic mask swap. Arm a
- * checkpoint before checking the pending bit. While armed, execute
- * only lock-free loads and the raw wait syscall. A wake in the gap
- * between those loads and kernel entry takes the same path as EINTR.
- * Never jump over a VM lock, queue registration or libc cleanup. */
-static _Thread_local _Atomic(sigjmp_buf *) s_wait_env;
-
-void i686_interrupt_native_futex(void)
-{
-    sigjmp_buf *env = atomic_exchange(&s_wait_env, NULL);
-    if (env) siglongjmp(*env, 1);
-}
-
-static long native_wait_once(i686_ctx_t *ctx, void *addr, uint32_t op,
-                             uint32_t val, const struct timespec *timeout,
-                             uint32_t bitset)
-{
-    sigjmp_buf env;
-    if (sigsetjmp(env, 1)) return -EINTR;
-    atomic_store(&s_wait_env, &env);
-    if (i686_wait_interrupted(ctx)) {
-        atomic_store(&s_wait_env, NULL);
-        return -EINTR;
-    }
-    long result = syscall(SYS_futex, addr, op, val, timeout, NULL, bitset);
-    atomic_store(&s_wait_env, NULL);
-    return result < 0 ? i686_host_error(errno) : result;
-}
-
 static long native_wait(i686_ctx_t *ctx, uint32_t va, uint32_t op,
                         uint32_t val, const struct timespec *timeout,
                         uint32_t bitset)
@@ -394,7 +361,7 @@ static long native_wait(i686_ctx_t *ctx, uint32_t va, uint32_t op,
     } else if (!bitset) return -EINVAL;
     long rc;
     do {
-        rc = native_wait_once(ctx, i686_guest_ptr(ctx, va), op, val, timeout, bitset);
+        rc = i686_native_wait_once(ctx, i686_guest_ptr(ctx, va), op, val, timeout, bitset);
     } while (rc == -EINTR && !i686_wait_interrupted(ctx));
     return rc;
 }

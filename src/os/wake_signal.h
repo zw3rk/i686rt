@@ -30,8 +30,12 @@ static inline bool i686_wait_interrupted(const i686_ctx_t *ctx)
            (__atomic_load_n(&ctx->pending_signals, __ATOMIC_SEQ_CST) & ~mask);
 }
 
-void i686_alarm_wake(i686_ctx_t *target);
+void i686_alarm_wake(i686_ctx_t *target, void *uc);
 #ifdef __linux__
-void i686_interrupt_native_futex(void);
+#include <time.h>
+void i686_interrupt_native_futex(void *uc);
+long i686_native_wait_once(i686_ctx_t *ctx, void *addr, uint32_t op,
+                           uint32_t val, const struct timespec *timeout,
+                           uint32_t bitset);
 #endif
 #endif

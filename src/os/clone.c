@@ -229,17 +229,18 @@ static void wake_sig_handler(int sig, siginfo_t *si, void *uc)
 {
     (void)sig; (void)si; (void)uc;
 #ifdef __linux__
-    i686_interrupt_native_futex();
+    i686_interrupt_native_futex(uc);
 #endif
 }
 
-void i686_alarm_wake(i686_ctx_t *target)
+void i686_alarm_wake(i686_ctx_t *target, void *uc)
 {
+    (void)uc;
     if (target != s_thread_ctx) {
         (void)pthread_kill(atomic_load(&s_alarm_thread), I686RT_HOST_WAKE_SIG);
     }
 #ifdef __linux__
-    else i686_interrupt_native_futex();
+    else i686_interrupt_native_futex(uc);
 #endif
 }
 

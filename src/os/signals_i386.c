@@ -453,7 +453,6 @@ static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
 
     (void)sig;
     (void)info;
-    (void)ucontext;
     if (s_alarm_armed == 0) {
         /* Not ours (watchdog): die with the default disposition. */
         (void)signal(SIGALRM, SIG_DFL);
@@ -469,24 +468,21 @@ static void host_sigalrm_handler(int sig, siginfo_t *info, void *ucontext)
         (void)raise(SIGALRM);
         return;
     }
-    if ((__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) &
-         ((uint64_t)1U << 13)) != 0ULL) {
-        /* Blocked: queue (kernel keeps it pending until unmasked). */
-        i686_queue_signal(target, 14, UINT64_MAX);
-        return;
+    const uint64_t bit = UINT64_C(1) << 13;
+    if (!(__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit)) {
+        disp = i686_gsig_handler_raw(14);
+        if (disp == 1U) return; /* SIG_IGN */
+        if (disp == 0U) {
+            (void)signal(SIGALRM, SIG_DFL);
+            (void)raise(SIGALRM);
+            return;
+        }
     }
-    disp = i686_gsig_handler_raw(14);
-    if (disp == 1U) {
-        return; /* SIG_IGN */
-    }
-    if (disp == 0U) {
-        /* SIG_DFL: Linux default action terminates. */
-        (void)signal(SIGALRM, SIG_DFL);
-        (void)raise(SIGALRM);
-        return;
-    }
+    /* A worker can observe a blocked leader just before pselect unmasks
+     * the alarm. Publish first, then decide whether a wake is needed. */
     i686_queue_signal(target, 14, UINT64_MAX);
-    i686_alarm_wake(target);
+    if (!(__atomic_load_n(&target->sig_mask, __ATOMIC_SEQ_CST) & bit))
+        i686_alarm_wake(target, ucontext);
 }
 
 /* Host alarm(2) wrapper that tracks the armed state for the bridge.

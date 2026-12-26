@@ -2,6 +2,9 @@
  * Copyright 2026 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
  * SPDX-License-Identifier: Apache-2.0
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -424,6 +427,30 @@ static void check_interrupt(void)
 
 #ifdef __linux__
 #include <sys/epoll.h>
+#include <sys/ucontext.h>
+
+/* Model a signal on either side of the native wait's syscall boundary.
+ * Once a successful futex return is in the saved registers, it must
+ * survive delivery, even under SA_RESTART. */
+static void check_wait_boundary(void)
+{
+    extern const char i686_wait_begin[], i686_wait_done[], i686_wait_eintr[];
+    ucontext_t uc;
+    memset(&uc, 0, sizeof uc);
+#if defined(__aarch64__)
+#define TEST_PC uc.uc_mcontext.pc
+#else
+#define TEST_PC uc.uc_mcontext.gregs[REG_RIP]
+#endif
+    TEST_PC = (uintptr_t)i686_wait_begin;
+    wake_sig_handler(SIGUSR1, NULL, &uc);
+    REQUIRE((uintptr_t)TEST_PC == (uintptr_t)i686_wait_eintr);
+    TEST_PC = (uintptr_t)i686_wait_done;
+    wake_sig_handler(SIGUSR1, NULL, &uc);
+    REQUIRE((uintptr_t)TEST_PC == (uintptr_t)i686_wait_done);
+#undef TEST_PC
+}
+
 
 /* Inject an actual guest signal after the pending check, precisely at the
  * libc boundary. A non-atomic epoll_wait loses the wake and times out. */
@@ -524,6 +551,7 @@ static void run_case(void)
     i686_syscalls_init_once();
     i686_threads_main_init(&leader);
 #ifdef __linux__
+    if (which == PREWAIT) check_wait_boundary();
     if (which == ROBUST) {
         check_wake(0);
         check_wake(128);
