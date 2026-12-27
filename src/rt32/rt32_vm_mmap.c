@@ -423,6 +423,14 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
         return (uint32_t)(-ENOMEM);
     }
 
+    /* An in-place shrink discards only the tail. The retained pages
+     * can span several VMAs and keep their individual protections. */
+    if (!(flags & RT32_MREMAP_FIXED) && new_aligned < old_aligned) {
+        int rc = rt32_vm_munmap(ctx, old_addr + (uint32_t)new_aligned,
+                               (uint32_t)(old_aligned - new_aligned));
+        return rc ? (uint32_t)rc : old_addr;
+    }
+
     rt32_vm_lock_acquire();
     rt32_vm_notify(ctx, VM_BEGIN, old_addr, old_addr + old_aligned);
     rt32_vm_sync_from_ctx(ctx);
@@ -479,23 +487,6 @@ uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
             rt32_vm_lock_release();
             return old_addr;
         }
-        if (new_aligned < old_aligned) {
-            uint32_t unmap_addr = old_addr + (uint32_t)new_aligned;
-            uint32_t unmap_len  = (uint32_t)(old_aligned - new_aligned);
-            int rc = vm_munmap_locked(ctx, unmap_addr, unmap_len);
-            if (hold_fd >= 0) {
-                (void)close(hold_fd);
-            }
-            rt32_vm_sync_to_ctx(ctx);
-            if (!rc) rt32_vm_notify(ctx, VM_UNMAP, unmap_addr, unmap_addr + unmap_len);
-            rt32_vm_lock_release();
-            if (rc != 0) {
-                return (uint32_t)rc;
-            }
-            rt32_vm_invalidate_jit(ctx, unmap_addr, unmap_addr + unmap_len);
-            return old_addr;
-        }
-
         uint32_t old_end = (uint32_t)((uint64_t)old_addr + old_aligned);
         uint64_t new_end = (uint64_t)old_addr + new_aligned;
         if (old_len && new_end <= (uint64_t)i686_task_top(ctx) &&

@@ -27,64 +27,6 @@
 
 #define I686_EXEC_MAX_ARGS 4096U
 
-static char **marshal_strv(i686_ctx_t *ctx, uint32_t va, size_t *out_n)
-{
-    char **v;
-    size_t n = 0U;
-    size_t i;
-    uint32_t elem;
-
-    *out_n = 0U;
-    if (va == 0U) {
-        v = malloc(sizeof(char *));
-        if (v != NULL) {
-            v[0] = NULL;
-        }
-        return v;
-    }
-    for (i = 0U; i < I686_EXEC_MAX_ARGS; i++) {
-        if (i686_copy_from_guest(ctx, &elem, va + (uint32_t)(4U * i), 4U) != 0) {
-            return NULL;
-        }
-        if (elem == 0U) {
-            break;
-        }
-        n++;
-    }
-    if (n == I686_EXEC_MAX_ARGS) {
-        return NULL; /* -E2BIG */
-    }
-    v = malloc(sizeof(char *) * (n + 1U));
-    if (v == NULL) {
-        return NULL;
-    }
-    for (i = 0U; i < n; i++) {
-        char buf[4096];
-        (void)i686_copy_from_guest(ctx, &elem, va + (uint32_t)(4U * i), 4U);
-        if (i686_fetch_cstr(ctx, elem, buf, sizeof(buf)) != 0) {
-            size_t j;
-            for (j = 0U; j < i; j++) {
-                free(v[j]);
-            }
-            free(v);
-            return NULL;
-        }
-        v[i] = malloc(strlen(buf) + 1U);
-        if (v[i] == NULL) {
-            size_t j;
-            for (j = 0U; j < i; j++) {
-                free(v[j]);
-            }
-            free(v);
-            return NULL;
-        }
-        memcpy(v[i], buf, strlen(buf) + 1U);
-    }
-    v[n] = NULL;
-    *out_n = n;
-    return v;
-}
-
 static void free_strv(char **v)
 {
     size_t i;
@@ -95,6 +37,58 @@ static void free_strv(char **v)
         free(v[i]);
     }
     free(v);
+}
+
+static int marshal_strv(i686_ctx_t *ctx, uint32_t va, char ***out, size_t *out_n)
+{
+    size_t cap = 8U;
+    size_t n = 0;
+    char **v = malloc(cap * sizeof *v);
+    if (!v) return -ENOMEM;
+
+    /* Read each guest slot once. Keep the host vector terminated so
+     * every failure releases just the strings already copied. */
+    v[0] = NULL;
+    int rc = 0;
+    while (va) {
+        uint64_t slot = (uint64_t)va + n * sizeof(uint32_t);
+        uint32_t elem;
+        if (slot > UINT32_MAX ||
+            i686_copy_from_guest(ctx, &elem, (uint32_t)slot, sizeof elem)) {
+            rc = -EFAULT;
+            break;
+        }
+        if (!elem) break;
+        if (n + 1U >= I686_EXEC_MAX_ARGS) {
+            rc = -E2BIG;
+            break;
+        }
+        if (n + 1U == cap) {
+            cap *= 2U;
+            char **next = realloc(v, cap * sizeof *v);
+            if (!next) {
+                rc = -ENOMEM;
+                break;
+            }
+            v = next;
+        }
+        char buf[4096];
+        rc = i686_fetch_cstr_bounded(ctx, elem, buf, sizeof buf);
+        if (rc) break;
+        v[n] = strdup(buf);
+        if (!v[n]) {
+            rc = -ENOMEM;
+            break;
+        }
+        v[++n] = NULL;
+    }
+    if (rc) {
+        free_strv(v);
+        return rc;
+    }
+    *out = v;
+    *out_n = n;
+    return 0;
 }
 
 /* Kernel exec semantics (RC7b T4b): execve closes every fd >= 3 that
@@ -276,14 +270,12 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
     if (i686_fetch_cstr(ctx, ctx->gpr[I686_REG_EBX], path, sizeof(path)) != 0) {
         return -EFAULT;
     }
-    argv = marshal_strv(ctx, ctx->gpr[I686_REG_ECX], &argc);
-    if (argv == NULL) {
-        return -E2BIG;
-    }
-    envp = marshal_strv(ctx, ctx->gpr[I686_REG_EDX], &envc);
-    if (envp == NULL) {
+    int rc = marshal_strv(ctx, ctx->gpr[I686_REG_ECX], &argv, &argc);
+    if (rc) return rc;
+    rc = marshal_strv(ctx, ctx->gpr[I686_REG_EDX], &envp, &envc);
+    if (rc) {
         free_strv(argv);
-        return -E2BIG;
+        return rc;
     }
 
     /* binfmt_script: reinterpret `#!` lines before the ELF gate; the
@@ -347,7 +339,7 @@ int64_t i686_sys_execve(i686_ctx_t *ctx)
         free_strv(envp);
         return -ENOMEM;
     }
-    int rc = rt32_exec_replace(ctx, fd, path_copy, (int)argc, argv, envp, &sp);
+    rc = rt32_exec_replace(ctx, fd, path_copy, (int)argc, argv, envp, &sp);
     (void)close(fd);
     if (rc) {
         free(path_copy);

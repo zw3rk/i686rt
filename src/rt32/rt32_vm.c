@@ -757,36 +757,20 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
     uint32_t brk_limit = (g_vm_brk_base < RT32_MMAP_BASE_32)
                              ? RT32_MMAP_BASE_32
                              : rt32_mmap_top(ctx);
-    uint64_t old_page64;
-    uint64_t new_page64;
-    if (new_brk == 0U || new_brk < g_vm_brk_base || new_brk > brk_limit) {
-        uint32_t curr = g_vm_brk_curr;
-        vm_sync_brk_to_ctx(ctx);
-        rt32_vm_lock_release();
-        return curr;
+    uint32_t current = g_vm_brk_curr;
+    uint64_t aligned = rt32_page_align_up(new_brk);
+    if (!new_brk || new_brk < g_vm_brk_base || aligned > brk_limit) {
+        goto refused;
     }
-    old_page64 = rt32_page_align_up((uint64_t)g_vm_brk_curr);
-    new_page64 = rt32_page_align_up((uint64_t)new_brk);
-    if (new_page64 > (uint64_t)brk_limit) {
-        uint32_t curr = g_vm_brk_curr;
-        vm_sync_brk_to_ctx(ctx);
-        rt32_vm_lock_release();
-        return curr;
-    }
-
-    uint32_t old_page = (uint32_t)old_page64;
-    uint32_t new_page = (uint32_t)new_page64;
+    uint32_t old_page = (uint32_t)rt32_page_align_up(current);
+    uint32_t new_page = (uint32_t)aligned;
 
     if (new_page > old_page) {
         uint32_t len;
         int staged;
-        uint32_t curr;
         if (rt32_vm_range_overlaps_locked(old_page, new_page) ||
             rt32_vm_can_record_locked(old_page, new_page) != 0) {
-            curr = g_vm_brk_curr;
-            vm_sync_brk_to_ctx(ctx);
-            rt32_vm_lock_release();
-            return curr;
+            goto refused;
         }
         len = new_page - old_page;
         staged = rt32_vm_a2_staged_needed(ctx, old_page, len,
@@ -796,20 +780,14 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
             if (rt32_vm_mmap2_staged_a2_locked(ctx, old_page, len, -1, 0u,
                                                true, false) != 0) {
                 i686_vm32_subpage_unlock();
-                curr = g_vm_brk_curr;
-                vm_sync_brk_to_ctx(ctx);
-                rt32_vm_lock_release();
-                return curr;
+                goto refused;
             }
         } else {
             void *host_addr = i686_guest_ptr(ctx, old_page);
             void *res = mmap(host_addr, len, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             if (res == MAP_FAILED) {
-                curr = g_vm_brk_curr;
-                vm_sync_brk_to_ctx(ctx);
-                rt32_vm_lock_release();
-                return curr;
+                goto refused;
             }
         }
         i686_vm_file_flags_clear(old_page, len, UINT8_MAX);
@@ -823,10 +801,7 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
                 (void)i686_vm32_widen_prot(ctx, old_page, new_page);
                 i686_vm32_subpage_unlock();
             }
-            curr = g_vm_brk_curr;
-            vm_sync_brk_to_ctx(ctx);
-            rt32_vm_lock_release();
-            return curr;
+            goto refused;
         }
         rt32_vm_widen_protect_a2(ctx, old_page, new_page);
         if (staged) {
@@ -834,14 +809,10 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
         }
     } else if (new_page < old_page) {
         uint32_t len = old_page - new_page;
-        uint32_t curr;
-        if (rt32_vm_can_unmap_locked(new_page, old_page) != 0) {
-            curr = g_vm_brk_curr;
-            vm_sync_brk_to_ctx(ctx);
-            rt32_vm_lock_release();
-            return curr;
+        if (rt32_vm_can_unmap_locked(new_page, old_page) != 0 ||
+            rt32_vm_reserve_prot_none(ctx, new_page, len) != 0) {
+            goto refused;
         }
-        (void)rt32_vm_reserve_prot_none(ctx, new_page, len);
         (void)rt32_vm_unmap_regions_locked(new_page, old_page);
         rt32_vm_file_sync_prot_locked(new_page, old_page);
         (void)i686_vm32_widen_prot(ctx, new_page, old_page);
@@ -862,6 +833,11 @@ uint32_t rt32_vm_brk(i686_ctx_t *ctx, uint32_t new_brk)
         rt32_vm_invalidate_jit(ctx, new_page, old_page);
     }
     return new_brk;
+
+refused:
+    vm_sync_brk_to_ctx(ctx);
+    rt32_vm_lock_release();
+    return current;
 }
 
 void rt32_vm_import_locked(i686_ctx_t *ctx)
@@ -896,4 +872,25 @@ void rt32_vm_sync_ctx_if_stale(i686_ctx_t *ctx)
     if (ctx->vm_reserved[0] != (uint64_t)ep) {
         rt32_vm_sync_ctx(ctx);
     }
+}
+
+int rt32_vm_snapshot_regions(const i686_ctx_t *ctx, i686_region_t **out, size_t *count)
+{
+    *out = NULL;
+    *count = 0;
+    if (!ctx) return 0;
+    rt32_vm_lock_acquire();
+    /* Registered contexts share the live table. A standalone context
+     * (no VM epoch) owns its region list directly. */
+    bool live = ctx->vm_reserved[0] != 0;
+    size_t n = live ? g_vm_region_count : ctx->region_count;
+    if (n && n <= I686_MAX_REGIONS) {
+        *out = malloc(n * sizeof **out);
+        if (*out) {
+            memcpy(*out, live ? g_vm_regions : ctx->regions, n * sizeof **out);
+            *count = n;
+        }
+    }
+    rt32_vm_lock_release();
+    return n == *count ? 0 : -ENOMEM;
 }

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
 #include <setjmp.h>
 #include <string.h>
 
@@ -197,8 +198,7 @@ static __thread int s_fetch_rc;
 static void s_fetch_run(void)
 {
     /* Pure re-readable scan: a fault retries the whole string, which
-     * is idempotent.  Unterminated-within-buflen reports -EFAULT the
-     * same as an unmapped tail (the kernel faults the same way). */
+     * is idempotent. Only a complete scan can prove overflow. */
     size_t i;
     size_t buflen = s_copy_args.len;
     char *buf = (char *)s_copy_args.dst;
@@ -230,9 +230,10 @@ static void s_fetch_run(void)
         }
     }
     buf[buflen - 1U] = '\0';
+    s_fetch_rc = -E2BIG;
 }
 
-int i686_fetch_cstr(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen)
+int i686_fetch_cstr_bounded(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen)
 {
     if (buflen == 0U) {
         return -I686_EFAULT;
@@ -244,8 +245,13 @@ int i686_fetch_cstr(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen)
     s_copy_args.need_prot = 0x01u;
     s_copy_args.is_cstr = 1;
     s_fetch_rc = -I686_EFAULT;
-    s_copy_tolerant(ctx, va, s_fetch_run);
-    return s_fetch_rc;
+    int rc = s_copy_tolerant(ctx, va, s_fetch_run);
+    return rc ? rc : s_fetch_rc;
+}
+
+int i686_fetch_cstr(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen)
+{
+    return i686_fetch_cstr_bounded(ctx, va, buf, buflen) ? -I686_EFAULT : 0;
 }
 
 void i686_sys_register(long nr, i686_sys_fn fn)

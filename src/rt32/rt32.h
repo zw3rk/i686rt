@@ -52,6 +52,8 @@ int      rt32_vm_munmap(i686_ctx_t *ctx, uint32_t addr, uint32_t len);
 uint32_t rt32_vm_mremap(i686_ctx_t *ctx, uint32_t old_addr, uint32_t old_len,
                         uint32_t new_len, uint32_t flags, uint32_t new_addr);
 void     rt32_vm_sync_ctx(i686_ctx_t *ctx);
+/* Caller frees the coherent copy after use. */
+int rt32_vm_snapshot_regions(const i686_ctx_t *ctx, i686_region_t **out, size_t *count);
 
 /* ELF32 loader & initial stack (rt32_elf32.c, rt32_stack32.c) */
 typedef struct rt32_elf_info {

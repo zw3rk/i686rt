@@ -108,7 +108,7 @@ int i686_proc_open_at(i686_ctx_t *ctx, const char *guest_path);
 
 /* Render helpers (also used by the unit check).  Both write at most cap
  * bytes, keep the result NUL-terminated when cap > 0, and return the
- * number of content bytes (excluding the terminator). */
+ * number of content bytes. For cmdline this includes every argument NUL. */
 size_t i686_proc_render_maps(const i686_ctx_t *ctx, char *buf, size_t cap);
 size_t i686_proc_render_cmdline(const i686_ctx_t *ctx, char *buf, size_t cap);
 

@@ -547,3 +547,11 @@ $(BUILD_DIR)/test_r9: tests/unit/test_r9.c src/dbt/engine.c $(R9_RUNTIME) $(HDRS
 
 test-r9: $(BUILD_DIR)/test_r9 ## Check IBTC publication, fork, robust exit and AOT recovery
 	timeout --kill-after=5s 30s ./$<
+
+.PHONY: test-r10
+check: test-r10
+$(BUILD_DIR)/test_r10: tests/unit/test_r10.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-r10: $(BUILD_DIR)/test_r10 ## Check proc snapshots, brk rollback, remap shrink and exec vectors
+	timeout --kill-after=5s 30s ./$<

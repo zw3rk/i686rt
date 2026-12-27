@@ -23,6 +23,7 @@
 
 #include "os/host_errno.h"
 #include "os/proc.h"
+#include "rt32/rt32.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -135,24 +136,18 @@ static int create_anon_file(const char *name, const void *data, size_t len)
     return fd;
 }
 
-size_t i686_proc_render_maps(const i686_ctx_t *ctx, char *buf, size_t cap)
+enum { MAP_LINE_CAP = 160 };
+
+static size_t format_maps(const i686_region_t *regions, size_t count, char *buf, size_t cap)
 {
-    extern void rt32_vm_sync_ctx_if_stale(i686_ctx_t *);
-    if (buf == NULL || cap == 0U) {
-        return 0U;
-    }
-    buf[0] = '\0';
-    if (ctx == NULL) {
-        return 0U;
-    }
-    rt32_vm_sync_ctx_if_stale((i686_ctx_t *)(uintptr_t)ctx);
     size_t off = 0U;
-    for (size_t i = 0U; i < ctx->region_count; i++) {
-        const i686_region_t *r = &ctx->regions[i];
+    buf[0] = '\0';
+    for (size_t i = 0U; i < count; i++) {
+        const i686_region_t *r = &regions[i];
         if (r->end <= r->start) {
             continue;
         }
-        char line[160];
+        char line[MAP_LINE_CAP];
         char prot_r = (r->prot & PROT_READ) ? 'r' : '-';
         char prot_w = (r->prot & PROT_WRITE) ? 'w' : '-';
         char prot_x = (r->prot & PROT_EXEC) ? 'x' : '-';
@@ -164,7 +159,7 @@ size_t i686_proc_render_maps(const i686_ctx_t *ctx, char *buf, size_t cap)
                          (unsigned)r->start, (unsigned)r->end, prot_r, prot_w,
                          prot_x, prot_s, pad, r->name);
         if (n < 0 || (size_t)n >= sizeof(line)) {
-            continue; /* cannot happen for a <= 73-byte expansion */
+            continue;
         }
         if (off + (size_t)n + 1U > cap) {
             break; /* keep the buffer NUL-terminated, drop the rest */
@@ -176,30 +171,74 @@ size_t i686_proc_render_maps(const i686_ctx_t *ctx, char *buf, size_t cap)
     return off;
 }
 
-size_t i686_proc_render_cmdline(const i686_ctx_t *ctx, char *buf, size_t cap)
+size_t i686_proc_render_maps(const i686_ctx_t *ctx, char *buf, size_t cap)
 {
-    if (buf == NULL || cap == 0U) {
-        return 0U;
+    if (!buf || !cap) return 0;
+    i686_region_t *regions;
+    size_t count;
+    if (rt32_vm_snapshot_regions(ctx, &regions, &count)) {
+        buf[0] = '\0';
+        return 0;
     }
-    buf[0] = '\0';
-    if (ctx == NULL || ctx->guest_argv == NULL) {
-        return 0U;
+    size_t n = format_maps(regions, count, buf, cap);
+    free(regions);
+    return n;
+}
+
+static int open_maps(const i686_ctx_t *ctx)
+{
+    i686_region_t *regions;
+    size_t count;
+    int rc = rt32_vm_snapshot_regions(ctx, &regions, &count);
+    if (rc) return rc;
+    /* count is bounded by I686_MAX_REGIONS. */
+    size_t cap = count * MAP_LINE_CAP + 1U;
+    char *buf = malloc(cap);
+    if (buf) {
+        size_t n = format_maps(regions, count, buf, cap);
+        rc = create_anon_file("proc_maps", buf, n);
+        free(buf);
+    } else {
+        rc = -ENOMEM;
     }
-    size_t off = 0U;
-    for (int i = 0; i < ctx->guest_argc; i++) {
+    free(regions);
+    return rc;
+}
+
+/* A NULL destination measures the NUL-separated payload. Each argument
+ * supplies its own terminator, including the final one. */
+static size_t cmdline(const i686_ctx_t *ctx, char *buf, size_t cap)
+{
+    size_t off = 0;
+    if (buf && cap) buf[0] = '\0';
+    if (!ctx || !ctx->guest_argv) return 0;
+    for (int i = 0; i < ctx->guest_argc; ++i) {
         const char *arg = ctx->guest_argv[i];
-        if (arg == NULL) {
-            continue;
-        }
-        size_t len = strlen(arg) + 1U; /* kernel layout: NUL after each arg */
-        if (off + len + 1U > cap) {
-            break; /* room for the content plus one terminator */
-        }
-        memcpy(buf + off, arg, len);
-        off += len;
-        buf[off] = '\0';
+        if (!arg) continue;
+        size_t len = strlen(arg);
+        if (len >= cap - off) return buf ? off : SIZE_MAX;
+        if (buf) memcpy(buf + off, arg, len + 1U);
+        off += len + 1U;
     }
     return off;
+}
+
+size_t i686_proc_render_cmdline(const i686_ctx_t *ctx, char *buf, size_t cap)
+{
+    return buf ? cmdline(ctx, buf, cap) : 0;
+}
+
+static int open_cmdline(const i686_ctx_t *ctx)
+{
+    size_t n = cmdline(ctx, NULL, SIZE_MAX);
+    if (n == SIZE_MAX) return -E2BIG;
+    if (!n) return create_anon_file("proc_cmdline", NULL, 0);
+    char *buf = malloc(n);
+    if (!buf) return -ENOMEM;
+    size_t written = cmdline(ctx, buf, n);
+    int fd = written == n ? create_anon_file("proc_cmdline", buf, n) : -E2BIG;
+    free(buf);
+    return fd;
 }
 
 const char *i686_proc_version_str(void)
@@ -332,14 +371,10 @@ int i686_proc_open_at(i686_ctx_t *ctx, const char *guest_path)
         return create_anon_file("proc_version", s, strlen(s));
     }
     if (strcmp(canon, "self/maps") == 0) {
-        char buf[16384];
-        size_t n = i686_proc_render_maps(ctx, buf, sizeof(buf));
-        return create_anon_file("proc_maps", buf, n);
+        return open_maps(ctx);
     }
     if (strcmp(canon, "self/cmdline") == 0) {
-        char buf[4096];
-        size_t n = i686_proc_render_cmdline(ctx, buf, sizeof(buf));
-        return create_anon_file("proc_cmdline", buf, n);
+        return open_cmdline(ctx);
     }
     if (strcmp(canon, "self/auxv") == 0) {
         return create_anon_file("proc_auxv", ctx->auxv_data,

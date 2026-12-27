@@ -26,6 +26,9 @@ int i686_copy_to_guest(i686_ctx_t *ctx, uint32_t va, const void *src, size_t len
  * within buflen-1.  Always NUL-terminates buf on success. */
 int i686_fetch_cstr(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen);
 
+/* Distinguish a readable but unterminated buffer (-E2BIG) from -EFAULT. */
+int i686_fetch_cstr_bounded(i686_ctx_t *ctx, uint32_t va, char *buf, size_t buflen);
+
 /* Syscall handler registry: lanes register in i686_syscalls_<mod>_init. */
 typedef int64_t (*i686_sys_fn)(i686_ctx_t *ctx);
 void    i686_sys_register(long nr, i686_sys_fn fn);
