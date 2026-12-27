@@ -29,8 +29,10 @@
  * (h_mov.c): interp.h declares a single init for this module pair.
  */
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "interp/interp.h"
 #include "interp/flags.h"
@@ -73,13 +75,36 @@ static uint32_t mem_read(const i686_ctx_t *ctx, uint32_t va, unsigned width)
     return v;
 }
 
-static void mem_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val)
+/* The bridge already checks every guest page during the ES check. A
+ * native split store must check both pages even when the host maps them
+ * together. Report the first denied byte without committing this element. */
+static bool mem_write(i686_ctx_t *ctx, uint32_t va, unsigned width, uint32_t val)
 {
-    uint8_t *p = (uint8_t *)i686_guest_ptr(ctx, va);
-
-    for (unsigned i = 0; i < width; i++) {
-        p[i] = (uint8_t)(val >> (8U * i));
+    extern int i686_fault_region_prot(const i686_ctx_t *, uint32_t, uint32_t *, uint32_t *);
+    extern void i686_fault_sig_record(int);
+    unsigned first = 4096U - (va & 4095U);
+    if (!ctx->bridge && width > first) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t addr = i ? va + first : va;
+            uint32_t prot;
+            if (addr < va || !i686_fault_region_prot(ctx, addr, &prot, NULL) || !(prot & 2U)) {
+                ctx->fault_addr = addr;
+                ctx->exit_arg = 14U;
+                ctx->exit_dest = 0U;
+                i686_fault_sig_record(SIGSEGV);
+                return false;
+            }
+        }
     }
+
+    /* Constant-sized copies permit unaligned word and dword stores. */
+    uint8_t *p = i686_guest_ptr(ctx, va);
+    uint8_t bytes[4] = {(uint8_t)val, (uint8_t)(val >> 8),
+                        (uint8_t)(val >> 16), (uint8_t)(val >> 24)};
+    if (width == 4U) memcpy(p, bytes, 4);
+    else if (width == 2U) memcpy(p, bytes, 2);
+    else *p = bytes[0];
+    return true;
 }
 
 /* Source-side segment: DS default, pfx_seg override. */
@@ -150,7 +175,7 @@ static uint32_t iteration_count(i686_ctx_t *ctx, const x86_insn_t *insn)
 /* MOVS: [DS:ESI] -> [ES:EDI], both indices advance.  No flags.        */
 /* ------------------------------------------------------------------ */
 
-static void movs_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
+static int movs_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
 {
     uint8_t addr16 = insn->pfx_addrsize;
     uint8_t src_seg = src_seg_idx(insn);
@@ -169,7 +194,7 @@ static void movs_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
         i686_seg_check_data(ctx, src_seg, sva, w, 0u);
         i686_seg_check_data(ctx, I686_SEG_ES, dva, w, 1u);
         v = mem_read(ctx, sva, w);
-        mem_write(ctx, dva, w, v);
+        if (!mem_write(ctx, dva, w, v)) return I686_EXIT_FAULT;
         str_bump(ctx, I686_REG_ESI, step, addr16);
         str_bump(ctx, I686_REG_EDI, step, addr16);
         if (is_rep) {
@@ -177,6 +202,7 @@ static void movs_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
         }
         remaining--;
     }
+    return interp_done(ctx, insn);
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,7 +268,7 @@ static void cmps_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
 /* STOS: AL/eAX -> [ES:EDI], EDI advances.  No flags.                  */
 /* ------------------------------------------------------------------ */
 
-static void stos_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
+static int stos_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
 {
     uint8_t addr16 = insn->pfx_addrsize;
     uint32_t dst_base = ctx->seg_base[I686_SEG_ES];
@@ -256,13 +282,14 @@ static void stos_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
         uint32_t dva = str_addr(ctx, I686_REG_EDI, dst_base, addr16);
 
         i686_seg_check_data(ctx, I686_SEG_ES, dva, w, 1u);
-        mem_write(ctx, dva, w, v);
+        if (!mem_write(ctx, dva, w, v)) return I686_EXIT_FAULT;
         str_bump(ctx, I686_REG_EDI, step, addr16);
         if (is_rep) {
             rep_count_dec(ctx, insn);
         }
         remaining--;
     }
+    return interp_done(ctx, insn);
 }
 
 /* ------------------------------------------------------------------ */
@@ -357,14 +384,12 @@ static void scas_core(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned w)
 
 static int h_movsb(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    movs_core(ctx, insn, 1U);
-    return interp_done(ctx, insn);
+    return movs_core(ctx, insn, 1U);
 }
 
 static int h_movsw(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    movs_core(ctx, insn, str_width(insn));
-    return interp_done(ctx, insn);
+    return movs_core(ctx, insn, str_width(insn));
 }
 
 static int h_cmpsb(i686_ctx_t *ctx, const x86_insn_t *insn)
@@ -381,14 +406,12 @@ static int h_cmpsw(i686_ctx_t *ctx, const x86_insn_t *insn)
 
 static int h_stosb(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    stos_core(ctx, insn, 1U);
-    return interp_done(ctx, insn);
+    return stos_core(ctx, insn, 1U);
 }
 
 static int h_stosw(i686_ctx_t *ctx, const x86_insn_t *insn)
 {
-    stos_core(ctx, insn, str_width(insn));
-    return interp_done(ctx, insn);
+    return stos_core(ctx, insn, str_width(insn));
 }
 
 static int h_lodsb(i686_ctx_t *ctx, const x86_insn_t *insn)

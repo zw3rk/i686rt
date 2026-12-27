@@ -91,7 +91,7 @@ $(OBJ_DIR)/%.o: src/%.c $(HDRS)
 
 test: check ## Run the host test suite (line limits + Wave U3 host checks)
 
-check: check-line-limits test-u3 test-dbt-active test-r2-fp ## Run line limits and host unit tests
+check: check-line-limits test-u3 test-dbt-active test-r2-fp test-r7 ## Run line limits and host unit tests
 
 test-p0-lima: build ## Verify Linux arm64 static PIE and startup on Lima (requires readelf)
 	@test "$$(uname -sm)" = "Linux aarch64"
@@ -419,6 +419,13 @@ $(BUILD_DIR)/test_r2_fp: tests/unit/test_r2_fp.c tests/unit/test_r5_isa.h tests/
 	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
 
 test-r2-fp: $(BUILD_DIR)/test_r2_fp ## Check x87 restore faults and SIMD results and exceptions
+	timeout --kill-after=5s 30s ./$<
+
+.PHONY: test-r7
+$(BUILD_DIR)/test_r7: tests/unit/test_r7.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-r7: $(BUILD_DIR)/test_r7 ## Check split string stores and signed bit-string indices
 	timeout --kill-after=5s 30s ./$<
 
 # The driver inspects the production interpreter's private handler table.

@@ -50,7 +50,7 @@ enum bt_mode { BT_TEST = 0, BT_SET, BT_RESET, BT_COMPLEMENT };
  * does the same at EA + (index mod width)/8.  A memory destination with
  * a register index (0F A3/AB/B3/BB) takes the SIGNED bit offset: the
  * effective address moves by floor(bit_ofs / width) units of the operand
- * width (an arithmetic shift) and the bit is bit_ofs mod width.
+ * width and the bit is bit_ofs mod width.
  */
 static int bt_common(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mode,
                      uint32_t raw_index, unsigned from_reg)
@@ -79,29 +79,18 @@ static int bt_common(i686_ctx_t *ctx, const x86_insn_t *insn, unsigned mode,
     } else {
         /* Memory destination: byte-granular RMW at EA + byte offset. */
         x86_insn_t adjusted = *insn;
-        unsigned index;
+        unsigned index = raw_index & (width - 1U);
         uint32_t byte_off;
         uint8_t *p;
         unsigned bitpos;
 
         if (from_reg != 0U) {
-            /* Register index: sign-extend, offset the address by whole
-             * width-sized units (arithmetic shift = floor divide),
-             * keep the residual bit. */
-            int32_t bit_ofs = (width == 16U)
-                                  ? (int32_t)(int16_t)(uint16_t)raw_index
-                                  : (int32_t)raw_index;
-
-            if (width == 16U) {
-                adjusted.ea_disp += (uint32_t)((bit_ofs >> 4) * 2);
-                index = (unsigned)(bit_ofs & 15);
-            } else {
-                adjusted.ea_disp += (uint32_t)((bit_ofs >> 5) * 4);
-                index = (unsigned)(bit_ofs & 31);
-            }
-        } else {
-            /* Immediate index: modulo the operand width. */
-            index = (unsigned)(raw_index & (width - 1U));
+            /* Bias the sign bit before widening. Subtracting the unsigned
+             * residue makes division exact even for negative offsets. */
+            uint32_t sign = UINT32_C(1) << (width - 1U);
+            int64_t offset = (int64_t)((raw_index & width_mask(width)) ^ sign) - sign;
+            int64_t units = (offset - index) / width;
+            adjusted.ea_disp += (uint32_t)(units * (width / 8U));
         }
         /* Fold the unit displacement into the EA before address-size
          * truncation and the addition of the segment base. */
