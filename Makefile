@@ -480,6 +480,14 @@ test-launch: $(BUILD_DIR)/test_launch $(BUILD_DIR)/hello
 	@I686RT_HOST=none timeout -k 5 15 ./$< $(BUILD_DIR)/launch-script
 
 ifeq ($(shell uname),Darwin)
+.PHONY: test-l2a
+check-full: test-l2a
+$(BUILD_DIR)/test_l2a: tests/unit/test_l2a.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-l2a: $(BUILD_DIR)/test_l2a ## Check i386 stat layouts and Darwin fstatat64 translation
+	timeout --kill-after=30s 15s ./$<
+
 .PHONY: test-darwin-epoll
 check-full: test-darwin-epoll
 $(BUILD_DIR)/test_darwin_epoll: tests/unit/test_darwin_epoll.c $(G02_RUNTIME) $(HDRS)

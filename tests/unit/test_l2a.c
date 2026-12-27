@@ -81,6 +81,7 @@ extern size_t i686_dirent_old_from64(int fd, const uint8_t *in,
 /* Rows of the authoritative table in src/os/syscalls_i386.h. */
 #define T_NR_fstat64   197L
 #define T_NR_statfs64  268L
+#define T_NR_fstatat64 300L
 
 static int g_fail;
 static int g_checks;
@@ -350,6 +351,23 @@ static void t_fstat64_route(void)
     CHECK(ld32(mem(0x4000U) + 16) == (uint32_t)host.st_mode);
     CHECK((ld32(mem(0x4000U) + 16) & S_IFMT) == S_IFCHR);
     CHECK(ld64(mem(0x4000U) + 32) == (uint64_t)host.st_rdev);
+
+    /* glibc falls back to fstatat64(fd, "", ..., AT_EMPTY_PATH)
+     * when the host backend cannot implement statx. */
+    ctx->gpr[I686_REG_ECX] = 0x5000U;
+    *mem(0x5000U) = 0;
+    ctx->gpr[I686_REG_EDX] = 0x6000U;
+    ctx->gpr[I686_REG_ESI] = 0x1000U;
+    CHECK(i686_sys_dispatch(ctx, T_NR_fstatat64) == 0);
+    CHECK(memcmp(mem(0x6000U), &exp, sizeof(exp)) == 0);
+    ctx->gpr[I686_REG_ESI] = 0;
+    CHECK(i686_sys_dispatch(ctx, T_NR_fstatat64) == -ENOENT);
+    ctx->gpr[I686_REG_ESI] = 0x1800U;
+    ctx->gpr[I686_REG_EBX] = (uint32_t)-2;
+    CHECK(i686_sys_dispatch(ctx, T_NR_fstatat64) == -EBADF);
+    ctx->gpr[I686_REG_EBX] = (uint32_t)-100; /* Linux AT_FDCWD */
+    CHECK(i686_sys_dispatch(ctx, T_NR_fstatat64) == 0);
+    CHECK((ld32(mem(0x6000U) + 16) & S_IFMT) == S_IFDIR);
 
     close(fd);
     free(ctx);

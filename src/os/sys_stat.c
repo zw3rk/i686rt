@@ -12,10 +12,6 @@
  *   fstat64(197) getdents64(220) statfs64(268) fstatfs64(269)
  *   fstatat64(300) statx(383)
  *
- * Host syscalls run against PLAIN HOST PATHS in Phase 2 — the rt32 sysroot
- * resolver arrives in a later phase and will be threaded through
- * l2a_path_at() below.
- *
  * LAYOUT VERIFICATION (card-mandated; references fetched 2026-10-20):
  *
  * 1. i686_stat64_t (frozen src/os/structs_i386.h:27-47) vs
@@ -467,14 +463,13 @@ static ssize_t host_getdents64(int fd, void *buf, size_t len)
 
 /* ---- shared handler pieces ---------------------------------------------- */
 
-/* AT_FDCWD and the AT_* flag bits are ABI-identical on i386 and
- * aarch64 (asm-generic values), so dirfd/flags pass through 1:1. */
+/* Linux i386 *at ABI. Darwin uses different flag bits and AT_FDCWD. */
+enum { G_NOFOLLOW = 0x100, G_NO_AUTOMOUNT = 0x800, G_EMPTY_PATH = 0x1000 };
 static int xlate_dirfd(uint32_t guest_dfd)
 {
-    if (guest_dfd == (uint32_t)AT_FDCWD) {
-        return AT_FDCWD;
-    }
-    return (int)(int32_t)guest_dfd;
+    if ((int32_t)guest_dfd == -100) return AT_FDCWD;
+    /* An invalid guest fd must not alias Darwin's AT_FDCWD (-2). */
+    return (int32_t)guest_dfd < 0 ? -1 : (int32_t)guest_dfd;
 }
 
 #define L2A_PATH_MAX 4096U
@@ -507,6 +502,16 @@ static int64_t stat_path(i686_ctx_t *ctx, int dirfd, uint32_t path_va,
             (void)fprintf(stderr, "STAT %s\n", path);
         }
     }
+#ifdef __APPLE__
+    if (flags & ~(G_NOFOLLOW | G_NO_AUTOMOUNT | G_EMPTY_PATH)) return -EINVAL;
+    /* glibc uses this fallback to stat an open library when statx is absent. */
+    if (!path[0] && (flags & G_EMPTY_PATH)) {
+        if ((dirfd == AT_FDCWD ? stat(".", &st) : fstat(dirfd, &st)) != 0)
+            return err_neg();
+        goto have_stat;
+    }
+    flags = (flags & G_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
+#endif
     /* Absolute guest paths resolve under --sysroot first (open_guest
      * model; dash `test -x` stats sysroot paths, RC7b). */
     if (path[0] == '/' && dirfd == AT_FDCWD && ctx->sysroot != NULL &&
@@ -619,7 +624,7 @@ static int64_t h_stat64(i686_ctx_t *ctx)
 static int64_t h_lstat64(i686_ctx_t *ctx)
 {
     return stat_path(ctx, AT_FDCWD, ctx->gpr[I686_REG_EBX],
-                     ctx->gpr[I686_REG_ECX], AT_SYMLINK_NOFOLLOW);
+                     ctx->gpr[I686_REG_ECX], G_NOFOLLOW);
 }
 
 static int64_t h_fstat64(i686_ctx_t *ctx)
@@ -815,16 +820,9 @@ static int64_t h_getdents(i686_ctx_t *ctx)
     return ret;
 }
 
-/* statx(383): (dirfd, path, flags, mask, buf) in EBX..EDI.  The AT_*
- * flag bits (AT_SYMLINK_NOFOLLOW 0x100, AT_NO_AUTOMOUNT 0x800,
- * AT_EMPTY_PATH 0x1000, AT_STATX_SYNC_* 0x6000) and the STATX_* mask
- * are arch-independent asm-generic values, so both pass through 1:1 and
- * the host kernel decides what to fill — its stx_mask reports that,
- * which is exactly the "honor the mask like the kernel" contract.  The
- * host buffer is the kernel's 256-byte copy plus headroom in case a
- * future kernel outgrows it; only the guest wire size is copied out.
- * macOS (the host-native unit build) has no SYS_statx: the shim keeps
- * the handler compiled and reports -ENOSYS there. */
+/* Linux statx takes the i386 flags and mask unchanged. Copy only the
+ * 256-byte guest wire record from the larger host buffer. Darwin returns
+ * -ENOSYS so libc can fall back to fstatat64. */
 static int64_t h_statx(i686_ctx_t *ctx)
 {
     char path[L2A_PATH_MAX];
