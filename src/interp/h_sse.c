@@ -75,6 +75,19 @@ static void begin_f32(const i686_ctx_t *ctx, fenv_t *saved)
     (void)fesetround(mode[sse_round_mode(ctx)]);
 }
 
+/* Host underflow can be silent for an exact subnormal. With UM clear,
+ * even an exact tiny result traps and FTZ is disabled. */
+static bool flush_subnormal(i686_ctx_t *ctx)
+{
+    if (!(ctx->mxcsr & (MXCSR_UE << 7))) {
+        ctx->sse_raised |= MXCSR_UE;
+        return false;
+    }
+    if (!sse_ftz(ctx)) return false;
+    ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
+    return true;
+}
+
 static uint32_t finish_f32(i686_ctx_t *ctx, const fenv_t *saved, float result)
 {
     int flags = fetestexcept(FE_INEXACT | FE_OVERFLOW | FE_UNDERFLOW);
@@ -84,8 +97,7 @@ static uint32_t finish_f32(i686_ctx_t *ctx, const fenv_t *saved, float result)
     if (flags & FE_INEXACT) ctx->sse_raised |= MXCSR_PE;
     if (flags & FE_OVERFLOW) ctx->sse_raised |= MXCSR_OE;
     if (flags & FE_UNDERFLOW) ctx->sse_raised |= MXCSR_UE;
-    if (f32_den(bits) && sse_ftz(ctx)) {
-        ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
+    if (f32_den(bits) && flush_subnormal(ctx)) {
         return bits & 0x80000000u;
     }
     return bits;
@@ -287,10 +299,7 @@ static uint64_t sse_f64_op(i686_ctx_t *ctx, uint64_t a, uint64_t b, fop_kind k)
         ctx->sse_raised |= MXCSR_OE;
     }
     if (flg & FE_UNDERFLOW) ctx->sse_raised |= MXCSR_UE;
-    /* FTZ also flushes exact subnormal results, which do not raise a
-     * host underflow exception. The guest underflow mask enables FTZ. */
-    if (f64_den(f64_bits(r)) && sse_ftz(ctx) && (ctx->mxcsr & (MXCSR_UE << 7))) {
-        ctx->sse_raised |= MXCSR_UE | MXCSR_PE;
+    if (f64_den(f64_bits(r)) && flush_subnormal(ctx)) {
         return f64_bits(r) & 0x8000000000000000ull;
     }
     return f64_bits(r);

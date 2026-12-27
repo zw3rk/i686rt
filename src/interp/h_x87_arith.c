@@ -612,6 +612,11 @@ static int do_fcomi(i686_ctx_t *ctx, const x86_insn_t *insn, int pop,
     unsigned lt;
     unsigned eq;
 
+    /* Even an unmasked invalid operation clears OF/SF/AF. Leave the
+     * comparison flags intact until the comparison can retire. */
+    i686_flags_materialize(ctx);
+    ctx->eflags &= ~(uint32_t)(I686_EF_OF | I686_EF_SF | I686_EF_AF);
+
     /* R7-31: stack sources validated before any read. */
     if (x87_src(ctx, 0) || x87_src(ctx, insn->modrm_rm)) {
         return I686_EXIT_FAULT;
@@ -655,9 +660,7 @@ static int do_fcomi(i686_ctx_t *ctx, const x86_insn_t *insn, int pop,
             return I686_EXIT_FAULT;
         }
     }
-    i686_flags_materialize(ctx);
-    ctx->eflags &= ~(uint32_t)(I686_EF_ZF | I686_EF_PF | I686_EF_CF |
-                               I686_EF_OF | I686_EF_SF | I686_EF_AF);
+    ctx->eflags &= ~(uint32_t)(I686_EF_ZF | I686_EF_PF | I686_EF_CF);
     if (un) {
         ctx->eflags |= I686_EF_ZF | I686_EF_PF | I686_EF_CF;
     } else if (lt) {

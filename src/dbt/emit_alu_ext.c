@@ -348,13 +348,13 @@ int xalu_rolror(i686_emit_ctx_t *e, const x86_insn_t *insn, int is_ror,
     size_t to_done = 0;
     int have_done = 0;
 
+    if (insn->pfx_lock != 0U) {
+        return -1; /* LOCK is invalid even when the count masks to zero. */
+    }
     if (count_is_reg == 0 && (count & 31U) == 0U) {
         if (is_mem) xalu_load_rm(e, insn, XALU_A, width);
         e->insn_count++; /* no write, no flags */
         return 0;
-    }
-    if (is_mem != 0 && insn->pfx_lock != 0U) {
-        return -1; /* LOCKed memory: the interpreter's atomic path */
     }
     /* ZF/SF/PF/AF are preserved: materialize first (no-op if EFLAGS),
      * then only CF (+OF for count 1) change. */

@@ -568,22 +568,6 @@ static void rounding(i686_ctx_t *c)
     }
 }
 
-static void double_ftz(i686_ctx_t *c)
-{
-    for (unsigned i = 0; i < 4; i++) {
-        uint64_t sign = (uint64_t)(i & 1) << 63;
-        uint64_t value = sign | (UINT64_C(1) << 52);
-        double half = 0.5;
-        c->mxcsr = i < 2 ? 0x9f80 : 0x9780; /* FTZ ignored if UE unmasked */
-        memcpy(c->xmm[0], &value, 8);
-        memcpy(c->xmm[1], &half, 8);
-        CHECK(!STEP(c, 0xf2,0x0f,0x59,0xc1));
-        memcpy(&value, c->xmm[0], 8);
-        CHECK(value == (i < 2 ? sign : (sign | (UINT64_C(1) << 51))));
-        CHECK(c->mxcsr == (i < 2 ? 0x9fb0u : 0x9780u));
-    }
-}
-
 #ifndef I686RT_NO_DBT
 #include "interp/flags.h"
 #include "os/host_bridge.h"
@@ -695,6 +679,7 @@ static void simd_controls(i686_ctx_t *c)
 #endif
 
 #include "test_r5_isa.h"
+#include "test_r6_isa.h"
 
 int main(void)
 {
@@ -710,6 +695,7 @@ int main(void)
           !i686_seg_load(&c, I686_SEG_ES, 0x2b));
     for (unsigned i = 0; i < 2; i++) {
         c.x87_80 = i != 0;
+        fcomi_flags(&c);
         fpu_edges(&c);
         memory_denormals(&c);
         restore(&c);
@@ -725,7 +711,8 @@ int main(void)
     x87_edges(&c);
     rounding(&c);
     c.x87_80 = false;
-    double_ftz(&c);
+    exact_underflow(&c);
+    rotate_lock(&c);
     remainders(&c);
     scalar(&c);
     nan_payloads(&c);
