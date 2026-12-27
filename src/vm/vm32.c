@@ -373,17 +373,18 @@ static int vm32_futex_load_u32(i686_ctx_t *ctx, uint32_t gva, uint32_t *out)
     if (ctx->vm_regime == I686_VM_REGIME_A2 && ctx->vm_host_page > 4096u) {
         uint32_t hps = ctx->vm_host_page;
         uint32_t gbase = gva & ~(hps - 1u);
+        const uint64_t end = (uint64_t)gbase + hps;
         if ((i686_vm_file_flags(gva) & 0x80u) == 0u ||
             (i686_vm_file_prot(gva) & 0x01u) == 0u) {
             return -1;
         }
         i686_vm32_subpage_lock();
-        if (i686_vm32_union_prot(ctx, gbase, gbase + hps) != 0) {
+        if (i686_vm32_union_prot(ctx, gbase, end) != 0) {
             i686_vm32_subpage_unlock();
             return -1;
         }
         *out = atomic_load((const _Atomic uint32_t *)i686_guest_ptr(ctx, gva));
-        if (i686_vm32_widen_prot(ctx, gbase, gbase + hps) != 0) {
+        if (i686_vm32_widen_prot(ctx, gbase, end) != 0) {
             i686_vm32_subpage_unlock();
             return -1;
         }

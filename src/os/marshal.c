@@ -100,7 +100,7 @@ static int s_copy_tolerant(i686_ctx_t *ctx, uint32_t va, copy_op_fn copy_op)
         volatile uint32_t healed = 0xFFFFFFFFu;
         if (sigsetjmp(inner, 1) != 0) {
             uint32_t page = 0xFFFFFFFFu;
-            uint32_t hps = (ctx != NULL) ? ctx->vm_host_page : 4096u;
+            uint64_t hps = (ctx != NULL) ? ctx->vm_host_page : 4096u;
             int k;
             i686_fault_arm(outer);
             if (tries >= 64 || s_copy_fault_page(ctx, &page) != 0 ||

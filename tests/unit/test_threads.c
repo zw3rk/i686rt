@@ -804,6 +804,14 @@ static void run_case(void)
     for (unsigned i = 0; i < count; ++i) {
         long tid = invoke(&leader, I686__NR_clone, flags, 0x7000, 0, 0);
         REQUIRE(tid > 0);
+        if (which == GROUP) {
+            /* A guest engine observes retirement before another dispatch.
+             * A host pthread_join here would bypass that boundary. */
+            while (!__atomic_load_n(&leader.exec_retire, __ATOMIC_ACQUIRE))
+                (void)sched_yield();
+            (void)i686_thread_retire(&leader);
+            _exit(98);
+        }
         if (which == LEADER) {
             _exit((int)invoke(&leader, I686__NR_exit, 11, 0, 0, 0));
         }

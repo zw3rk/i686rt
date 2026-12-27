@@ -91,25 +91,16 @@ static void register_leader_locked(i686_ctx_t *ctx)
 }
 
 static void robust_exit_walk(i686_ctx_t *ctx, uint32_t tid);
-static i686_ctx_t *s_exec_owner;
+static i686_ctx_t *s_retire_owner;
+static bool s_group_exiting;
 static void interrupt_peers(i686_ctx_t *owner);
 
-int i686_thread_exec_begin(i686_ctx_t *ctx)
+static void retire_peers_locked(i686_ctx_t *ctx)
 {
-    if (!ctx) return -EINVAL;
-    (void)pthread_mutex_lock(&s_registry_lock);
-    uint32_t tid = 0;
-    for (size_t i = 0; i < s_registry_n; ++i)
-        if (s_registry[i].ctx == ctx) tid = s_registry[i].tid;
-    if (s_exec_owner || (s_registry_n && !tid)) {
-        (void)pthread_mutex_unlock(&s_registry_lock);
-        return -EINTR;
-    }
-    s_exec_owner = ctx;
     /* Reservations can still turn into children. No new ones are granted
      * until commit. Reissue interrupts for a peer which crossed from a
      * syscall boundary into a blocking host call after the first wake. */
-    while (s_registry_n > 1 || s_registry_reserved) {
+    while (s_retire_owner == ctx && (s_registry_n > 1 || s_registry_reserved)) {
         struct timespec until;
         interrupt_peers(ctx);
         (void)clock_gettime(CLOCK_REALTIME, &until);
@@ -119,6 +110,25 @@ int i686_thread_exec_begin(i686_ctx_t *ctx)
             until.tv_nsec -= 1000000000;
         }
         (void)pthread_cond_timedwait(&s_empty, &s_registry_lock, &until);
+    }
+}
+
+int i686_thread_exec_begin(i686_ctx_t *ctx)
+{
+    if (!ctx) return -EINVAL;
+    (void)pthread_mutex_lock(&s_registry_lock);
+    uint32_t tid = 0;
+    for (size_t i = 0; i < s_registry_n; ++i)
+        if (s_registry[i].ctx == ctx) tid = s_registry[i].tid;
+    if (s_retire_owner || (s_registry_n && !tid)) {
+        (void)pthread_mutex_unlock(&s_registry_lock);
+        return -EINTR;
+    }
+    s_retire_owner = ctx;
+    retire_peers_locked(ctx);
+    if (s_retire_owner != ctx) { /* exit_group supersedes a waiting exec */
+        (void)pthread_mutex_unlock(&s_registry_lock);
+        return -EINTR;
     }
     (void)pthread_mutex_unlock(&s_registry_lock);
     /* This is the point of no return. Peers have left, the caller still
@@ -142,14 +152,14 @@ void i686_thread_exec_commit(i686_ctx_t *ctx)
     ctx->robust_list_len = 12;
     ctx->clear_child_tid = 0;
     register_leader_locked(ctx);
-    s_exec_owner = NULL;
+    s_retire_owner = NULL;
     (void)pthread_mutex_unlock(&s_registry_lock);
 }
 
 static int thread_registry_reserve(void)
 {
     (void)pthread_mutex_lock(&s_registry_lock);
-    int ok = !s_exec_owner && s_registry_n + s_registry_reserved < I686_THREAD_REGISTRY_MAX;
+    int ok = !s_retire_owner && s_registry_n + s_registry_reserved < I686_THREAD_REGISTRY_MAX;
     if (ok) ++s_registry_reserved;
     (void)pthread_mutex_unlock(&s_registry_lock);
     return ok;
@@ -366,6 +376,7 @@ static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
     uint32_t hps = ctx->vm_host_page;
     int subpage = ctx->vm_regime == I686_VM_REGIME_A2 && hps > 4096u;
     uint32_t base = va & ~(hps - 1u);
+    const uint64_t end = (uint64_t)base + hps;
     int wake = 0;
 
     if ((va & 3u) || !i686_fault_region_prot(ctx, va, &prot, NULL) ||
@@ -373,7 +384,7 @@ static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
     if (subpage) {
         if (!i686_subpage_range_ok(ctx, va, 4u, 3u)) return;
         i686_vm32_subpage_lock();
-        if (i686_vm32_union_prot(ctx, base, base + hps) != 0) {
+        if (i686_vm32_union_prot(ctx, base, end) != 0) {
             i686_vm32_subpage_unlock();
             return;
         }
@@ -396,7 +407,7 @@ static void robust_handle_death(i686_ctx_t *ctx, uint32_t va,
         /* On failure old is refreshed. Recheck ownership before retry. */
     }
     if (subpage) {
-        (void)i686_vm32_widen_prot(ctx, base, base + hps);
+        (void)i686_vm32_widen_prot(ctx, base, end);
         i686_vm32_subpage_unlock();
     }
     /* Never acquire the futex lock while holding the subpage lock. */
@@ -549,11 +560,16 @@ int i686_thread_exit(i686_ctx_t *ctx, int status, bool group)
     }
 
     (void)pthread_mutex_lock(&s_registry_lock);
-    /* A guest process owns this host process. Stop even siblings blocked
-     * in host syscalls. The single-threaded leader can return via main
-     * to report statistics as before. */
-    if (group && (ctx->is_thread_clone || s_registry_n > 1 || s_registry_reserved))
+    /* Keep one group owner registered until peers finish their robust
+     * walks and clear_child_tid writes. Concurrent callers retire as peers.
+     * A sole leader can still return via main for statistics. */
+    if (group && !s_group_exiting &&
+        (ctx->is_thread_clone || s_registry_n > 1 || s_registry_reserved)) {
+        s_group_exiting = true;
+        s_retire_owner = ctx;
+        retire_peers_locked(ctx);
         _exit(status & 255);
+    }
     for (size_t i = 0; i < s_registry_n; ++i) {
         if (s_registry[i].ctx == ctx) {
             s_registry[i] = s_registry[--s_registry_n];
@@ -767,8 +783,13 @@ static int64_t r_clone(i686_ctx_t *ctx)
     return (int64_t)r_val; /* parent sees the child's host tid */
 }
 
+#if defined(__APPLE__) && !defined(I686RT_NO_DBT)
+extern void i686_dbt_fork_prepare(void);
+extern void i686_dbt_fork_finish(void);
+#endif
+
 /* Global fork lock order (I686-R4-1): VM spinlock > registry >
- * futex > subpage. fork_prepare nests in that order; the futex and
+ * futex > subpage > Darwin JIT. fork_prepare nests in that order; the futex and
  * subpage pair inside i686_vm32_fork_prepare nests futex-outer to match
  * FUTEX_WAIT/FUTEX_CMP_REQUEUE (futex held across the subpage healing
  * window). Truncate/pwrite paths nest VM-outer/subpage-inner and never
@@ -780,12 +801,18 @@ static void fork_prepare(void)
     (void)pthread_mutex_lock(&s_registry_lock);
     i686_gsig_fork_prepare();
     i686_vm32_fork_prepare();
+#if defined(__APPLE__) && !defined(I686RT_NO_DBT)
+    i686_dbt_fork_prepare();
+#endif
 }
 
 static void fork_parent(void)
 {
     extern void rt32_vm_fork_parent(void);
     extern void i686_vm32_fork_parent(void);
+#if defined(__APPLE__) && !defined(I686RT_NO_DBT)
+    i686_dbt_fork_finish();
+#endif
     i686_vm32_fork_parent();
     (void)pthread_mutex_unlock(&s_registry_lock);
     i686_clone_vm_fork_finish(NULL, false);
@@ -797,8 +824,8 @@ static void fork_child(void)
     extern void rt32_vm_fork_child(void);
     extern void i686_vm32_fork_child(void);
     extern void i686_aot_fork_child(void);
-#ifndef I686RT_NO_DBT
-    extern void i686_dbt_fork_child(void);
+#if defined(__APPLE__) && !defined(I686RT_NO_DBT)
+    i686_dbt_fork_finish();
 #endif
     i686_ctx_t *surviving;
     i686_clone_vm_fork_finish(i686_current_ctx(), true);
@@ -806,9 +833,6 @@ static void fork_child(void)
     i686_vm32_fork_child();
     i686_resources_child();
     i686_gsig_fork_child();
-#ifndef I686RT_NO_DBT
-    i686_dbt_fork_child();
-#endif
     i686_aot_fork_child();
     /* fork_prepare holds the registry lock in the surviving thread; unlock
      * before destroy/init (I686-R9-9). The lock is retaken below. */
@@ -821,7 +845,8 @@ static void fork_child(void)
         i686_pending_drop_locked(s_registry[i].ctx, 0);
     s_registry_n = 0;
     s_registry_reserved = 0;
-    s_exec_owner = NULL;
+    s_retire_owner = NULL;
+    s_group_exiting = false;
     s_empty = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
     if (surviving != NULL) {
         if (atomic_load(&s_signal_leader) != surviving)

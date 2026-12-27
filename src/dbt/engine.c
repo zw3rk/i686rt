@@ -154,18 +154,17 @@ void dbt_sites_clear_all(void)
 
 /* Synchronize the calling thread's private s_ht / IBTC / RAS against
  * cross-thread SMC, range invalidation, or full-cache flushes (I686-2). */
-static void dbt_sync_thread_cache(i686_ctx_t *ctx)
+static uint32_t dbt_sync_thread_cache(i686_ctx_t *ctx)
 {
     uint32_t cur_epoch = atomic_load_explicit(&g_dbt_cache_epoch,
                                               memory_order_acquire);
     uint32_t cur_flush;
-    size_t i;
     uint32_t idx;
 
     uint64_t t0 = 0U;
 
     if (s_local_cache_epoch == cur_epoch) {
-        return;
+        return cur_epoch;
     }
     if (g_dbt_stats_on) {
         t0 = dbt_stat_now_ns();
@@ -221,21 +220,14 @@ static void dbt_sync_thread_cache(i686_ctx_t *ctx)
         g_dbt_nactive = w;
     }
     if (ctx != NULL) {
-        for (i = 0U; i < I686_IBTC_SIZE; i++) {
-            ctx->ibtc[i].key = 0U;
-            ctx->ibtc[i].epoch = 0U;
-            ctx->ibtc[i].host_code = NULL;
-            ctx->ibtc[i].entry = NULL;
-        }
-        for (i = 0U; i < I686_RAS_SIZE; i++) {
-            ctx->ras[i].key = 0U;
-            ctx->ras[i].epoch = 0U;
-        }
+        memset(ctx->ibtc, 0, sizeof ctx->ibtc);
+        memset(ctx->ras, 0, sizeof ctx->ras);
     }
     s_local_cache_epoch = cur_epoch;
     if (g_dbt_stats_on) {
         dbt_stat_add(DBT_STAT_SYNC_NS, dbt_stat_now_ns() - t0);
     }
+    return cur_epoch;
 }
 
 void i686_dbt_trace_enable(int on)
@@ -245,19 +237,19 @@ void i686_dbt_trace_enable(int on)
     dbt_stats_init();
 }
 
-void i686_dbt_fork_child(void)
-{
-    /* s_tcache_map and the g_dbt_* views (including g_dbt_active /
-     * g_dbt_in_active) survive fork via MAP_PRIVATE CoW, so the slot
-     * list stays coherent without re-init. */
 #ifdef __APPLE__
-    (void)pthread_mutex_destroy(&s_jit_toggle_mutex);
-    (void)pthread_mutex_init(&s_jit_toggle_mutex, NULL);
-    s_jit_toggle_locked = false;
-#else
-    (void)0;
-#endif
+/* Translation takes the toggle lock inside the subpage lock. The forking
+ * thread must own it across fork and release it in both processes. */
+void i686_dbt_fork_prepare(void)
+{
+    (void)pthread_mutex_lock(&s_jit_toggle_mutex);
 }
+
+void i686_dbt_fork_finish(void)
+{
+    (void)pthread_mutex_unlock(&s_jit_toggle_mutex);
+}
+#endif
 
 void i686_dbt_flush_all(void)
 {
@@ -286,12 +278,7 @@ void i686_dbt_flush_all(void)
     s_local_cache_epoch = atomic_load_explicit(&g_dbt_cache_epoch,
                                                memory_order_relaxed);
     if (g_dbt_run_ctx != NULL) {
-        for (size_t i = 0U; i < I686_IBTC_SIZE; i++) {
-            g_dbt_run_ctx->ibtc[i].key = 0U;
-            g_dbt_run_ctx->ibtc[i].epoch = 0U;
-            g_dbt_run_ctx->ibtc[i].host_code = NULL;
-            g_dbt_run_ctx->ibtc[i].entry = NULL;
-        }
+        memset(g_dbt_run_ctx->ibtc, 0, sizeof g_dbt_run_ctx->ibtc);
     }
     if (g_dbt_run_ctx && g_dbt_run_ctx->bridge) g_dbt_run_ctx = NULL;
     dbt_graveyard_drain();
@@ -404,6 +391,16 @@ static void i686_dbt_recover_fault(i686_ctx_t *ctx, uint64_t host_pc)
     }
 }
 
+/* Publish only the epoch that covered validation, even if a later flush
+ * races the stores into the thread-local slot. */
+static bool dbt_epoch_changed(uint32_t epoch)
+{
+#ifdef I686_TEST_BEFORE_EPOCH_CHECK
+    I686_TEST_BEFORE_EPOCH_CHECK();
+#endif
+    return atomic_load_explicit(&g_dbt_cache_epoch, memory_order_acquire) != epoch;
+}
+
 static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
 {
     dbt_entry_t *e;
@@ -418,9 +415,9 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
     if (dbt_tcache_ensure() != 0) {
         return NULL;
     }
-    dbt_sync_thread_cache(ctx);
+retry:
+    cur_epoch = dbt_sync_thread_cache(ctx);
     e = &g_dbt_ht[dbt_hash(eip)];
-    cur_epoch = atomic_load_explicit(&g_dbt_cache_epoch, memory_order_acquire);
     cur_pgen0 = atomic_load_explicit(&g_dbt_page_gen[vpn0],
                                      memory_order_acquire);
     cur_pgen1 = atomic_load_explicit(&g_dbt_page_gen[vpn1],
@@ -428,6 +425,7 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
     if (e->len != 0U) {
         if (e->eip == eip && e->page_gen == cur_pgen0 &&
             e->page_gen1 == cur_pgen1) {
+            if (dbt_epoch_changed(cur_epoch)) goto retry;
             i686_ibtc_entry_t *slot = &ctx->ibtc[i686_ibtc_hash(eip)];
             if (slot->key != eip || slot->epoch != cur_epoch) {
                 slot->key = eip;
@@ -599,14 +597,6 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
                                                        memory_order_acquire);
             uint32_t post_flush = atomic_load_explicit(&g_dbt_flush_epoch,
                                                        memory_order_acquire);
-            if (post_pgen0 != pre_pgen0 || post_pgen1 != pre_pgen1 ||
-                post_flush != pre_flush) {
-                DBT_STAT(DBT_STAT_PGEN_RETRY);
-                munmap(code, cap);
-                dbt_sites_clear_hash(h);
-                dbt_sync_thread_cache(ctx);
-                continue;
-            }
 #ifdef __APPLE__
             sys_icache_invalidate(code, len);
 #else
@@ -617,14 +607,19 @@ static dbt_entry_t *dbt_get_or_compile(i686_ctx_t *ctx, uint32_t eip)
                 return NULL;
             }
 #endif
+            if (post_pgen0 != pre_pgen0 || post_pgen1 != pre_pgen1 ||
+                post_flush != pre_flush || dbt_epoch_changed(cur_epoch)) {
+                DBT_STAT(DBT_STAT_PGEN_RETRY);
+                munmap(code, cap);
+                dbt_sites_clear_hash(h);
+                goto retry;
+            }
             ctx->wx_transitions++;
             if (g_dbt_stats_on) {
                 dbt_stat_add(DBT_STAT_COMPILES, 1U);
                 dbt_stats_compiled(eip);
                 dbt_stat_add(DBT_STAT_COMPILE_NS, dbt_stat_now_ns() - t0);
             }
-            cur_epoch = atomic_load_explicit(&g_dbt_cache_epoch,
-                                             memory_order_acquire);
             dbt_active_record(h);
             e->eip = eip;
             e->len = (uint32_t)len;

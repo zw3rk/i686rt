@@ -113,8 +113,11 @@ static void t_aot_roundtrip(void)
         code[i] = (uint8_t)(i * 7u + 1u);
     }
     memset(sites, 0, sizeof(sites));
+    sites[0].cont_insn_offset = 4;
     sites[0].width = 4u;
     sites[0].sp_rollback_delta = -4;
+    sites[1].seq_start_offset = sites[1].host_insn_offset = 4;
+    sites[1].cont_insn_offset = 8;
     sites[1].width = 2u;
     sites[1].sp_rollback_delta = -2;
     n = i686_aot_write_block(buf, sizeof(buf), 0x08048000u, code, sizeof(code),

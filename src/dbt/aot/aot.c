@@ -288,6 +288,17 @@ size_t i686_aot_read_block_for(const i686_ctx_t *ctx,
                               (uintptr_t)table % _Alignof(dbt_mem_site_t)))) {
         return 0u;
     }
+    /* A valid CRC does not establish that an A64 fault instruction is
+     * inside its half-open recovery sequence. Check even skipped tables
+     * and leave every caller output untouched on a bad trailing record. */
+    for (size_t i = 0; i < hdr.site_count; ++i) {
+        dbt_mem_site_t site;
+        memcpy(&site, table + i * sizeof site, sizeof site);
+        if ((site.seq_start_offset | site.host_insn_offset | site.cont_insn_offset) & 3u ||
+            site.seq_start_offset > site.host_insn_offset ||
+            site.host_insn_offset >= site.cont_insn_offset ||
+            site.cont_insn_offset > hdr.code_len) return 0;
+    }
     if (out_hdr != NULL) {
         *out_hdr = hdr;
     }

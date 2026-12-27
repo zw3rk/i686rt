@@ -537,3 +537,13 @@ $(BUILD_DIR)/test_r5_vm: tests/unit/test_r5_vm.c $(G02_RUNTIME) $(HDRS)
 
 test-r5-vm: $(BUILD_DIR)/test_r5_vm ## Exercise file and anonymous remap, sharing, discard and rollback
 	timeout --kill-after=5s 30s ./$<
+
+.PHONY: test-r9
+check: test-r9
+# Include the production engine in the test TU for deterministic epoch races.
+R9_RUNTIME := $(filter-out %/dbt/engine.o,$(G02_RUNTIME))
+$(BUILD_DIR)/test_r9: tests/unit/test_r9.c src/dbt/engine.c $(R9_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(R9_RUNTIME) -pthread -lm -o $@
+
+test-r9: $(BUILD_DIR)/test_r9 ## Check IBTC publication, fork, robust exit and AOT recovery
+	timeout --kill-after=5s 30s ./$<
