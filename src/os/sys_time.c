@@ -23,16 +23,9 @@
  * implementations (arch/x86/entry/syscalls/syscall_32.tbl:411-415), e.g.
  * 405 -> sys_clock_adjtime taking struct __kernel_timex.
  *
- * Year-2038 policy (card L2d): host 64-bit seconds stored into a guest
- * i686_timespec_t/i686_timeval_t SATURATE at INT32_MAX (floored at
- * INT32_MIN), while the raw kernel compat path (put_old_timespec32,
- * include/linux/time32.h) silently truncates; the lane card pins the
- * saturating behaviour.  Two spots stay kernel-exact instead: time(13)
- * returns/stores the truncated second count exactly like sys_time32
- * (kernel/time/time.c), and the timex time pair truncates exactly like
- * put_old_timex32 (kernel/time/time.c:318-347) so adjtimex consumers
- * (ntpd) see kernel-identical field semantics.  The time64 syscalls
- * store full 64-bit seconds — no truncation, that is their purpose.
+ * Linux compat truncates legacy seconds to the low 32 bits. The time64
+ * calls preserve full seconds and ignore the high padding word of input
+ * tv_nsec on i386.
  *
  * Host calls that exist on every build host (time, alarm, nanosleep,
  * clock_gettime/getres/settime, *itimer) go through libc directly.

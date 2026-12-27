@@ -8,7 +8,7 @@
  * fake guest window:
  *   - byte-exact host timespec64 -> guest i686_timespec_t (and the
  *     16-byte time64 image, which must NOT truncate),
- *   - the card-mandated year-2038 saturation of 32-bit tv_sec,
+ *   - Linux compat truncation of 32-bit tv_sec,
  *   - i686_itimerval_t pair conversion,
  *   - timex 32 <-> 64 field mapping (tai drop, pad zeroing, kernel-
  *     exact truncation of the time pair),
@@ -220,7 +220,7 @@ static void t_registration(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* timespec/timeval conversion byte-exactness + saturation             */
+/* timespec/timeval conversion byte-exactness + truncation             */
 /* ------------------------------------------------------------------ */
 
 static void t_ts32_convert(void)
@@ -234,20 +234,20 @@ static void t_ts32_convert(void)
     i686_time_ts_host_to_guest(&h, &g);
     CHECK(g.tv_sec == 1700000000 && g.tv_nsec == 123456789);
 
-    /* Year-2038 saturation: INT32_MAX cap (card L2d). */
+    /* First second after INT32_MAX wraps to INT32_MIN. */
     h.tv_sec = (time_t)0x80000000LL;
     i686_time_ts_host_to_guest(&h, &g);
-    CHECK(g.tv_sec == INT32_MAX);
+    CHECK(g.tv_sec == INT32_MIN);
 
     h.tv_sec = (time_t)0x7FFFFFFFFFFFFFFFLL;
     i686_time_ts_host_to_guest(&h, &g);
-    CHECK(g.tv_sec == INT32_MAX);
-    CHECK(g.tv_nsec == 123456789); /* untouched by the clamp */
+    CHECK(g.tv_sec == -1);
+    CHECK(g.tv_nsec == 123456789);
 
-    /* INT32_MIN floor and in-range negatives. */
+    /* Underflow past INT32_MIN and in-range negatives. */
     h.tv_sec = (time_t)-0x80000001LL;
     i686_time_ts_host_to_guest(&h, &g);
-    CHECK(g.tv_sec == INT32_MIN);
+    CHECK(g.tv_sec == INT32_MAX);
 
     h.tv_sec = -1;
     i686_time_ts_host_to_guest(&h, &g);
@@ -272,10 +272,10 @@ static void t_ts32_store_fetch(void)
     CHECK(get_le32(0x100) == 0x6553F100U);
     CHECK(get_le32(0x104) == 0x3B9AC9FFU);
 
-    /* Saturated store writes the exact clamped byte pattern. */
+    /* 2^32 seconds has an all-zero low word. */
     h.tv_sec = (time_t)0x100000000LL;
     CHECK(i686_time_store_ts32(&ctx, 0x100, &h) == 0);
-    CHECK(get_le32(0x100) == 0x7FFFFFFFU);
+    CHECK(get_le32(0x100) == 0U);
 
     /* Fetch round-trips through the window. */
     h.tv_sec = -7;
@@ -317,6 +317,17 @@ static void t_ts64_store_fetch(void)
         CHECK((uint64_t)out.tv_sec == 0x0123456789ABCLL &&
               out.tv_nsec == 987654321L);
     }
+    /* Nonzero i386 padding must neither change seconds nor extend nsec.
+     * An invalid low word stays invalid for the host syscall to reject. */
+    uint32_t padding = 0xdeadbeefU;
+    put_bytes(0x10c, &padding, sizeof padding);
+    CHECK(i686_time_fetch_ts64(&ctx, 0x100, &h) == 0);
+    CHECK(h.tv_sec == 0x0123456789ABCLL && h.tv_nsec == 987654321L);
+    uint32_t invalid = UINT32_MAX;
+    put_bytes(0x108, &invalid, sizeof invalid);
+    CHECK(i686_time_fetch_ts64(&ctx, 0x100, &h) == 0);
+    CHECK(h.tv_nsec == 4294967295L);
+    CHECK(i686_time_fetch_ts64(&ctx, 0xFFFFFFF8U, &h) == -14);
     CHECK(i686_time_store_ts64(&ctx, 0xFFFFFFF8U, &h) == -14);
 }
 
@@ -332,14 +343,14 @@ static void t_timeval_itimerval(void)
 
     h.tv_sec = (time_t)0x80000000LL;
     i686_time_tv_host_to_guest(&h, &g);
-    CHECK(g.tv_sec == INT32_MAX);
+    CHECK(g.tv_sec == INT32_MIN && g.tv_usec == 123456);
 
     h.tv_sec = (time_t)-0x80000001LL;
     i686_time_tv_host_to_guest(&h, &g);
-    CHECK(g.tv_sec == INT32_MIN);
+    CHECK(g.tv_sec == INT32_MAX);
 
     i686_time_tv_guest_to_host(g, &h);
-    CHECK((int64_t)h.tv_sec == -2147483648LL && h.tv_usec == 123456);
+    CHECK((int64_t)h.tv_sec == 2147483647LL && h.tv_usec == 123456);
 
     /* itimerval pair, both members, byte-exact into the window. */
     reset();
@@ -359,14 +370,13 @@ static void t_timeval_itimerval(void)
         CHECK(hi.it_interval.tv_sec == 2 && hi.it_interval.tv_usec == 200);
         CHECK(hi.it_value.tv_sec == 3 && hi.it_value.tv_usec == 300);
 
-        /* Saturation applies per member: interval sec clamped, value
-         * usec untouched. */
+        /* Truncating the interval leaves the value untouched. */
         hi.it_interval.tv_sec = (time_t)0x100000000LL;
         hi.it_interval.tv_usec = 999999;
         hi.it_value.tv_sec = 0;
         hi.it_value.tv_usec = 1;
         i686_time_itimerval_host_to_guest(&hi, &gi);
-        CHECK(gi.it_interval.tv_sec == INT32_MAX);
+        CHECK(gi.it_interval.tv_sec == 0);
         CHECK(gi.it_interval.tv_usec == 999999);
         CHECK(gi.it_value.tv_sec == 0 && gi.it_value.tv_usec == 1);
     }
@@ -514,19 +524,19 @@ static void t_clock_gettime_path(void)
     CHECK(i686_time_store_ts64(&ctx, 0x410, &fake) == 0);
     CHECK(get_le64(0x410) == 0x6553F100ULL);
 
-    /* Live sanity (host-agnostic clocks): CLOCK_MONOTONIC read
+    /* Live sanity: guest CLOCK_MONOTONIC (1 on Linux) read
      * succeeds with an in-range nsec; the guest bytes then decode
      * back consistently.  (Handler vas must clear the 0x1000 low
      * guard, like syscalls.c's read/write.) */
     {
-        int64_t r = disp(265, CLOCK_MONOTONIC, 0x1420, 0, 0);
+        int64_t r = disp(265, 1U, 0x1420, 0, 0);
 
         CHECK(r == 0);
         CHECK(get_le32(0x1424) < 1000000000U);
         CHECK((int64_t)(int32_t)get_le32(0x1420) >= 0);
     }
     {
-        int64_t r = disp(403, CLOCK_MONOTONIC, 0x1430, 0, 0);
+        int64_t r = disp(403, 1U, 0x1430, 0, 0);
 
         CHECK(r == 0);
         CHECK(get_le64(0x1438) < 1000000000ULL);
@@ -585,7 +595,7 @@ static void t_live_misc(void)
 
     /* clock_getres(266) on CLOCK_MONOTONIC: sub-second resolution. */
     {
-        int64_t r = disp(266, CLOCK_MONOTONIC, 0x1540, 0, 0);
+        int64_t r = disp(266, 1U, 0x1540, 0, 0);
 
         CHECK(r == 0);
         CHECK(get_le32(0x1540) == 0);

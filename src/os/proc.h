@@ -80,7 +80,7 @@ typedef struct i686_auxv_i386_args {
     uint32_t phdr_vaddr;     /* AT_PHDR                                  */
     uint32_t phent;          /* AT_PHENT (sizeof(Elf32_Phdr) == 56)      */
     uint32_t phnum;          /* AT_PHNUM                                 */
-    uint32_t interp_base;    /* AT_BASE (PT_INTERP load base, 0 if none) */
+    uint32_t interp_base;    /* AT_BASE (PT_INTERP relocation bias, 0 if none) */
     uint32_t entry;          /* AT_ENTRY                                 */
     uint32_t at_random_va;   /* AT_RANDOM (16 bytes on the guest stack)  */
     uint32_t at_platform_va; /* AT_PLATFORM ("i686\0" on the guest stack)*/

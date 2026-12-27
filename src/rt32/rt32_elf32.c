@@ -202,7 +202,8 @@ static int load_elf32_image(i686_ctx_t *ctx, int fd, uint32_t default_pie_base,
     }
 
     memset(out, 0, sizeof(*out));
-    out->load_bias = load_bias + i686_page_down(min_vaddr);
+    out->load_bias = load_bias;
+    out->map_start = load_bias + i686_page_down(min_vaddr);
     out->entry     = (uint32_t)entry64;
     out->phent     = ehdr.e_phentsize;
     out->phnum     = ehdr.e_phnum;
@@ -439,7 +440,7 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
     if (exec_fd < 0) close(fd);
     if (rc != 0) return errno == ENOMEM ? -ENOMEM : -ENOEXEC;
 
-    ctx->elf_base  = out_info->load_bias;
+    ctx->elf_base  = out_info->map_start;
     ctx->elf_entry = out_info->entry;
     ctx->brk_base  = i686_page_up(out_info->max_vaddr);
     ctx->brk_curr  = ctx->brk_base;
@@ -467,7 +468,7 @@ int rt32_elf_load(i686_ctx_t *ctx, int exec_fd, const char *path, rt32_elf_info_
         ctx->interp_base      = interp_info.load_bias;
         ctx->elf_entry        = interp_info.entry;
         uint32_t interp_end   = i686_page_up(interp_info.max_vaddr);
-        if (ctx->brk_base >= interp_info.load_bias && ctx->brk_base < interp_end) {
+        if (ctx->brk_base >= interp_info.map_start && ctx->brk_base < interp_end) {
             ctx->brk_base = interp_end;
             ctx->brk_curr = ctx->brk_base;
         }

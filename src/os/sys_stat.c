@@ -633,11 +633,11 @@ static int64_t h_fstat64(i686_ctx_t *ctx)
     i686_stat64_t gs;
     uint32_t buf_va = ctx->gpr[I686_REG_ECX];
 
-    if (bad_ptr(buf_va)) {
-        return -EFAULT;
-    }
     if (fstat((int)(int32_t)ctx->gpr[I686_REG_EBX], &st) != 0) {
         return err_neg();
+    }
+    if (bad_ptr(buf_va)) {
+        return -EFAULT;
     }
     i686_stat64_from_host(&gs, &st);
     return i686_copy_to_guest(ctx, buf_va, &gs, sizeof(gs));

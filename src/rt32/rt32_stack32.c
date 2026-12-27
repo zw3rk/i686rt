@@ -73,6 +73,17 @@ int rt32_stack_setup(i686_ctx_t *ctx, const rt32_elf_info_t *elf_info,
         return -1;
     }
 
+    /* Acquire the entire AT_RANDOM payload before changing the guest image.
+     * The backend returns negative Linux errno values directly. */
+    uint8_t rand_bytes[16];
+    for (size_t done = 0; done < sizeof(rand_bytes);) {
+        size_t left = sizeof(rand_bytes) - done;
+        int64_t n = rt_host_getrandom(rand_bytes + done, left, 0);
+        if (n == -EINTR) continue;
+        if (n <= 0 || (uint64_t)n > left) return -1;
+        done += (size_t)n;
+    }
+
     /* Map the synthetic i386 vDSO FIRST (SPEC D12, E07): the AT_SYSINFO /
      * AT_SYSINFO_EHDR entries below need live addresses.  i686_vdso_map
      * is idempotent and records the "[vdso]" window region; when mapping
@@ -99,12 +110,6 @@ int rt32_stack_setup(i686_ctx_t *ctx, const rt32_elf_info_t *elf_info,
 
     uint32_t sp = top - 64U;
 
-    uint8_t rand_bytes[16];
-    if (rt_host_getrandom(rand_bytes, sizeof(rand_bytes), 0) != (ssize_t)sizeof(rand_bytes)) {
-        for (size_t i = 0; i < sizeof(rand_bytes); i++) {
-            rand_bytes[i] = (uint8_t)(0xA5U ^ (uint8_t)(i * 17U));
-        }
-    }
     uint32_t at_random_va   = push_bytes(ctx, &sp, rand_bytes, sizeof(rand_bytes));
     uint32_t at_platform_va = push_cstring(ctx, &sp, "i686");
     const char *execfn_str  = (ctx->exec_path && ctx->exec_path[0]) ? ctx->exec_path : guest_argv[0];

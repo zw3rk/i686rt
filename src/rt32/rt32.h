@@ -59,7 +59,8 @@ typedef struct rt32_elf_info {
     uint32_t phdr_vaddr;
     uint32_t phent;
     uint32_t phnum;
-    uint32_t load_bias;
+    uint32_t load_bias;  /* Relocation applied to ELF virtual addresses. */
+    uint32_t map_start;  /* Lowest mapped PT_LOAD page after relocation. */
     uint32_t max_vaddr;
     uint32_t interp_base;
     uint32_t text_start;

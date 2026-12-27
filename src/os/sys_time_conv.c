@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <limits.h>
 #include <string.h>
 
 #include "os/sys_time_internal.h"
@@ -15,26 +14,18 @@
 /* Factored pure converters (external linkage: unit-test surface)      */
 /* ------------------------------------------------------------------ */
 
-/*
- * Saturate host 64-bit seconds into the guest 32-bit second fields
- * (card L2d: INT32_MAX cap = year-2038 saturation; INT32_MIN floor for
- * symmetric pre-1901 clamping; the raw kernel compat code truncates).
- */
-static int32_t sec32_saturate(int64_t s)
+/* Linux compat copies the low word even outside the signed time32 range. */
+static int32_t sec32(time_t seconds)
 {
-    if (s > (int64_t)INT32_MAX) {
-        return INT32_MAX;
-    }
-    if (s < (int64_t)INT32_MIN) {
-        return INT32_MIN;
-    }
-    return (int32_t)s;
+    uint32_t bits = (uint32_t)seconds;
+    int32_t result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
 }
 
-/* Host struct timespec -> guest i686_timespec_t (saturation policy). */
 void i686_time_ts_host_to_guest(const struct timespec *h, i686_timespec_t *g)
 {
-    g->tv_sec  = sec32_saturate((int64_t)h->tv_sec);
+    g->tv_sec  = sec32(h->tv_sec);
     g->tv_nsec = (int32_t)h->tv_nsec; /* valid range [0, 999999999] fits */
 }
 
@@ -46,10 +37,10 @@ void i686_time_ts_guest_to_host(i686_timespec_t g, struct timespec *h)
     h->tv_nsec = (long)g.tv_nsec;
 }
 
-/* Host struct timeval -> guest i686_timeval_t (saturation policy). */
+/* Host struct timeval -> guest i686_timeval_t. */
 void i686_time_tv_host_to_guest(const struct timeval *h, i686_timeval_t *g)
 {
-    g->tv_sec  = sec32_saturate((int64_t)h->tv_sec);
+    g->tv_sec  = sec32(h->tv_sec);
     g->tv_usec = (int32_t)h->tv_usec; /* [0, 999999] fits */
 }
 
@@ -183,7 +174,8 @@ int i686_time_fetch_ts64(i686_ctx_t *ctx, uint32_t va, struct timespec *h)
         return r;
     }
     h->tv_sec  = (time_t)g.sec;
-    h->tv_nsec = (long)g.nsec;
+    /* i386 __kernel_timespec reserves the upper word as padding. */
+    h->tv_nsec = (long)(uint32_t)g.nsec;
     return 0;
 }
 

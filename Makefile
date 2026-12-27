@@ -91,7 +91,7 @@ $(OBJ_DIR)/%.o: src/%.c $(HDRS)
 
 test: check ## Run the host test suite (line limits + Wave U3 host checks)
 
-check: check-line-limits test-u3 test-dbt-active test-r2-fp test-r7 ## Run line limits and host unit tests
+check: check-line-limits test-u3 test-dbt-active test-r2-fp test-r7 test-l2d test-r8 ## Run line limits and host unit tests
 
 test-p0-lima: build ## Verify Linux arm64 static PIE and startup on Lima (requires readelf)
 	@test "$$(uname -sm)" = "Linux aarch64"
@@ -419,6 +419,24 @@ $(BUILD_DIR)/test_r2_fp: tests/unit/test_r2_fp.c tests/unit/test_r5_isa.h tests/
 	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
 
 test-r2-fp: $(BUILD_DIR)/test_r2_fp ## Check x87 restore faults and SIMD results and exceptions
+	timeout --kill-after=5s 30s ./$<
+
+.PHONY: test-l2d test-r8
+$(BUILD_DIR)/test_l2d: tests/unit/test_l2d.c $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(G02_RUNTIME) -pthread -lm -o $@
+
+test-l2d: $(BUILD_DIR)/test_l2d ## Check i386 time32 and time64 conversions and dispatch
+	timeout --kill-after=5s 30s ./$<
+
+# Exercise stack failure paths alongside the normal host entropy backend.
+$(BUILD_DIR)/r8_stack.o: src/rt32/rt32_stack32.c $(HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(UNIT_FLAGS) -Drt_host_getrandom=r8_getrandom -Drt32_stack_setup=r8_stack_setup -c $< -o $@
+
+$(BUILD_DIR)/test_r8: tests/unit/test_r8.c $(BUILD_DIR)/r8_stack.o $(G02_RUNTIME) $(HDRS)
+	$(HOST_CC) $(UNIT_FLAGS) $< $(BUILD_DIR)/r8_stack.o $(G02_RUNTIME) -pthread -lm -o $@
+
+test-r8: $(BUILD_DIR)/test_r8 ## Check fstat64 error order, ELF bias and startup entropy
 	timeout --kill-after=5s 30s ./$<
 
 .PHONY: test-r7
